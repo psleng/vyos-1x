@@ -23,15 +23,15 @@ from functools import wraps
 from typing import Type
 
 from vyos.proto import vyconf_client
-from vyos.migrate import ConfigMigrate
-from vyos.migrate import ConfigMigrateError
-from vyos.component_version import append_system_version
 from vyos.utils.session import in_config_session
 from vyos.proto.vyconf_proto import Errnum
 from vyos.utils.commit import acquire_commit_lock_file
 from vyos.utils.commit import release_commit_lock_file
 from vyos.utils.commit import call_commit_hooks
-from vyos.remote import get_config_file
+
+# vyos.migrate, vyos.component_version and vyos.remote are imported in the
+# methods that use them: they pull in requests, paramiko and the image
+# tools, which take seconds to import on small CPUs.
 
 
 class VyconfSessionError(Exception):
@@ -245,6 +245,10 @@ class VyconfSession:
     def load_config(
         self, file_name: str, migrate: bool = False, cached: bool = False
     ) -> tuple[str, int]:
+        from vyos.migrate import ConfigMigrate
+        from vyos.migrate import ConfigMigrateError
+        from vyos.remote import get_config_file
+
         # pylint: disable=consider-using-with
         file_path = tempfile.NamedTemporaryFile(delete=False).name
         err = get_config_file(file_name, file_path)
@@ -274,6 +278,10 @@ class VyconfSession:
     def merge_config(
         self, file_name: str, migrate: bool = False, destructive: bool = False
     ) -> tuple[str, int]:
+        from vyos.migrate import ConfigMigrate
+        from vyos.migrate import ConfigMigrateError
+        from vyos.remote import get_config_file
+
         # pylint: disable=consider-using-with
         file_path = tempfile.NamedTemporaryFile(delete=False).name
         err = get_config_file(file_name, file_path)
@@ -301,6 +309,8 @@ class VyconfSession:
         file = os.path.realpath(file)
         out = vyconf_client.send_request('save', token=self.__token, location=file)
         if append_version:
+            from vyos.component_version import append_system_version
+
             append_system_version(file)
         return self.output(out), out.status
 
