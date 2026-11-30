@@ -631,7 +631,10 @@ async def configure_section_op(
 
 
 @router.post('/retrieve')
-async def retrieve_op(data: RetrieveModel):
+def retrieve_op(data: RetrieveModel):
+    # Runs in the threadpool (plain def endpoint): loading the config waits on
+    # cli-shell-api, which must not block the event loop. libvyosconfig calls
+    # are serialized by vyos.configtree.LIB_LOCK, so this is thread-safe.
     state = SessionState()
     session = state.session
     env = session.get_session_env()
