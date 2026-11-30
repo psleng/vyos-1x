@@ -29,7 +29,8 @@ menuentry "{{ version_name }}" --id {{ version_uuid }} {
     if [ "${bootmode}" == "pw_reset" ]; then
         set boot_opts="${boot_opts} ${console_opts} init=/usr/libexec/vyos/system/standalone_root_pw_reset"
     elif [ "${bootmode}" == "recovery" ]; then
-        set boot_opts="${boot_opts} ${console_opts} init=/usr/bin/busybox init"
+#       set boot_opts="${boot_opts} ${console_opts} init=/usr/bin/busybox init"
+        set boot_opts="${boot_opts} ${console_opts} init=/usr/bin/vyos-recovery.sh"
     else
         set boot_opts="${boot_opts} ${console_opts}"
     fi
