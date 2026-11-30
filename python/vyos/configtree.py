@@ -16,8 +16,9 @@ import os
 import re
 import json
 import logging
+import threading
 
-from ctypes import cdll, c_char_p, c_void_p, c_int, c_bool
+from ctypes import CDLL, c_char_p, c_void_p, c_int, c_bool
 from typing import TYPE_CHECKING
 
 # https://peps.python.org/pep-0484/#forward-references
@@ -28,6 +29,37 @@ if TYPE_CHECKING:
 BUILD_PATH = '/tmp/libvyosconfig/_build/libvyosconfig.so'
 INSTALL_PATH = '/usr/lib/libvyosconfig.so.0'
 LIBPATH = BUILD_PATH if os.path.isfile(BUILD_PATH) else INSTALL_PATH
+
+# The OCaml runtime behind libvyosconfig is not thread-safe, and ctypes
+# releases the GIL during foreign calls, so two threads calling into it at
+# once (e.g. the HTTP API threadpool) corrupt it and crash the process with
+# SIGSEGV. Every call into the library is serialized on this process-wide lock.
+# Reentrant so a caller can hold it across several calls (e.g. a call and its
+# get_error()).
+LIB_LOCK = threading.RLock()
+
+
+class _LockedCDLL(CDLL):
+    """CDLL whose foreign functions run under LIB_LOCK."""
+
+    def __init__(self, name, **kwargs):
+        super().__init__(name, **kwargs)
+        base = self._FuncPtr
+
+        class _FuncPtr(base):
+            _flags_ = base._flags_
+            _restype_ = base._restype_
+
+            def __call__(self, *args):
+                with LIB_LOCK:
+                    return super().__call__(*args)
+
+        self._FuncPtr = _FuncPtr
+
+
+def load_library(libpath=LIBPATH) -> CDLL:
+    """Load libvyosconfig with every call serialized on LIB_LOCK."""
+    return _LockedCDLL(libpath)
 
 
 def replace_backslash(s, search, replace):
@@ -91,7 +123,7 @@ class ConfigTree(object):
             )
 
         self.__config = None
-        self.__lib = cdll.LoadLibrary(libpath)
+        self.__lib = load_library(libpath)
 
         # Import functions
         self.__from_string = self.__lib.from_string
@@ -555,7 +587,7 @@ def diff_compare(left, right, path=[], commands=False, libpath=LIBPATH):
     check_path(path)
     path_str = ' '.join(map(str, path)).encode()
 
-    __lib = cdll.LoadLibrary(libpath)
+    __lib = load_library(libpath)
     __diff_compare = __lib.diff_compare
     __diff_compare.argtypes = [c_bool, c_char_p, c_void_p, c_void_p]
     __diff_compare.restype = c_char_p
@@ -581,7 +613,7 @@ def union(left, right, libpath=LIBPATH):
     if not (isinstance(left, ConfigTree) and isinstance(right, ConfigTree)):
         raise TypeError('Arguments must be instances of ConfigTree')
 
-    __lib = cdll.LoadLibrary(libpath)
+    __lib = load_library(libpath)
     __tree_union = __lib.tree_union
     __tree_union.argtypes = [c_void_p, c_void_p]
     __tree_union.restype = c_void_p
@@ -603,7 +635,7 @@ def merge(left, right, destructive=False, libpath=LIBPATH):
     if not (isinstance(left, ConfigTree) and isinstance(right, ConfigTree)):
         raise TypeError('Arguments must be instances of ConfigTree')
 
-    __lib = cdll.LoadLibrary(libpath)
+    __lib = load_library(libpath)
     __tree_merge = __lib.tree_merge
     __tree_merge.argtypes = [c_bool, c_void_p, c_void_p]
     __tree_merge.restype = c_void_p
@@ -622,7 +654,7 @@ def mask_inclusive(left, right, libpath=LIBPATH):
         raise TypeError('Arguments must be instances of ConfigTree')
 
     try:
-        __lib = cdll.LoadLibrary(libpath)
+        __lib = load_library(libpath)
         __mask_tree = __lib.mask_tree
         __mask_tree.argtypes = [c_void_p, c_void_p, c_bool]
         __mask_tree.restype = c_void_p
@@ -647,7 +679,7 @@ def mask_exclusive(left, right, libpath=LIBPATH):
         raise TypeError('Arguments must be instances of ConfigTree')
 
     try:
-        __lib = cdll.LoadLibrary(libpath)
+        __lib = load_library(libpath)
         __mask_tree = __lib.mask_tree
         __mask_tree.argtypes = [c_void_p, c_void_p, c_bool]
         __mask_tree.restype = c_void_p
@@ -684,7 +716,7 @@ def subtree_from_partial(
     path_str = ' '.join(map(str, path)).encode()
 
     try:
-        __lib = cdll.LoadLibrary(libpath)
+        __lib = load_library(libpath)
         __subtree_from_partial = __lib.subtree_from_partial
         __subtree_from_partial.argtypes = [c_void_p, c_void_p, c_void_p, c_char_p]
         __subtree_from_partial.restype = c_void_p
@@ -711,7 +743,7 @@ def subtree_from_partial(
 
 def reference_tree_to_json(from_dir, to_file, internal_cache='', libpath=LIBPATH):
     try:
-        __lib = cdll.LoadLibrary(libpath)
+        __lib = load_library(libpath)
         __reference_tree_to_json = __lib.reference_tree_to_json
         __reference_tree_to_json.argtypes = [c_char_p, c_char_p, c_char_p]
         __get_error = __lib.get_error
@@ -729,7 +761,7 @@ def reference_tree_to_json(from_dir, to_file, internal_cache='', libpath=LIBPATH
 
 def merge_reference_tree_cache(cache_dir, primary_name, result_name, libpath=LIBPATH):
     try:
-        __lib = cdll.LoadLibrary(libpath)
+        __lib = load_library(libpath)
         __merge_reference_tree_cache = __lib.merge_reference_tree_cache
         __merge_reference_tree_cache.argtypes = [c_char_p, c_char_p, c_char_p]
         __get_error = __lib.get_error
@@ -747,7 +779,7 @@ def merge_reference_tree_cache(cache_dir, primary_name, result_name, libpath=LIB
 
 def interface_definitions_to_cache(from_dir, cache_path, libpath=LIBPATH):
     try:
-        __lib = cdll.LoadLibrary(libpath)
+        __lib = load_library(libpath)
         __interface_definitions_to_cache = __lib.interface_definitions_to_cache
         __interface_definitions_to_cache.argtypes = [c_char_p, c_char_p]
         __get_error = __lib.get_error
@@ -763,7 +795,7 @@ def interface_definitions_to_cache(from_dir, cache_path, libpath=LIBPATH):
 
 def reference_tree_cache_to_json(cache_path, render_file, libpath=LIBPATH):
     try:
-        __lib = cdll.LoadLibrary(libpath)
+        __lib = load_library(libpath)
         __reference_tree_cache_to_json = __lib.reference_tree_cache_to_json
         __reference_tree_cache_to_json.argtypes = [c_char_p, c_char_p]
         __get_error = __lib.get_error
@@ -785,7 +817,7 @@ def validate_tree_filter(
     libpath=LIBPATH,
 ):
     try:
-        __lib = cdll.LoadLibrary(libpath)
+        __lib = load_library(libpath)
         __validate_tree_filter = __lib.validate_tree_filter
         __validate_tree_filter.argtypes = [c_void_p, c_char_p, c_char_p]
         __get_error = __lib.get_error
@@ -832,7 +864,7 @@ class DiffTree:
         self.left = left
         self.right = right
 
-        self.__lib = cdll.LoadLibrary(libpath)
+        self.__lib = load_library(libpath)
 
         self.__diff_tree = self.__lib.diff_tree
         self.__diff_tree.argtypes = [c_char_p, c_void_p, c_void_p]
