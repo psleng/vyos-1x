@@ -30,16 +30,43 @@ def yes_no(prompt):
         print("Please answer y or n.")
 
 
-def reboot_system():
+def yes_no_default_yes(prompt):
+    while True:
+        answer = input(prompt).strip().lower()
+
+        if answer in ("", "y", "yes"):
+            return True
+
+        if answer in ("n", "no"):
+            return False
+
+        print("Please answer y or n.")
+
+
+def recovery_shell():
     print()
-    print("Syncing filesystem...")
+    print("Dropping to recovery shell.")
+    print()
+
+    os.execv("/bin/sh", ["/bin/sh"])
+
+
+def reboot_system():
+
     os.sync()
 
-    print("Rebooting...")
-    subprocess.run(["reboot", "-f"])
+    print()
+    print("Reboot required.")
 
-    while True:
-        pass
+    if yes_no_default_yes("Proceed? [Y/n]: "):
+        print()
+        print("Rebooting...")
+        subprocess.run(["reboot", "-f"])
+
+        while True:
+            pass
+
+    recovery_shell()
 
 
 def mount_firmware_partition():
@@ -52,8 +79,6 @@ def mount_firmware_partition():
     )
 
     if result.returncode != 0:
-        print("Mounting /dev/mmcblk0p3 on /mnt/mmc")
-
         subprocess.run(
             [
                 "mount",
@@ -69,8 +94,6 @@ def mount_firmware_partition():
         raise RuntimeError(
             f"Unable to locate firmware directory: {BOOT_DIR}"
         )
-
-    print(f"Firmware partition mounted at {BOOT_DIR}")
 
 
 def get_running_version():
@@ -120,6 +143,7 @@ def delete_installed_versions(versions):
 
         print("  Done")
 
+
 def clone_default_firmware(version):
     source_dir = BOOT_DIR / "default-firmware"
     target_dir = BOOT_DIR / version
@@ -155,23 +179,15 @@ def clone_default_firmware(version):
     old_squashfs = squashfs_files[0]
     new_squashfs = target_dir / f"{version}.squashfs"
 
-    print(
-        f"Renaming {old_squashfs.name} -> {new_squashfs.name}"
-    )
-
     old_squashfs.rename(new_squashfs)
 
 
 def create_grub_entry(version):
-    print()
-    print("Creating GRUB menu entry")
 
     grub.version_add(
         version_name=version,
         root_dir=ROOT_DIR
     )
-
-    print("Updating current/default boot target")
 
     grub.set_current_default(
         version_name=version,
@@ -180,9 +196,10 @@ def create_grub_entry(version):
 
 
 def main():
+
     print()
     print("=================================================")
-    print("              IOLAN Recovery Mode")
+    print("                iGOS Recovery Mode")
     print("=================================================")
     print()
 
@@ -196,7 +213,7 @@ def main():
     if not yes_no("Continue recovery? [y/N]: "):
         print()
         print("Recovery cancelled.")
-        reboot_system()
+        recovery_shell()
 
     versions_to_delete = get_versions_to_delete()
 
@@ -223,22 +240,15 @@ def main():
         print("  None")
 
     print()
-    print("The following items will be preserved:")
-    print()
-    print("  default-firmware")
-    print("  grub")
-    print("  efi")
-
-    print()
     print("The following firmware version will be created:")
     print()
     print(f"  {version}")
     print()
 
-    if not yes_no("DELETE and RECOVER? [y/N]: "):
+    if not yes_no("Proceed? [y/N]: "):
         print()
         print("Recovery cancelled.")
-        reboot_system()
+        recovery_shell()
 
     print()
     print("Starting recovery...")
@@ -264,11 +274,8 @@ def main():
         print("No firmware versions were removed.")
 
     print()
-    print(f"Created firmware version: {version}")
-    print(f"UUID: {grub.gen_version_uuid(version)}")
-    print()
-    print("Factory firmware preserved:")
-    print("  default-firmware")
+    print("Created firmware version:")
+    print(f"  {version}")
     print()
     print("Recovery completed successfully.")
 

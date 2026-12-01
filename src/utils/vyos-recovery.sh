@@ -3,7 +3,7 @@
 exec </dev/ttyS0 >/dev/ttyS0 2>&1
 
 echo
-echo "Starting IOLAN Recovery..."
+echo "Starting iGOS Recovery..."
 echo
 
 if [ ! -x /usr/bin/python3 ]; then
