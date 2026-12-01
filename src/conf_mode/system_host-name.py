@@ -129,6 +129,23 @@ def verify(hosts):
 def generate(config):
     pass
 
+def set_system_name_server_tags(hc, config):
+    """Choose which tagged name servers go into resolv.conf.
+
+    Only the tags derived from this configuration are replaced: our own
+    (system) and dhcp-/dhcpv6-<interface> from 'system name-server
+    <interface>'. Tags added at runtime by other sources stay, e.g. the
+    cellular carrier DNS tag of a wwan interface; dropping it would leave the
+    router without DNS on cellular until the bearer reconnects.
+    """
+    owned = [tag for tag in hc.get_name_server_tags_system()
+             if tag == hostsd_tag or tag.startswith(('dhcp-', 'dhcpv6-'))]
+    hc.delete_name_server_tags_system(owned)
+    hc.add_name_server_tags_system([hostsd_tag])
+
+    for intf in config['nameservers_dhcp_interfaces']:
+        hc.add_name_server_tags_system([f'dhcp-{intf}', f'dhcpv6-{intf}'])
+
 def apply(config):
     if config is None:
         return None
@@ -147,13 +164,7 @@ def apply(config):
         if config['nameserver']:
             hc.add_name_servers({hostsd_tag: config['nameserver']})
 
-        # add our own tag's (system) nameservers and search to resolv.conf
-        hc.delete_name_server_tags_system(hc.get_name_server_tags_system())
-        hc.add_name_server_tags_system([hostsd_tag])
-
-        # this will add the dhcp client nameservers to resolv.conf
-        for intf in config['nameservers_dhcp_interfaces']:
-            hc.add_name_server_tags_system([f'dhcp-{intf}', f'dhcpv6-{intf}'])
+        set_system_name_server_tags(hc, config)
 
         hc.delete_hosts([hostsd_tag])
         if config['static_host_mapping']:
