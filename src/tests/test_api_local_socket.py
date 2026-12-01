@@ -260,6 +260,60 @@ class TestBackgroundKeepsCaller(unittest.TestCase):
         self.assertEqual(seen, ['alice', 'bob'])
 
 
+@unittest.skipIf(httpx is None, 'needs fastapi and httpx')
+class TestCloudAuthUsesAgentSocket(unittest.TestCase):
+    """/auth service=cloud calls the agent's Unix socket, not nginx over HTTPS."""
+
+    def auth(self, socket_path, **fields):
+        from api import cloud_agent
+        from api.rest.models import AuthModel
+        from api.rest.routers import auth_op
+
+        with patch.object(cloud_agent, 'AGENT_SOCKET', socket_path):
+            return asyncio.run(auth_op(AuthModel(service='cloud', **fields)))
+
+    def test_session_check_goes_to_agent_socket(self):
+        import json
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+        from socketserver import UnixStreamServer
+
+        seen = []
+
+        class Agent(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = self.rfile.read(int(self.headers['Content-Length']))
+                seen.append((self.path, json.loads(body)))
+                reply = json.dumps({'s1': True}).encode()
+                self.send_response(200)
+                self.send_header('Content-Length', str(len(reply)))
+                self.end_headers()
+                self.wfile.write(reply)
+
+            def log_message(self, *args):
+                pass
+
+        class Server(UnixStreamServer, HTTPServer):
+            def server_bind(self):
+                UnixStreamServer.server_bind(self)
+                self.server_name, self.server_port = 'agent', 0
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, 'local-api.sock')
+            server = Server(path, Agent)
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                reply = self.auth(path, op='validate_batch', sids=['s1'])
+            finally:
+                server.shutdown()
+                server.server_close()
+
+            missing = self.auth(path, op='validate_batch', sids=['s1'])
+
+        self.assertEqual(json.loads(reply.body)['data'], {'s1': True})
+        self.assertEqual(seen, [('/perlecloud/sessions/batch', ['s1'])])
+        self.assertEqual(missing.status_code, 502)
+
+
 class TestCommitLogUser(unittest.TestCase):
     def get_user(self, login, commit_user):
         from vyos.config_mgmt import ConfigMgmt

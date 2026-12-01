@@ -52,6 +52,8 @@ from vyos.configsession import ConfigSessionError
 from ..background import BackgroundOpManager
 from ..background import BackgroundOpError
 from ..caller import Caller
+from ..cloud_agent import AgentHTTPError
+from ..cloud_agent import agent_request
 from ..caller import find_key_id
 from ..caller import get_caller
 from ..caller import is_local
@@ -1048,14 +1050,11 @@ async def auth_op(data: AuthModel):
     op = data.op
     service = data.service
 
-    state = SessionState()
-    session = state.session
-    env = session.get_session_env()
-
-    # Read-only lookup: no config lock, and off the event loop
-    port = await run_in_threadpool(_https_port, env)
-
     if service == 'saml':
+        state = SessionState()
+        env = state.session.get_session_env()
+        # Read-only lookup: no config lock, and off the event loop
+        port = await run_in_threadpool(_https_port, env)
         base_url = f'https://127.0.0.1:{port}/sso/saml/v2'
 
         try:
@@ -1098,44 +1097,29 @@ async def auth_op(data: AuthModel):
             LOG.critical(traceback.format_exc())
             return error(500, 'An internal error occurred. Check the logs for details.')
     elif service == 'cloud':
-        base_url = f'https://127.0.0.1:{port}/perlecloud'
-
         try:
             if op == 'jwks':
-                req = await run_in_threadpool(
-                    requests.get,
-                    f'{base_url}/.well-known/jwks.json',
-                    timeout=10,
-                    verify=False,
+                reply = await run_in_threadpool(
+                    agent_request, 'GET', '/.well-known/jwks.json'
                 )
-                req.raise_for_status()
-                return success(req.json())
+                return success(reply)
             elif op == 'validate':
                 sid = quote(data.sid or '', safe='')
-                req = await run_in_threadpool(
-                    requests.get,
-                    f'{base_url}/sessions/{sid}',
-                    timeout=10,
-                    verify=False,
-                )
-                req.raise_for_status()
-                return success(req.json().get('active', False))
+                reply = await run_in_threadpool(agent_request, 'GET', f'/sessions/{sid}')
+                return success(reply.get('active', False))
             elif op == 'validate_batch':
-                req = await run_in_threadpool(
-                    requests.post,
-                    f'{base_url}/sessions/batch',
-                    json=data.sids,
-                    timeout=10,
-                    verify=False,
+                reply = await run_in_threadpool(
+                    agent_request, 'POST', '/sessions/batch', data.sids
                 )
-                req.raise_for_status()
-                return success(req.json())
+                return success(reply)
             else:
                 return error(400, f"'{op}' is not a valid operation")
-        except requests.exceptions.Timeout:
+        except TimeoutError:
             return error(500, 'PerleCLOUD authentication API timed out')
-        except requests.exceptions.HTTPError as e:
+        except AgentHTTPError as e:
             return error(502, f'PerleCLOUD authentication API: {e}')
+        except OSError as e:
+            return error(502, f'PerleCLOUD authentication API unavailable: {e}')
         except Exception:
             LOG.critical(traceback.format_exc())
             return error(500, 'An internal error occurred. Check the logs for details.')
