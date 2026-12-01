@@ -38,7 +38,7 @@ This document offers two approaches. Both start from the same findings (§0,
 | Cloud on cellular | Block it (`egress`) or let the cloud slow polling (`nextPollDelay`) | Metered duty cycle (§2–§7), or block it (`egress`) |
 | Alerts to the cloud | Cloud reads history through the gateway (§15.1) | Plus push (`DEVICE_EVENT`, §15.3) |
 | Cloud user roles on the device | Passed in `PROXY_CONNECT` (small cloud change) | Passed with every session and tunnel |
-| Router API access | GUI and agent use a root-only local API socket, no keys; cloud holds no key and sends the user's role (§11.2, §19.9) | Same |
+| Router API access | GUI and agent use a root-only local API socket, no keys; cloud holds no key; cloud GUI sessions carry a level (§11.2, §19.9) | Same |
 | PerleCLOUD effort | **Small** (a few optional fields; status display) | **Large** (relay, browser clients, store-and-forward) |
 | Device effort | Small–medium | Medium–large |
 
@@ -760,8 +760,9 @@ Proposal:
 
 Today the router HTTP API key is the same on every unit and is shipped in the
 GUI package, the cloud agent package and the default configuration (security
-findings G1, G11). Every gateway call also requires the cloud to supply it
-(§0.6).
+findings G1, G11). The gateway as first written required the cloud to supply
+it (§0.6); PerleCLOUD has never used the gateway (it calls only the agent's
+built-in routes), so no cloud ever held a key.
 
 Why a key exists at all: the API server listens only on a Unix socket
 (`/run/api.sock`, `vyos-http-api-server`), and nginx publishes it on port 443
@@ -785,12 +786,24 @@ they could not already do. Replace keys for these internal callers with:
    acting user (e.g. `X-Igos-User: alice`, `X-Igos-Via: gui` or
    `cloud`), which the API trusts only on the local socket and uses for
    commit-log attribution (`igos-gui-security-findings.md` §5h).
-   The agent sends the cloud user (e.g. `jsmith@example.com`, via `cloud`).
+   The cloud is one identity on the router: the agent sends
+   `X-Igos-User: PerleCLOUD`, `X-Igos-Via: cloud`, the same as cloud GUI
+   sessions.
 5. **The cloud never holds a router key.** The agent sends gateway requests
    over the local socket (§19.9). PerleCLOUD sends none and stores none.
-6. **Authorization by cloud role, not by key possession.** The cloud sends the
-   user's role with each request; the agent enforces what each role may call
-   and logs every call with the cloud user (§19.9).
+6. **Authorization in PerleCLOUD, not by key possession.** PerleCLOUD decides
+   which of its users may send which requests; the agent applies no level to
+   gateway calls or built-in routes (§19.9). The router GUI is the exception:
+   a cloud GUI session carries a level (`role` in `PROXY_CONNECT`:
+   `operator`, `operator+`, `administrator`) that the GUI enforces.
+
+**Cloud identity (decided 2026-12-01).** PerleCLOUD acts on the router as one
+identity, `PerleCLOUD`, and never sends its users down. Per-user
+responsibility — users, their roles, the audit of who did what — stays in
+PerleCLOUD, as in other central-management systems, and PerleCLOUD restricts
+what it sends. Only cloud GUI sessions carry a level, which the router GUI
+enforces. Fields that would carry a cloud user (`userId`, `userName`, a
+`user` object) are not used.
 7. **Operator keys stay.** Keys configured under `service https api keys`
    (any number) keep working for remote API clients through nginx, from the
    networks listed in `service https allow-client address`. Once the shipped
@@ -871,7 +884,7 @@ repositories.
 | --- | --- | --- |
 | 1 | vyos-1x: local socket, key optional there (any key sent is ignored), identity headers honoured only there and cleared by nginx, commit-attribution plumbing | Yes — additive; `/run/api.sock` unchanged |
 | 1 | vyos-1x: API nginx location loopback-only (already so since `5d1cf09d6`); `service https allow-client` fixed so it grants remote API access | Yes — the GUI and agent call `127.0.0.1`; there are no remote API users today, so no migration is needed |
-| 2 | flask-react-dev and igos-cloud-proxy switch to the local socket and stop sending keys (either order) | Yes, once step 1 is installed |
+| 2 | flask-react-dev and igos-cloud-proxy switch to the local socket and stop using keys (either order; both done 2026-11-30 / 2026-12-01) | Yes, once step 1 is installed |
 | 3 | igOS migration removing the shipped `myid` key; remove the key from vyos-build `config.boot.default.igos` and model defaults | Only after step 2 — earlier, the GUI and agent would lose API access |
 
 Step 3 is enforced with package version constraints (`Breaks:` / `Depends:`
@@ -1272,12 +1285,13 @@ service cloud remote-access
   own DNS, NTP, updates or cloud connection.
 - `metered allow|deny` here applies to tunnels; `service cloud egress` (§9)
   applies to all cloud traffic and takes precedence.
-- The cloud must send the user's role; below `role` is refused. This fixes the
+- The cloud must send its level; below `role` is refused. This fixes the
   hard-coded administrator for this path.
 - No router session cookie is ever added to tunnel traffic.
-- Op-mode: `show cloud remote-access sessions` (user, target, start, bytes,
+- Op-mode: `show cloud remote-access sessions` (level, target, start, bytes,
   idle), `reset cloud remote-access session <id>`.
-- Every open and close is logged with cloud user, target, duration and bytes,
+- Every open and close is logged with the tunnel id, level, target, duration
+  and bytes (the tunnel id ties it to the cloud's own audit),
   and offered as a `cloud-remote-access` alert type in
   `igos-alerting-design.md`.
 - Router-originated connections to LAN targets pass the firewall `output`
@@ -1364,7 +1378,7 @@ Independent of the polling / metered-link redesign (§2–§7).
 6. Relay certificate trust on the router: public CA, or pinned to PerleCLOUD
    (ties to DevID mTLS, §11).
 7. Phase 2 GUI single sign-on: keep the `IGOS_CLOUD_SESSION` JWT (with the
-   cloud user's real role) or a different mechanism.
+   cloud's level) or a different mechanism.
 8. Should the router's own lookups also query its DNS forwarding service
    (local zones, forwarded domains) — automatically when `remote-access` is
    enabled?
@@ -1390,8 +1404,8 @@ What each team needs from this document, and what is still open. Rows marked
    always grants administrator (§0.6). Option 1 passes it in `PROXY_CONNECT`
    (§18.3).
 3. **No API key in the cloud** (§11.2, §19.9): the agent reaches the API over
-   the root-only local socket; the cloud stops sending `body.key` once the
-   device advertises `GATEWAY_LOCAL_AUTH`, and sends the user's role instead.
+   the root-only local socket; the cloud never sends a key (the gateway refuses
+   `body.key`).
 
 ### 17.2 Cloud (PerleCLOUD) team
 
@@ -1399,7 +1413,7 @@ What each team needs from this document, and what is still open. Rows marked
 | --- | --- | --- |
 | **O1** Capability report and `UNSUPPORTED_COMMAND` | §19.1 | Drafted. To confirm: the cloud ignores unknown `messageParams` fields |
 | **O1** Optional `role` in `PROXY_CONNECT` | §18.3 | Drafted |
-| **O1** Gateway: stop sending `body.key`, send `user` with role | §11.2, §19.9 | Drafted; per-role endpoint list to agree |
+| **O1** Gateway: no key | §11.2, §19.9 | Agent side done 2026-12-01 (`body.key` refused). The cloud does not use the gateway yet |
 | **O1** `nextPollDelay` for metered devices | §18.2 | Drafted; choose the delay |
 | **O1** Status display | §8, §18.1 | States and reasons, including `blocked` (and `standby` in Option 2) |
 | **O1** Alert reading | §15.1–15.2, §19.8 f | Drafted; exact GraphQL query and `--raw` output schema to be fixed with the alerting implementation |
@@ -1507,8 +1521,8 @@ and mostly optional.
 - **Cloud user role.** New optional `PROXY_CONNECT` parameter
   `role` (`administrator` | `operator+` | `operator`), placed in the session
   JWT. Absent → `administrator` (today's behavior, for compatibility).
-- **Audit.** Log each `PROXY_CONNECT` (proxy id, role, user if supplied) and
-  each request to a non-GUI target.
+- **Audit.** Log each `PROXY_CONNECT` (proxy id, level) and each request to
+  a non-GUI target.
 - **Fixes:** poll retry without delay, binary request bodies (Appendix A).
 
 ### 18.4 Alerts
@@ -1531,7 +1545,7 @@ alerting design is implemented. No push.
 | igos-cloud-proxy | §18.1, `egress` check (§18.2), §18.3, §18.5, §18.7, Appendix A | Small–medium |
 | vyos-1x | `service cloud egress` and optional `remote-access` subset (XML, `verify()`, render); `register` → SIGHUP; `show cloud status` state/reason; restart only on change; root-only local API socket with key-less auth and trusted acting user, migration removing the shipped key (§18.7) | Small |
 | flask-react-dev | Status widget states and reasons; connect/disconnect through config; web CLI URL fix (local use); call the API on the local socket, drop the key from `.env` | Small |
-| PerleCLOUD | Show device state/reason; optional `role` in `PROXY_CONNECT`; set `nextPollDelay` for metered devices; ignore the `device` block if unused; handle `UNSUPPORTED_COMMAND`; read alert history; stop sending `body.key`, send the user's role on gateway calls (§18.7) | Small |
+| PerleCLOUD | Show device state/reason; optional `role` in `PROXY_CONNECT`; set `nextPollDelay` for metered devices; ignore the `device` block if unused; handle `UNSUPPORTED_COMMAND`; read alert history; never send a key on gateway calls (§18.7) | Small |
 
 **What Option 1 does not give:** SSH (LAN devices, router, serial ports); the
 web CLI from the cloud; VNC, RDP, GPS live view; WebSockets through the cloud;
@@ -1553,15 +1567,15 @@ and is small:
   (`X-Igos-User`, `X-Igos-Via`) only there; igOS migration removing the
   shipped key entry; drop the key from `config.boot.default.igos`.
 - igos-cloud-proxy: call the API (built-in routes and gateway) over the local
-  socket, no key; drop `VYOS_API_KEY` from `cloud-env.conf`; send the cloud
-  user as the acting user; enforce the per-role endpoint list and log each call
-  (§19.9). In Option 1 the role arrives as an optional `user` object
-  (`id`, `name`, `role`) in the `EXECUTE_REST_COMMAND` parameters; absent →
-  `administrator` (today's effective behavior) until the cloud sends it.
+  socket, no key, as `PerleCLOUD` via `cloud`; drop `cloud-env.conf`; refuse
+  `body.key` (§19.9). The GUI session level arrives as an optional `role` in
+  `PROXY_CONNECT`; absent → `administrator` (today's effective behavior) until
+  the cloud sends it.
+  **Done 2026-12-01** (branch `dev/jf-fips-cryptography`).
 - flask-react-dev: call the API over the local socket instead of
   `https://127.0.0.1:443`; drop `VYOS_APIKEY` from `.env`; send the acting
   GUI user.
-- PerleCLOUD: stop sending `body.key`; send the user's role.
+- PerleCLOUD: send `role` in `PROXY_CONNECT`; never a key.
 
 ---
 
@@ -1584,8 +1598,7 @@ first `GET_NEXT_COMMAND` after each proxy start, and again whenever it changes
   "proxyVersion": "2.0.0",
   "capabilities": [
     "EXECUTE_REST_COMMAND", "PROXY_CONNECT", "PROXY_CONNECT_ROLE",
-    "TUNNEL_OPEN", "TUNNEL_CLOSE", "DEVICE_EVENT", "EVENT_HANDLER_ALERTS",
-    "GATEWAY_LOCAL_AUTH"
+    "TUNNEL_OPEN", "TUNNEL_CLOSE", "DEVICE_EVENT", "EVENT_HANDLER_ALERTS"
   ],
   "tunnel": {
     "subprotocols": ["igos-tunnel.v1"],
@@ -1628,8 +1641,7 @@ Unknown command reply (proxy → cloud):
   "maxDuration": 3600,
   "maxBytes": 52428800,
   "keepalive": 60,
-  "user": {"id": "u-1234", "name": "jsmith@example.com", "role": "administrator"},
-  "client": {"address": "203.0.113.7"}
+  "role": "administrator"
 }
 ```
 
@@ -1642,8 +1654,7 @@ Unknown command reply (proxy → cloud):
 | `subprotocol` | no | Default `igos-tunnel.v1`; must be in `tunnel.subprotocols` |
 | `idleTimeout`, `maxDuration`, `maxBytes` | no | The lower of the cloud's and the router's configured limit applies |
 | `keepalive` | no | Seconds between WebSocket pings; default 60 |
-| `user` | yes | `role` checked against `remote-access role`; `id`/`name` for audit |
-| `client.address` | no | End user's address, for audit only |
+| `role` | yes | Cloud level, checked against `remote-access role` |
 
 ### 19.3 `TUNNEL_OPEN_RESPONSE` (proxy → cloud)
 
@@ -1886,56 +1897,42 @@ proxy (protocol 1)                     PerleCLOUD
   │                                     │ use PROXY_CONNECT and gateway only
 ```
 
-### 19.9 Gateway authorization (local socket, cloud role)
+### 19.9 Gateway authorization (local socket, no key)
 
 Replaces "caller must supply `body.key`" (`igos-cloud-proxy`
-`docs/vyos-gateway.md`). Applies to both options (§11.2, §18.7).
+`docs/vyos-gateway.md`). Applies to both options (§11.2, §18.7). Implemented
+in igos-cloud-proxy on 2026-12-01.
 
-**Request.** `EXECUTE_REST_COMMAND` to `/api/v1.1/managed-devices/vyos` gains
-a `user` object; `body.key` is no longer sent:
+**Request.** `EXECUTE_REST_COMMAND` to `/api/v1.1/managed-devices/vyos`
+carries no API key and no user (§11.2, Cloud identity):
 
 ```json
 {
   "restCommandUri": "/api/v1.1/managed-devices/vyos",
   "requestMethod": "POST",
   "taskId": "cloud-request-123",
-  "user": {"id": "u-1234", "name": "jsmith@example.com", "role": "operator"},
   "commandBody": "{\"endpoint\":\"/show\",\"body\":{\"data\":{\"op\":\"show\",\"path\":[\"version\"]}}}"
 }
 ```
 
 **Agent behavior.**
 
-1. Check `user.role` against the endpoint table below; refuse with `403`
-   (`{"error": "role not allowed"}`) otherwise.
-2. Send the request to the API over the root-only local socket
-   (`/run/api-local.sock`, §11.2) with no key, and with the acting user
-   (`X-Igos-User: <user.name>`, `X-Igos-Via: cloud`) so commits are
-   attributed to the cloud user. Any `body.key` or GraphQL `key` variable the
-   cloud still sends is removed.
-3. Log the call: cloud user, role, endpoint, operation, result status.
+1. Send the request to the API over the root-only local socket
+   (`/run/api-local.sock`, §11.2) with no key, as `X-Igos-User: PerleCLOUD`,
+   `X-Igos-Via: cloud`; the router's commit log shows
+   `by PerleCLOUD via cloud`.
+2. Refuse a request with `body.key` (`400`); GraphQL documents need no `key`
+   argument.
+3. Apply no level: PerleCLOUD decides which of its users may send which
+   requests, and keeps the audit of who asked. The cloud's `taskId` links a
+   router-side commit to that audit.
 
-**Per-role endpoints (proposal; §13 item 9):**
+The router GUI is the only place a cloud level applies: `role` in
+`PROXY_CONNECT` goes into the GUI session cookie (§18.3) and the GUI enforces
+it.
 
-| Endpoint | operator | operator+ | administrator |
-| --- | --- | --- | --- |
-| `/info`, `/retrieve`, `/show` | ✔ | ✔ | ✔ |
-| `/graphql` queries | ✔ | ✔ | ✔ |
-| `/generate`, `/reset`, `/traceroute`, `/renew` | | ✔ | ✔ |
-| `/graphql` mutations | | | ✔ |
-| `/configure`, `/configure-section`, `/config-file`, `/image`, `/container-image`, `/import-pki`, `/reboot`, `/poweroff` | | | ✔ |
-| Built-in `cli` (tech-support) route | | | ✔ |
-
-Telling GraphQL queries from mutations needs the agent to parse the operation
-type (e.g. `graphql-core`) or an allow-list of operation names — to decide.
-
-**Compatibility.**
-
-- The agent advertises `GATEWAY_LOCAL_AUTH` in its capabilities (§19.1). The
-  cloud stops sending `body.key` only to devices that advertise it.
-- During transition the agent ignores any `body.key` the cloud still sends.
-- No `user` object → treated as `administrator` (today's effective behavior)
-  until the cloud sends roles; a `service cloud` option can later require it.
+**Compatibility.** None needed: PerleCLOUD has not used the gateway yet (only
+the agent's built-in routes), so no cloud request ever carried a key.
 
 ---
 
