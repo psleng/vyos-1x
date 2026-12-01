@@ -827,6 +827,36 @@ GUI follow-ups from this trace:
 - **Set a timeout on the Flask→API `requests` call** consistent with the
   above (> 120 s wait + commit), so a hung API can't pin a greenlet forever.
 
+**Status 2026-12-01 (flask-react-dev, tested on the reference unit).** A scan
+found 71 functions in 46 files that commit config; 38 send the hidden
+"Success" event before the commit and 28 write the local DB before it. Rather
+than reorder each page, the fix is central (`core/api/http/config_write.py`,
+hooked on the `/webapi` blueprint):
+
+- **Success after the commit — done.** During a `/webapi` write request,
+  Socket.IO `notification` events are held and sent when the request ends. If
+  any commit in the request failed, visible success popups are dropped; the
+  hidden `ignore` events still go out so the page leaves its "saving" state.
+- **Local DB on failure — done (re-sync).** If a commit failed, the GUI
+  reloads its cache from the router. `refresh_config()` only refreshed
+  sections present on the router, so the tables of a section that is absent
+  kept their rows. It now clears them (`clear_absent_sections`). This also
+  fixes stale GUI rows after a section is deleted from the CLI.
+- **Timeout — done:** 10 s connect, 280 s read for `/configure` (above the
+  120 s lock wait plus a commit, below nginx's 300 s).
+- **Non-2xx on failure — not done.** Error handling differs per page; left
+  for a page-by-page pass.
+- **Keep the user's edits — not done.** A React change; the General Routing
+  pilot needs a React build.
+- **Background operations for config writes — not done** (later, with fix D).
+
+| Test (commit lock held 150 s unless noted) | Before | After |
+|---|---|---|
+| Syslog save while busy | "Success" popup at 3 s; failure at 131 s | No success popup; error at 132.6 s with the response |
+| Syslog save, router idle | Popup before the commit ran | Popup when the commit returns |
+| DNS forwarding save while busy | GUI kept the uncommitted values | GUI matches the router (no forwarding) |
+| DNS forwarding deleted from the CLI, then any GUI re-sync | GUI kept the deleted values | GUI row cleared |
+
 #### 5.2.2 To consider: process-wide output redirection in Perle GraphQL scripts (found 2026-11-17)
 
 `perle_image_mutation.add_system_image()`
@@ -1067,3 +1097,8 @@ the threadpool (§2), E.2 solved for the GUI by the local API socket (§5.1 E,
 the failure reason (§5.2.2). Related, not concurrency: importing `vyos.config`
 dropped from ~4.2 s to ~1.2 s (lazy imports, `1a3644c85`), which halves
 op-mode commands such as `/show`.
+
+**2026-12-01 (GUI save flow)** — §5.2.1 follow-ups partly done in the GUI:
+success shown only after the commit, cache re-synced on failure (and cleared
+for sections absent on the router), and a `/configure` timeout. Non-2xx on
+failure, keeping edits, and background config writes remain.
