@@ -784,7 +784,7 @@ they could not already do. Replace keys for these internal callers with:
 4. **Acting user on every request.** Callers on the local socket send the
    acting user (e.g. `X-Igos-User: alice`, `X-Igos-Via: gui` or
    `cloud`), which the API trusts only on the local socket and uses for
-   commit-log attribution (`igos-gui-user-accounting-design.md` §6.3, §10.4).
+   commit-log attribution (`igos-gui-security-findings.md` §5h).
    The agent sends the cloud user (e.g. `jsmith@example.com`, via `cloud`).
 5. **The cloud never holds a router key.** The agent sends gateway requests
    over the local socket (§19.9). PerleCLOUD sends none and stores none.
@@ -882,7 +882,7 @@ Follow-up (optional): vyos-1x has no GUI configuration today — only
 installed it. A small vyos-1x-owned node (e.g. `service https gui`) could
 later hold GUI enable/disable, idle timeout from `system login timeout`,
 whether cloud GUI access is allowed, and the GUI's local group if Flask stops
-running as root (`igos-gui-user-accounting-design.md` §5.4, §11). Not needed
+running as root. Not needed
 for this change.
 
 ### 11.3 Alternatives considered
