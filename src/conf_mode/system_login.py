@@ -473,6 +473,22 @@ def verify(login):
                         f'User {user} is configured as an operator but is not assigned to any operator groups'
                     )
 
+    for group, group_config in (login.get('operator_group') or {}).items():
+        if 'password_reset' not in group_config:
+            continue
+        policy = dict_search('command_policy.allow', group_config) or []
+        # Same matching as vyos-op-run: each word equal or '*', and a
+        # shorter policy allows every command below it
+        command = ['set', 'system', 'login', 'user', 'USER', 'password']
+        allows = lambda words: len(words) <= len(command) and all(  # noqa: E731
+            w in ('*', c) for w, c in zip(words, command))
+        if not any(allows(p.split()) for p in policy):
+            Warning(
+                f'Operator group "{group}" has password-reset, but its command '
+                f'policy does not allow "set system login user": its members '
+                f'cannot run the command.'
+            )
+
     if 'user' in login:
         for user, user_config in login['user'].items():
             if 'serial' in user_config:

@@ -38,6 +38,12 @@
                   </leafNode>
                 </children>
               </node>
+              <leafNode name="password-reset">
+                <properties>
+                  <help>Allow members to set the password of operator users</help>
+                  <valueless/>
+                </properties>
+              </leafNode>
             </children>
           </tagNode>
           <tagNode name="user">
