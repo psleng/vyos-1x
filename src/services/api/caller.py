@@ -23,7 +23,8 @@ Requests arrive on one of two Unix sockets:
   Only root processes on the unit (the GUI, the cloud agent) can connect, so
   the socket permission is the authorization and no key is needed. Only here
   may the caller assert the acting user (``X-Igos-User``) and channel
-  (``X-Igos-Via``) for commit-log attribution.
+  (``X-Igos-Via``) for commit-log attribution, and the user's level
+  (``X-Igos-Level``, enforced by api.levels).
 
 The caller is kept in a ContextVar, not on the shared SessionState, so
 concurrent requests cannot see each other's identity.
@@ -44,6 +45,8 @@ SCOPE_LOCAL = 'igos.api_local'
 
 USER_HEADER = 'x-igos-user'
 VIA_HEADER = 'x-igos-via'
+LEVEL_HEADER = 'x-igos-level'
+_LEVELS = ('operator', 'operator+', 'administrator')
 
 # The commit log uses '|' as field separator; keep values to a safe charset
 _USER_RE = re.compile(r'[A-Za-z0-9._@+-]{1,64}')
@@ -56,6 +59,8 @@ class Caller:
     key_id: Optional[str] = None
     user: Optional[str] = None
     via: Optional[str] = None
+    # Level of the acting user (local socket only); None: not limited
+    level: Optional[str] = None
 
 
 _caller: ContextVar[Optional[Caller]] = ContextVar('igos_api_caller', default=None)
@@ -103,10 +108,15 @@ def _clean(value: Optional[str], pattern: re.Pattern) -> Optional[str]:
 
 def local_caller(headers) -> Caller:
     """Caller for a local-socket request; invalid identity headers are dropped"""
+    level = headers.get(LEVEL_HEADER)
+    if level is not None and level not in _LEVELS:
+        # An unknown level must not mean "not limited"
+        level = 'operator'
     return Caller(
         local=True,
         user=_clean(headers.get(USER_HEADER), _USER_RE),
         via=_clean(headers.get(VIA_HEADER), _VIA_RE),
+        level=level,
     )
 
 

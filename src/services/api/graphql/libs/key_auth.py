@@ -14,6 +14,7 @@
 # along with this library.  If not, see <http://www.gnu.org/licenses/>.
 
 
+import logging
 from typing import Optional
 
 from ...caller import Caller
@@ -22,6 +23,9 @@ from ...caller import is_local
 from ...caller import local_caller
 from ...caller import set_caller
 from ...session import SessionState
+from ... import levels
+
+LOG = logging.getLogger('http_api.graphql')
 
 
 def check_auth(key_list, key):
@@ -50,8 +54,17 @@ def authorize(info, data: Optional[dict]) -> tuple[dict, Optional[str]]:
 
     if request is not None and is_local(request.scope):
         data.pop('key', None)
-        set_caller(local_caller(request.headers))
-        return data, None
+        caller = local_caller(request.headers)
+        set_caller(caller)
+        denied = None
+        if caller.level is not None:
+            denied = levels.graphql_denied(
+                caller.level, info.operation.operation.value, info.field_name
+            )
+        if denied:
+            LOG.warning(f"Refused GraphQL {info.field_name} for "
+                        f"'{caller.user or 'unknown'}' via local socket: {denied}")
+        return data, denied
 
     if state.auth_type == 'key':
         key_id = auth_required(data.get('key'))

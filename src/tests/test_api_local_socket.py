@@ -126,10 +126,12 @@ class TestRestAuth(unittest.TestCase):
             return {'local': c.local, 'key_id': c.key_id, 'user': c.user, 'via': c.via}
 
         router.post('/probe')(probe)
+        router.post('/show')(probe)
+        router.post('/reboot')(probe)
         cls.app = FastAPI()
         cls.app.include_router(router)
 
-    def post(self, local, **kwargs):
+    def post(self, local, path='/probe', **kwargs):
         app = LocalSocketMarker(self.app) if local else self.app
 
         async def go():
@@ -137,9 +139,28 @@ class TestRestAuth(unittest.TestCase):
             async with httpx.AsyncClient(
                 transport=transport, base_url='http://api'
             ) as client:
-                return await client.post('/probe', **kwargs)
+                return await client.post(path, **kwargs)
 
         return asyncio.run(go())
+
+    def test_local_socket_enforces_the_acting_users_level(self):
+        def status(path, level=None):
+            headers = {'X-Igos-User': 'alice'}
+            if level:
+                headers['X-Igos-Level'] = level
+            return self.post(True, path, json={}, headers=headers).status_code
+
+        self.assertEqual(status('/show', 'operator'), 200)
+        self.assertEqual(status('/reboot', 'operator'), 403)
+        self.assertEqual(status('/reboot', 'operator+'), 403)
+        self.assertEqual(status('/reboot', 'bogus'), 403)
+        self.assertEqual(status('/reboot', 'administrator'), 200)
+        # no level: the GUI's own jobs and the cloud agent are not limited
+        self.assertEqual(status('/reboot'), 200)
+        # through nginx the header means nothing; the key decides
+        response = self.post(False, '/reboot', json={'key': KEY},
+                             headers={'X-Igos-Level': 'operator'})
+        self.assertEqual(response.status_code, 200)
 
     def test_nginx_socket_still_requires_key(self):
         self.assertEqual(self.post(False, json={}).status_code, 401)
@@ -312,6 +333,32 @@ class TestCloudAuthUsesAgentSocket(unittest.TestCase):
         self.assertEqual(json.loads(reply.body)['data'], {'s1': True})
         self.assertEqual(seen, [('/perlecloud/sessions/batch', ['s1'])])
         self.assertEqual(missing.status_code, 502)
+
+
+class TestLevelPolicy(unittest.TestCase):
+    def test_configure_and_graphql_policy(self):
+        from api import levels
+
+        def pw(user):
+            return {'op': 'set', 'value': 'x',
+                    'path': ['system', 'login', 'user', user, 'authentication',
+                             'plaintext-password']}
+
+        operators = {'op1'}
+        denied = lambda level, cmds: levels.configure_denied(  # noqa: E731
+            level, cmds, operators.__contains__)
+        self.assertIsNone(denied('administrator', [{'op': 'set', 'path': ['x']}]))
+        self.assertIsNone(denied('operator+', [pw('op1')]))
+        self.assertIsNotNone(denied('operator+', [pw('admin1')]))
+        self.assertIsNotNone(denied('operator+', [pw('op1'), {'op': 'set', 'path': ['x']}]))
+        self.assertIsNotNone(denied('operator', [pw('op1')]))
+
+        g = levels.graphql_denied
+        self.assertIsNone(g('operator', 'query', 'ShowVersion'))
+        self.assertIsNone(g('operator', 'mutation', 'ResetIpArpTablePerleArpMutation'))
+        self.assertIsNotNone(g('operator', 'mutation', 'CreateInterfaceEthernet'))
+        self.assertIsNotNone(g('operator+', 'mutation', 'Reboot'))
+        self.assertIsNone(g('administrator', 'mutation', 'Reboot'))
 
 
 class TestCommitLogUser(unittest.TestCase):

@@ -23,6 +23,7 @@ import json
 import copy
 import logging
 import traceback
+from typing import Optional
 from typing import Union
 from typing import Callable
 from typing import TYPE_CHECKING
@@ -59,6 +60,7 @@ from ..caller import get_caller
 from ..caller import is_local
 from ..caller import local_caller
 from ..caller import set_caller
+from .. import levels
 from ..config_lock import config_lock
 from ..config_lock import wait_for_system_commit
 from ..session import SessionState
@@ -104,7 +106,12 @@ async def auth_required(request: Request, data: ApiModel):
     # async so the caller ContextVar is set in the request's own context and
     # is inherited by the endpoint, its threadpool work and background tasks
     if is_local(request.scope):
-        set_caller(local_caller(request.headers))
+        caller = local_caller(request.headers)
+        set_caller(caller)
+        denied = levels.rest_denied(caller.level, request.url.path)
+        if denied:
+            LOG.warning(f"Refused {request.url.path} {_caller_label()}: {denied}")
+            raise HTTPException(status_code=403, detail=denied)
         return
     session = SessionState()
     key_id = check_auth(session.keys, data.key)
@@ -612,6 +619,25 @@ def create_path_import_pki_no_prompt(path):
     return ['--pki-type'] + path[1:]
 
 
+def _is_operator_user(user: str) -> bool:
+    """True if `user` is an existing router login user with operator level"""
+    return Config().exists(['system', 'login', 'user', user, 'operator'])
+
+
+def _configure_denied(data) -> Optional[str]:
+    caller = get_caller()
+    level = caller.level if caller is not None else None
+    if level is None or levels.allows(level, levels.ADMINISTRATOR):
+        return None
+    if isinstance(data, ConfigureListModel):
+        commands = [c.model_dump() for c in data.commands]
+    elif isinstance(data, ConfigureModel):
+        commands = [data.model_dump()]
+    else:
+        commands = []  # commit-confirm: administrators only
+    return levels.configure_denied(level, commands, _is_operator_user)
+
+
 @router.post('/configure')
 async def configure_op(
     data: Union[ConfigureModel, ConfigureListModel, ConfirmModel],
@@ -619,6 +645,10 @@ async def configure_op(
     background_tasks: BackgroundTasks,
     in_background: bool = Query(False),
 ):
+    denied = await run_in_threadpool(_configure_denied, data)
+    if denied:
+        LOG.warning(f'Refused /configure {_caller_label()}: {denied}')
+        return error(403, denied)
     return await _configure_op(data, background_tasks, in_background)
 
 

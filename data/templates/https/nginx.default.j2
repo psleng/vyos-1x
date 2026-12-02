@@ -75,6 +75,7 @@ server {
         # Identity headers are trusted only on the root-only local API socket
         proxy_set_header X-Igos-User "";
         proxy_set_header X-Igos-Via "";
+        proxy_set_header X-Igos-Level "";
         proxy_read_timeout 600;
         proxy_buffering off;
         # Localhost, plus remote clients listed in 'service https allow-client'
