@@ -206,8 +206,8 @@ def initialization(session: SessionState, app: FastAPI = app):
         LOG.critical(f'Failed to load the HTTP API server config: {e}')
         sys.exit(1)
 
-    if 'keys' in server_config:
-        session.keys = flatten_keys(server_config)
+    # Reset when no keys remain: a reload must revoke the last removed key too
+    session.keys = flatten_keys(server_config) if 'keys' in server_config else []
 
     rest_config = server_config.get('rest', {})
     session.debug = bool('debug' in rest_config)
