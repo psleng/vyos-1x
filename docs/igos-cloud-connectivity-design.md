@@ -1496,6 +1496,12 @@ and mostly optional.
 
 ### 18.3 GUI tunnel hardening — and optional HTTP-only LAN access
 
+**Status 2026-12-02:** GUI-only target, router cookie only on GUI responses
+(and accepted by the GUI only through the tunnel), cloud level in
+`PROXY_CONNECT`, and binary request bodies are done (igos-cloud-proxy
+`dev/jf-fips-cryptography`, flask-react-dev `flask-jf`). Optional LAN access
+waits for `service cloud remote-access` (§16.5). Poll retry delay remains.
+
 - **Default target: the local GUI only.** `proxyRequestUri` must be the
   router's own GUI (`https://127.0.0.1:<service https port>`, the `routerURI`
   advertised in `PROXY_CONNECT_RESPONSE`). Anything else gets a `403`
@@ -1950,14 +1956,13 @@ the agent's built-in routes), so no cloud request ever carried a key.
 - `HttpProxySession._poll_loop` retries immediately after a failed poll, with
   no delay — a tight loop that burns CPU and, on cellular, data while the link
   is down or flapping during a GUI session.
-- `HttpProxyRequest.body()` decodes request bodies as UTF-8 text, so binary
-  uploads through the GUI tunnel (firmware image, config restore,
-  certificates) can fail.
-- GUI tunnel: role hard-coded `administrator`, `proxyRequestUri` not
-  restricted (LAN and internet loop-out, any WAN including cellular), and
-  `IGOS_CLOUD_SESSION` added to every response regardless of target (§0.6,
-  §16.2). Interim fix: apply the §16.5 route check (`allow-interface`) to
-  `proxyRequestUri`.
+- ~~`HttpProxyRequest.body()` decodes request bodies as UTF-8 text~~ — fixed
+  2026-12-02 (raw bytes).
+- ~~GUI tunnel: role hard-coded `administrator`, `proxyRequestUri` not
+  restricted, `IGOS_CLOUD_SESSION` added to every response regardless of
+  target~~ — fixed 2026-12-01/02: level from `PROXY_CONNECT`, target limited
+  to the router GUI (redirects not followed), so the cookie only goes to GUI
+  responses (§18.3).
 - Unknown `messageType` raises `CommandError`, which `poll_command` treats as a
   bad response: no reply to the cloud and polling backs off. Reply `ERROR`
   `UNSUPPORTED_COMMAND` with the `messageId` and keep polling (§10.1).
