@@ -1944,18 +1944,29 @@ the agent's built-in routes), so no cloud request ever carried a key.
 
 ## Appendix A — Defects to fix alongside (igos-cloud-proxy)
 
-- `EmptyCommand.execute` raises `AttributeError` when `keepAlive` /
-  `nextPollDelay` are omitted (documented as optional) — use `params.get()`.
-- `ERROR` commands execute twice (in `CloudClient.poll_command` and again via
-  `CommandProcessor.to_executor`).
-- `StatusApi.shutdown` references `cls._remove_socket` without calling it.
-- `rest_command._get_cloud_iface` uses `DEFAULT_PERLE_CLOUD_URL`, ignoring the
-  override.
-- JWT signing key regenerated per process → active cloud GUI sessions are
-  invalidated by any agent restart (including every `service cloud` commit).
-- `HttpProxySession._poll_loop` retries immediately after a failed poll, with
-  no delay — a tight loop that burns CPU and, on cellular, data while the link
-  is down or flapping during a GUI session.
+Status 2026-12-02: the items below are fixed in igos-cloud-proxy
+(`dev/jf-fips-cryptography`) unless noted.
+
+- ~~`EmptyCommand.execute` raises `AttributeError` when `keepAlive` /
+  `nextPollDelay` are omitted~~ — fixed.
+- ~~`ERROR` commands execute twice~~ — fixed (executed once; `AUTH_FAILED`
+  handled in `poll_command`).
+- ~~`StatusApi.shutdown` references `cls._remove_socket` without calling
+  it~~ — fixed.
+- ~~`rest_command._get_cloud_iface` uses `DEFAULT_PERLE_CLOUD_URL`, ignoring
+  the override~~ — fixed.
+- JWT signing key regenerated per process → active cloud GUI sessions end on
+  an agent restart. **Not changed (2026-12-02):** `service cloud` commits no
+  longer restart a running agent (`systemctl start`), and the GUI sessions
+  themselves live in the agent's memory, so a persistent key alone would not
+  keep them; restarts now come only from upgrades, crashes and reboots (where
+  ending sessions is intended, G3).
+- ~~`HttpProxySession._poll_loop` retries immediately after a failed poll~~ —
+  fixed (2 s doubling to 30 s, reset on success).
+- `_get_cloud_services_status` reports the cloud interface role as `LAN` on a
+  cellular default route: it looks for `dev <ifname>` in `show ip route`
+  output, which VyOS prints as `directly connected, <ifname>` (found
+  2026-12-02, open).
 - ~~`HttpProxyRequest.body()` decodes request bodies as UTF-8 text~~ — fixed
   2026-12-02 (raw bytes).
 - ~~GUI tunnel: role hard-coded `administrator`, `proxyRequestUri` not
@@ -1963,8 +1974,12 @@ the agent's built-in routes), so no cloud request ever carried a key.
   target~~ — fixed 2026-12-01/02: level from `PROXY_CONNECT`, target limited
   to the router GUI (redirects not followed), so the cookie only goes to GUI
   responses (§18.3).
-- Unknown `messageType` raises `CommandError`, which `poll_command` treats as a
-  bad response: no reply to the cloud and polling backs off. Reply `ERROR`
-  `UNSUPPORTED_COMMAND` with the `messageId` and keep polling (§10.1).
-- Docs: token path (`/var/lib/…` vs `/config/igos/…`), CLI syntax, backoff
-  values.
+- ~~Unknown `messageType` raises `CommandError`, which `poll_command` treats
+  as a bad response~~ — fixed: answered with `ERROR` `UNSUPPORTED_COMMAND`
+  (when `requiresResponse`) and polling continues.
+- Docs: token path (`/var/lib/…` vs `/config/igos/…`), CLI syntax. Backoff
+  values fixed 2026-12-02.
+- `service cloud` changes (registration PIN, URL override) do not reach a
+  running agent: `apply()` uses `systemctl start`, which does nothing when it
+  is already running (found 2026-12-02; §18.1 "restart only on change" /
+  SIGHUP would fix it).
