@@ -73,9 +73,15 @@ def verify(cloud):
     return None
 
 
-def generate(cloud):
-    call(f'systemctl stop {service_name}')
+def _read_config(path):
+    try:
+        with open(path) as config_fd:
+            return json.load(config_fd)
+    except (OSError, json.JSONDecodeError):
+        return None
 
+
+def generate(cloud):
     if cloud is None or 'enabled' not in cloud:
         if os.path.exists(config_file):
             os.unlink(config_file)
@@ -98,6 +104,10 @@ def generate(cloud):
     if 'override_device_url' in cloud:
         config['perleCloudURL_OVERRIDE'] = cloud['override_device_url']
 
+    # Restarting ends active cloud GUI sessions, so only do it when the
+    # agent's configuration actually changes
+    cloud['restart_required'] = _read_config(config_file) != config
+
     with open(config_file, 'w') as config_fd:
         json.dump(config, config_fd, indent=4)
         config_fd.write('\n')
@@ -110,7 +120,8 @@ def apply(cloud):
         call(f'systemctl stop {service_name}')
         return None
 
-    call(f'systemctl start {service_name}')
+    action = 'restart' if cloud.get('restart_required') else 'start'
+    call(f'systemctl {action} {service_name}')
 
 
 if __name__ == '__main__':

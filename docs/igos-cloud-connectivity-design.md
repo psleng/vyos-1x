@@ -1956,17 +1956,17 @@ Status 2026-12-02: the items below are fixed in igos-cloud-proxy
 - ~~`rest_command._get_cloud_iface` uses `DEFAULT_PERLE_CLOUD_URL`, ignoring
   the override~~ — fixed.
 - JWT signing key regenerated per process → active cloud GUI sessions end on
-  an agent restart. **Not changed (2026-12-02):** `service cloud` commits no
-  longer restart a running agent (`systemctl start`), and the GUI sessions
-  themselves live in the agent's memory, so a persistent key alone would not
-  keep them; restarts now come only from upgrades, crashes and reboots (where
-  ending sessions is intended, G3).
+  an agent restart. **Not changed (2026-12-02):** the GUI sessions live in the
+  agent's memory, so a persistent key alone would not keep them. Restarts are
+  now limited to upgrades, crashes, reboots (ending sessions is intended, G3)
+  and `service cloud` commits that change the agent's configuration (the
+  cloud connection itself changes then); see the `service_cloud.py` item
+  below.
 - ~~`HttpProxySession._poll_loop` retries immediately after a failed poll~~ —
   fixed (2 s doubling to 30 s, reset on success).
-- `_get_cloud_services_status` reports the cloud interface role as `LAN` on a
-  cellular default route: it looks for `dev <ifname>` in `show ip route`
-  output, which VyOS prints as `directly connected, <ifname>` (found
-  2026-12-02, open).
+- ~~`_get_cloud_services_status` reports the cloud interface role as `LAN` on
+  a cellular default route~~ — fixed 2026-12-02: the role is `WAN` when the
+  interface carries a selected default-route next hop.
 - ~~`HttpProxyRequest.body()` decodes request bodies as UTF-8 text~~ — fixed
   2026-12-02 (raw bytes).
 - ~~GUI tunnel: role hard-coded `administrator`, `proxyRequestUri` not
@@ -1979,7 +1979,7 @@ Status 2026-12-02: the items below are fixed in igos-cloud-proxy
   (when `requiresResponse`) and polling continues.
 - Docs: token path (`/var/lib/…` vs `/config/igos/…`), CLI syntax. Backoff
   values fixed 2026-12-02.
-- `service cloud` changes (registration PIN, URL override) do not reach a
-  running agent: `apply()` uses `systemctl start`, which does nothing when it
-  is already running (found 2026-12-02; §18.1 "restart only on change" /
-  SIGHUP would fix it).
+- ~~vyos-1x `service_cloud.py` stops the agent in `generate()` on every
+  `service cloud` commit~~ — fixed 2026-12-02 (§18.1 "restart only on
+  change"): the agent is restarted only when its generated configuration
+  differs from the running one, otherwise just started if not running.
