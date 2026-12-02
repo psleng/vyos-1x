@@ -811,7 +811,11 @@ enforces. Fields that would carry a cloud user (`userId`, `userName`, a
 8. **Remove the shipped key.** Drop it from `config.boot.default.igos`, the
    GUI `.env` and `cloud-env.conf`. An igOS migration
    (`src/migration-scripts/igos/`) removes the shipped default key entry from
-   existing configurations; operator-added keys are kept.
+   existing configurations; operator-added keys are kept. **Done
+   2026-12-02:** igOS migration `1-to-2` (matches id `myid` and the shipped
+   value by SHA-256); `service https` accepts an API with no keys; the API
+   server drops removed keys on reload (it kept them until a restart);
+   vyos-build defaults carry no key.
 
 Constraints:
 
@@ -887,8 +891,10 @@ repositories.
 | 2 | flask-react-dev and igos-cloud-proxy switch to the local socket and stop using keys (either order; both done 2026-11-30 / 2026-12-01) | Yes, once step 1 is installed |
 | 3 | igOS migration removing the shipped `myid` key; remove the key from vyos-build `config.boot.default.igos` and model defaults | Only after step 2 — earlier, the GUI and agent would lose API access |
 
-Step 3 is enforced with package version constraints (`Breaks:` / `Depends:`
-in `debian/control`) so the migration never runs with an old GUI or agent.
+Step 3 was to be gated with package version constraints (`Breaks:` /
+`Depends:`). **Not needed (decided 2026-12-02):** igOS units upgrade by whole
+image, so vyos-1x, the GUI and the agent always come from the same build; a
+mixed set only occurs with hand-installed packages.
 
 Follow-up (optional): vyos-1x has no GUI configuration today — only
 `service_https.py` including `/etc/nginx/flask.conf` when the GUI package
