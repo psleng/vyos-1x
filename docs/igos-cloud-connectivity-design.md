@@ -1418,7 +1418,7 @@ What each team needs from this document, and what is still open. Rows marked
 | Item | Where | Status |
 | --- | --- | --- |
 | **O1** Capability report and `UNSUPPORTED_COMMAND` | §19.1 | Drafted. To confirm: the cloud ignores unknown `messageParams` fields |
-| **O1** Optional `role` in `PROXY_CONNECT` | §18.3 | Drafted |
+| **O1** Optional `role` in `PROXY_CONNECT` | §18.3 | Agent side done 2026-12-01 (`role`: `operator`, `operator+`, `administrator`; absent → administrator; anything else refuses the session). PerleCLOUD to send it |
 | **O1** Gateway: no key | §11.2, §19.9 | Agent side done 2026-12-01 (`body.key` refused). The cloud does not use the gateway yet |
 | **O1** `nextPollDelay` for metered devices | §18.2 | Drafted; choose the delay |
 | **O1** Status display | §8, §18.1 | States and reasons, including `blocked` (and `standby` in Option 2) |
@@ -1444,9 +1444,8 @@ What each team needs from this document, and what is still open. Rows marked
 | Remote-access settings and sessions | §16.5, §18.3 | `service cloud remote-access` page; session list with end-session action (Option 1: the HTTP-only subset, no session list) |
 | **O1** Alarm page | §15, alerting design §8 | Read `show event-handler alerts` with `since`; keep only read/dismissed state in Flask; remove `/callback`; show delivery results |
 | **O1** Web CLI URLs | §0.6 | Replace hard-coded `ws://` / `http://` and missing port in `constants/api.ts`, `XTerm.tsx`, `ShellCLI.tsx` with relative or same-scheme URLs |
-| **O1** Web CLI authorization | §0.6 | Verify nginx `/cli/shell/ws` → ttyd bypassing Flask's administrator check, and which account the ttyd shell runs as |
-| **O1** Router API access | §11.2, §18.7 | Call the API on `/run/api-local.sock` instead of `https://127.0.0.1:443`; drop `VYOS_APIKEY` from `.env`; send the acting user (`X-Igos-User`, `X-Igos-Via: gui`) |
-| Phase 2 readiness | §16.8 | GUI served from a cloud subdomain: relative URLs, cookie path/SameSite, Socket.IO over the tunnel, real cloud role in the session token |
+| **O1** Web CLI authorization | §0.6 | Done 2026-12-03 on `flask-jf` (nginx `auth_request`, per-GUI-session ttyd, `login -f` as the user); ttyd packaging open |
+| **O1** Router API access | §11.2, §18.7 | Done (local socket, no key, acting user and level sent) |
 | Phase 2 readiness | §16.8 | GUI served from a cloud subdomain: relative URLs, cookie path/SameSite, Socket.IO over the tunnel, real cloud role in the session token |
 
 ---
@@ -1475,7 +1474,10 @@ and mostly optional.
   (op-mode `register` sends SIGHUP instead of stop/start).
 - **Bounded restarts and backoff.** systemd `RestartSec=10`,
   `StartLimitIntervalSec=300`, `StartLimitBurst=5`. Poll and registration
-  backoff 2 s → 300 s with full jitter.
+  backoff 2 s → 300 s with full jitter. **Restarts done 2026-12-03**
+  (igos-cloud-proxy `e3e3ac0`; `service cloud` commit and `register` run
+  `systemctl reset-failed` first, vyos-1x `569bc2ebe`); unit log level
+  raised from critical (1) to info (4). Jittered backoff not done.
 - **TPM seal failure** after registration: keep the token in memory, report
   it, retry sealing later — never re-register in a loop.
 - **All Appendix A fixes.**
@@ -1506,7 +1508,8 @@ and mostly optional.
 (and accepted by the GUI only through the tunnel), cloud level in
 `PROXY_CONNECT`, and binary request bodies are done (igos-cloud-proxy
 `dev/jf-fips-cryptography`, flask-react-dev `flask-jf`). Optional LAN access
-waits for `service cloud remote-access` (§16.5). Poll retry delay remains.
+waits for `service cloud remote-access` (§16.5). Poll retry delay and the
+`PROXY_CONNECT` audit log are done too (2026-12-02/03).
 
 - **Default target: the local GUI only.** `proxyRequestUri` must be the
   router's own GUI (`https://127.0.0.1:<service https port>`, the `routerURI`
@@ -1534,7 +1537,8 @@ waits for `service cloud remote-access` (§16.5). Poll retry delay remains.
   `role` (`administrator` | `operator+` | `operator`), placed in the session
   JWT. Absent → `administrator` (today's behavior, for compatibility).
 - **Audit.** Log each `PROXY_CONNECT` (proxy id, level) and each request to
-  a non-GUI target.
+  a non-GUI target. **Done 2026-12-03** (`PROXY_CONNECT` at info,
+  igos-cloud-proxy `e3e3ac0`; refused non-GUI targets logged as warnings).
 - **Fixes:** poll retry without delay, binary request bodies (Appendix A).
 
 ### 18.4 Alerts
