@@ -605,26 +605,12 @@ def _resolve_igos_version(compatible: dict, version: str) -> str:
     return version
 
 
-def show_firmware(
-    raw: bool, interface: str, quiet: bool = False, downloaded_only: bool = False, refresh: bool = False
-) -> dict[str, object] | None:
-    """Show available releases, native firmware, dates, cache and running status.
-
-    ``raw`` is first because the GraphQL op-mode resolver calls show functions
-    as ``func(True, **data)``.
-    """
-    try:
-        # quiet is completion help: cached catalog only; otherwise cached
-        # while the check daemon's result is fresh
-        # refresh downloads the catalog now (and updates the cache)
-        refresh_map = False if quiet else (True if refresh else None)
-        compatible = _get_compatible_firmware(interface, refresh_map=refresh_map)
-    except (OSError, ValueError, vyos.opmode.Error):
-        if quiet:
-            return
-        raise
-
-    modem = compatible['modem']
+def _get_firmware_data(interface: str, quiet: bool = False, downloaded_only: bool = False,
+                       refresh: bool = False) -> dict:
+    """Collect compatible releases and their cached/running status."""
+    # Completion uses only the cached catalog; refresh forces a download.
+    refresh_map = False if quiet else (True if refresh else None)
+    compatible = _get_compatible_firmware(interface, refresh_map=refresh_map)
     running_version = _running_version(compatible)
 
     cache = _get_archive_cache()
@@ -641,24 +627,29 @@ def show_firmware(
     if downloaded_only:
         firmware_versions = [firmware for firmware in firmware_versions if firmware['downloaded']]
 
-    if quiet:
-        print('\n'.join(firmware['version'] for firmware in firmware_versions))
-        return
+    return {'interface': interface, 'compatible': compatible, 'versions': firmware_versions}
 
-    if raw:
-        return {
-            'interface': interface,
-            'vendor': compatible['vendor'],
-            'model': modem['model'],
-            'hardware_revision': modem['hardware_revision'],
-            'firmware_revision': modem['firmware_revision'],
-            'running_version': modem['firmware_revision'],
-            'versions': firmware_versions,
-        }
 
+def _raw_firmware(data: dict) -> dict[str, object]:
+    """Build the structured firmware response used by the CLI handler and API."""
+    compatible = data['compatible']
+    modem = compatible['modem']
+    firmware_versions = data['versions']
+    return {
+        'interface': data['interface'],
+        'vendor': modem['manufacturer'],
+        'model': modem['model'],
+        'hardware_revision': modem['hardware_revision'],
+        'versions': firmware_versions,
+    }
+
+
+def _format_firmware(data: dict, interface: str) -> str:
+    """Format the firmware release table for operational CLI output."""
+    compatible = data['compatible']
+    firmware_versions = data['versions']
     if not compatible['versions']:
-        print('No compatible firmware versions are listed for this modem.')
-        return
+        return 'No compatible firmware versions are listed for this modem.'
 
     headers = ['Version', 'Telit Version', 'Released', 'Cached', 'Running']
     rows = []
@@ -667,8 +658,73 @@ def show_firmware(
         running = 'Yes' if firmware['running'] else 'No'
         released = firmware['release_date'] or '-'
         rows.append([firmware['version'], firmware['telit_version'], released, cached, running])
-    print(tabulate(rows, headers, disable_numparse=True))
+    return tabulate(rows, headers, disable_numparse=True)
 
+
+def show_firmware(
+    raw: bool, interface: str, quiet: bool = False, downloaded_only: bool = False, refresh: bool = False
+) -> dict[str, object] | str | None:
+    """Show available releases, native firmware, dates, cache and running status.
+
+    ``raw`` is first because the GraphQL op-mode resolver calls show functions
+    as ``func(True, **data)``.
+    """
+    try:
+        data = _get_firmware_data(interface, quiet=quiet, downloaded_only=downloaded_only, refresh=refresh)
+    except (OSError, ValueError, vyos.opmode.Error):
+        if quiet:
+            return
+        raise
+
+    if quiet:
+        print('\n'.join(firmware['version'] for firmware in data['versions']))
+        return
+    if raw:
+        return _raw_firmware(data)
+    return _format_firmware(data, interface)
+
+
+
+def _raw_firmware_update(compatible: dict, interface: str) -> dict[str, object]:
+    """Compare mapped releases without guessing the order of unknown firmware."""
+    current = _running_version(compatible)
+    latest = compatible['versions'][0] if compatible['versions'] else None
+    available = None if current is None else bool(
+        latest is not None and version_key(latest) > version_key(current)
+    )
+    release = compatible['releases'][latest] if available else None
+    return {
+        'error': False,
+        'interface': interface,
+        'current_version': current,
+        'current_telit_version': compatible['modem']['firmware_revision'],
+        'update_available': available,
+        'available_telit_version': release['telit_version'] if release else None,
+        'available_version': latest if release else None,
+        'url': release['url'] if release else None,
+    }
+
+
+def _format_firmware_update(data: dict) -> str:
+    current = data["current_version"] or "unknown"
+    lines = [f'Current firmware: {current} ({data["current_telit_version"]})']
+    if data['update_available'] is None:
+        lines.append('Update available: unknown (running firmware is not mapped in the catalog)')
+    elif data['update_available']:
+        lines.append(f'Update available: {data["available_version"]} ({data["available_telit_version"]})')
+    else:
+        lines.append('Update available: none')
+    lines.append(f'Update URL: {data["url"] or "-"}')
+    return '\n'.join(lines)
+
+
+def show_firmware_update(raw: bool, interface: str, refresh: bool = False) -> dict[str, object] | str:
+    """Show current firmware, a newer compatible release, and its archive URL."""
+    compatible = _get_compatible_firmware(interface, refresh_map=True if refresh else None)
+    data = _raw_firmware_update(compatible, interface)
+    if raw:
+        return data
+    return _format_firmware_update(data)
 
 
 def delete_firmware(interface: str, version: str, no_prompt: bool = False) -> None:
@@ -807,8 +863,8 @@ def execute_check_firmware(notify: bool = False):
                 current = _running_version(compatible)
                 # Unknown native firmware cannot be ordered safely.
                 if current is not None and version_key(latest) > version_key(current):
-                    notices.append((interface, compatible['releases'][current]['telit_version'],
-                                    compatible['releases'][latest]['telit_version'], latest))
+                    notices.append((interface, current, latest, latest,
+                                    compatible['releases'][latest]['url']))
             except (OSError, ValueError, vyos.opmode.Error) as error:
                 print(f'Skipping {interface}: {error}')
                 errors.append(f'{interface}: {error}')
@@ -818,7 +874,7 @@ def execute_check_firmware(notify: bool = False):
     plain = '\n'.join(
         f'{interface}: firmware {latest} available (running {current}). '
         f'Run: update firmware wwan {interface} {label}'
-        for interface, current, latest, label in notices
+        for interface, current, latest, label, update_url in notices
     )
     if not notify:
         print(plain or 'No newer mapped cellular firmware found.')
@@ -837,7 +893,8 @@ def execute_check_firmware(notify: bool = False):
         f'---\n'
         f'Current cellular firmware ({interface}): {current}\n'
         f'Cellular firmware update available: \033[1;34m{latest}\033[0m\n'
-        for interface, current, latest, label in notices
+        f'Cellular firmware update URL: {update_url}\n'
+        for interface, current, latest, label, update_url in notices
     ) + '---\n'
     previous = motd.read_text() if motd.exists() else ''
     motd.parent.mkdir(parents=True, exist_ok=True)
@@ -853,8 +910,10 @@ def execute_check_firmware(notify: bool = False):
     if content != previous and config.exists(base + ['wall']):
         # plain text, like the image update broadcast
         broadcast = ''.join(
-            f'Cellular firmware update available ({interface}): {latest} (running {current})\n'
-            for interface, current, latest, label in notices
+            f'Current cellular firmware ({interface}): {current}\n'
+            f'Cellular firmware update available: {latest}\n'
+            f'Cellular firmware update URL: {update_url}\n'
+            for interface, current, latest, label, update_url in notices
         )
         subprocess.run(['wall', '-n'], input=broadcast, text=True, check=False)
 
