@@ -108,6 +108,10 @@ def set_password(user: str, password: str, caller: str) -> None:
 
     # Attribute the commit to the caller, not to root
     os.environ['COMMIT_USER'] = caller
+    # The commit rewrites the active config tree with this umask; the
+    # operator's 022 would leave it unwritable for administrators (the
+    # configure shell and the HTTP API use 002 too)
+    os.umask(0o002)
     session = ConfigSession(os.getpid(), 'set-user-password')
     session.set(['system', 'login', 'user', user, 'authentication',
                  'plaintext-password'], value=password)
