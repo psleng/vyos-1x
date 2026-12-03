@@ -10,6 +10,8 @@ source (hd0,gpt2)/product.env
 if [ "${reset}" == "1" ]; then
     echo "Factory default iGOS boot ...."
     set default=${factory}
+    set bootmode="recovery"
+    export bootmode
 else
     echo "Normal iGOS boot ...."
     set default=${current}
