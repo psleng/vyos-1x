@@ -1,0 +1,43 @@
+#!/usr/bin/env python3
+#
+# Copyright (C) 2026 Perle Systems Limited
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License version 2 or later as
+# published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+# Remove the HTTP API key that shipped in every igOS default configuration
+# (the same value on every unit). The GUI and the cloud agent now use the
+# root-only local API socket and need no key. Keys added or changed by an
+# operator are kept: only id 'myid' holding the shipped value is removed,
+# matched by its SHA-256 so the value does not appear here.
+
+from hashlib import sha256
+
+from vyos.configtree import ConfigTree
+
+base = ['service', 'https', 'api', 'keys']
+shipped_id = 'myid'
+shipped_key_sha256 = '5e50f405ace6cbdf17379f4b9f2b0c9f4144c5e380ea0b9298cb02ebd8ffe511'
+
+
+def migrate(config: ConfigTree) -> None:
+    key_path = base + ['id', shipped_id, 'key']
+    if not config.exists(key_path):
+        return
+
+    key = config.return_value(key_path) or ''
+    if sha256(key.encode()).hexdigest() != shipped_key_sha256:
+        return
+
+    config.delete(base + ['id', shipped_id])
+    if not config.list_nodes(base + ['id']):
+        config.delete(base)

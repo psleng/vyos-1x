@@ -23,6 +23,7 @@ import json
 import copy
 import logging
 import traceback
+from typing import Optional
 from typing import Union
 from typing import Callable
 from typing import TYPE_CHECKING
@@ -51,6 +52,15 @@ from vyos.configsession import ConfigSessionError
 
 from ..background import BackgroundOpManager
 from ..background import BackgroundOpError
+from ..caller import Caller
+from ..cloud_agent import AgentHTTPError
+from ..cloud_agent import agent_request
+from ..caller import find_key_id
+from ..caller import get_caller
+from ..caller import is_local
+from ..caller import local_caller
+from ..caller import set_caller
+from .. import levels
 from ..config_lock import config_lock
 from ..config_lock import wait_for_system_commit
 from ..session import SessionState
@@ -89,21 +99,36 @@ LOG = logging.getLogger('http_api.routers')
 
 
 def check_auth(key_list, key):
-    key_id = None
-    for k in key_list:
-        if k['key'] == key:
-            key_id = k['id']
-    return key_id
+    return find_key_id(key_list, key)
 
 
-def auth_required(data: ApiModel):
+async def auth_required(request: Request, data: ApiModel):
+    # async so the caller ContextVar is set in the request's own context and
+    # is inherited by the endpoint, its threadpool work and background tasks
+    if is_local(request.scope):
+        caller = local_caller(request.headers)
+        set_caller(caller)
+        denied = levels.rest_denied(caller.level, request.url.path)
+        if denied:
+            LOG.warning(f"Refused {request.url.path} {_caller_label()}: {denied}")
+            raise HTTPException(status_code=403, detail=denied)
+        return
     session = SessionState()
-    key = data.key
-    api_keys = session.keys
-    key_id = check_auth(api_keys, key)
+    key_id = check_auth(session.keys, data.key)
     if not key_id:
         raise HTTPException(status_code=401, detail='Valid API key is required')
+    # kept for compatibility; per-request identity is the caller ContextVar
     session.id = key_id
+    set_caller(Caller(key_id=key_id))
+
+
+def _caller_label() -> str:
+    caller = get_caller()
+    if caller is None:
+        return 'by unknown caller'
+    if caller.local:
+        return f"by '{caller.user or 'unknown'}' via local socket ({caller.via or 'local'})"
+    return f"using key '{caller.key_id}'"
 
 
 # override Request and APIRoute classes in order to convert form request to json;
@@ -254,7 +279,11 @@ class MultipartRequest(Request):
                                 f"Malformed command '{c}': missing 'section' or 'config' field",
                             )
 
-                if 'key' not in forms and 'key' not in merge:
+                if (
+                    'key' not in forms
+                    and 'key' not in merge
+                    and not is_local(self.scope)
+                ):
                     self.form_err = (401, 'Valid API key is required')
                 if 'key' in forms and 'key' not in merge:
                     merge['key'] = forms['key']
@@ -506,7 +535,7 @@ def _execute_configure_op(
             out = self_ref_msg
             msg = msg + out if msg else out
 
-        LOG.info(f"Configuration modified via HTTP API using key '{state.id}'")
+        LOG.info(f'Configuration modified via HTTP API {_caller_label()}')
     except ConfigSessionError as e:
         session.discard()
         status = 400
@@ -590,6 +619,25 @@ def create_path_import_pki_no_prompt(path):
     return ['--pki-type'] + path[1:]
 
 
+def _is_operator_user(user: str) -> bool:
+    """True if `user` is an existing router login user with operator level"""
+    return Config().exists(['system', 'login', 'user', user, 'operator'])
+
+
+def _configure_denied(data) -> Optional[str]:
+    caller = get_caller()
+    level = caller.level if caller is not None else None
+    if level is None or levels.allows(level, levels.ADMINISTRATOR):
+        return None
+    if isinstance(data, ConfigureListModel):
+        commands = [c.model_dump() for c in data.commands]
+    elif isinstance(data, ConfigureModel):
+        commands = [data.model_dump()]
+    else:
+        commands = []  # commit-confirm: administrators only
+    return levels.configure_denied(level, commands, _is_operator_user)
+
+
 @router.post('/configure')
 async def configure_op(
     data: Union[ConfigureModel, ConfigureListModel, ConfirmModel],
@@ -597,6 +645,10 @@ async def configure_op(
     background_tasks: BackgroundTasks,
     in_background: bool = Query(False),
 ):
+    denied = await run_in_threadpool(_configure_denied, data)
+    if denied:
+        LOG.warning(f'Refused /configure {_caller_label()}: {denied}')
+        return error(403, denied)
     return await _configure_op(data, background_tasks, in_background)
 
 
@@ -611,7 +663,10 @@ async def configure_section_op(
 
 
 @router.post('/retrieve')
-async def retrieve_op(data: RetrieveModel):
+def retrieve_op(data: RetrieveModel):
+    # Runs in the threadpool (plain def endpoint): loading the config waits on
+    # cli-shell-api, which must not block the event loop. libvyosconfig calls
+    # are serialized by vyos.configtree.LIB_LOCK, so this is thread-safe.
     state = SessionState()
     session = state.session
     env = session.get_session_env()
@@ -1025,14 +1080,11 @@ async def auth_op(data: AuthModel):
     op = data.op
     service = data.service
 
-    state = SessionState()
-    session = state.session
-    env = session.get_session_env()
-
-    # Read-only lookup: no config lock, and off the event loop
-    port = await run_in_threadpool(_https_port, env)
-
     if service == 'saml':
+        state = SessionState()
+        env = state.session.get_session_env()
+        # Read-only lookup: no config lock, and off the event loop
+        port = await run_in_threadpool(_https_port, env)
         base_url = f'https://127.0.0.1:{port}/sso/saml/v2'
 
         try:
@@ -1075,44 +1127,29 @@ async def auth_op(data: AuthModel):
             LOG.critical(traceback.format_exc())
             return error(500, 'An internal error occurred. Check the logs for details.')
     elif service == 'cloud':
-        base_url = f'https://127.0.0.1:{port}/perlecloud'
-
         try:
             if op == 'jwks':
-                req = await run_in_threadpool(
-                    requests.get,
-                    f'{base_url}/.well-known/jwks.json',
-                    timeout=10,
-                    verify=False,
+                reply = await run_in_threadpool(
+                    agent_request, 'GET', '/.well-known/jwks.json'
                 )
-                req.raise_for_status()
-                return success(req.json())
+                return success(reply)
             elif op == 'validate':
                 sid = quote(data.sid or '', safe='')
-                req = await run_in_threadpool(
-                    requests.get,
-                    f'{base_url}/sessions/{sid}',
-                    timeout=10,
-                    verify=False,
-                )
-                req.raise_for_status()
-                return success(req.json().get('active', False))
+                reply = await run_in_threadpool(agent_request, 'GET', f'/sessions/{sid}')
+                return success(reply.get('active', False))
             elif op == 'validate_batch':
-                req = await run_in_threadpool(
-                    requests.post,
-                    f'{base_url}/sessions/batch',
-                    json=data.sids,
-                    timeout=10,
-                    verify=False,
+                reply = await run_in_threadpool(
+                    agent_request, 'POST', '/sessions/batch', data.sids
                 )
-                req.raise_for_status()
-                return success(req.json())
+                return success(reply)
             else:
                 return error(400, f"'{op}' is not a valid operation")
-        except requests.exceptions.Timeout:
+        except TimeoutError:
             return error(500, 'PerleCLOUD authentication API timed out')
-        except requests.exceptions.HTTPError as e:
+        except AgentHTTPError as e:
             return error(502, f'PerleCLOUD authentication API: {e}')
+        except OSError as e:
+            return error(502, f'PerleCLOUD authentication API unavailable: {e}')
         except Exception:
             LOG.critical(traceback.format_exc())
             return error(500, 'An internal error occurred. Check the logs for details.')

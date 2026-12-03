@@ -310,3 +310,8 @@ fi
 if systemctl is-active --quiet vyos-netlinkd; then
     systemctl restart vyos-netlinkd
 fi
+
+# Set the SUID bit on the runner
+# so that it can have the prigilege to run commands as root.
+# Permissions will be enforced at the VyOS command level.
+chmod u+s /usr/bin/vyos-op-run

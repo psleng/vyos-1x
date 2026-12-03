@@ -1,7 +1,10 @@
 # igOS HTTP API Concurrency & GUI Lock-out — Design / Analysis
 
 Status: **Analysis complete; fixes A, B, C, D (GraphQL op-mode mutations) and
-E.1/E.3 implemented; remaining items in §7 and the GUI follow-ups in §5.2**
+E.1/E.3 implemented; D tested on the reference unit (2026-12-01); libvyosconfig
+made thread-safe and `/retrieve` moved off the event loop (2026-11-30); E.2
+solved for the GUI by the local API socket; remaining items in §7 and the GUI
+follow-ups in §5.2**
 (analysis 2026-11-09; revised 2026-11-16 after a second code review — see
 "Revision notes" at the end)
 
@@ -57,7 +60,7 @@ All paths below are relative to `src/services/api/` unless stated otherwise.
 | **REST `/import-pki`** | plain `def` (threadpool) holding the same threading `lock` (`rest/routers.py:923`) | serialized with `/configure`; loop not blocked. OK. |
 | **REST `/config-file`** (save/load/merge + commit) | `async def` guarded by a **different** lock, `asynclock = asyncio.Lock()` (`rest/routers.py:92`, `681`); `save_config` / `migrate_and_load_config` / `merge_config` / `get_config_diff` run **inline on the loop** (`685`–`704`); only the commit is offloaded (`710`/`712`) | **not** mutually exclusive with `/configure` (two unrelated locks) → load/merge can interleave with a `/configure` on the shared session; **blocks the loop** during load/merge/save. **Bug.** |
 | **REST `/auth`** | `async def` that calls the **threading** `lock.acquire()` **on the event loop** (`rest/routers.py:1008`) just to read the HTTPS port | while any `/configure` commit holds `lock` in a worker thread, this **freezes the whole API until that commit finishes**. **Bug.** |
-| **REST `/retrieve`** | `async def` running `Config(...)` / `session.show_config()` (subprocess) inline (`rest/routers.py:601`) | **blocks the loop** for the duration (usually short). Minor. |
+| **REST `/retrieve`** | `async def` running `Config(...)` / `session.show_config()` (subprocess) inline (`rest/routers.py:601`) | **blocks the loop** for the duration (usually short). Minor. **Fixed 2026-11-30** (`8b093ebc4`): plain `def` endpoint, runs in the threadpool — with 8 parallel `/retrieve`, `/info` answers in 0.3–0.4 s instead of ~14 s. |
 | **REST deferred commit** (config touches `service https`) | `/configure` and `/config-file` stage the change, release the lock, then commit via `background_tasks.add_task(call_commit…)` (`rest/routers.py:489`/`491`, `719`/`721`) **without** re-acquiring any lock | the commit of the shared session runs **unlocked** → can race another config op. **Bug** (narrow window). |
 | **GraphQL queries and mutations** | `async def func_impl` that calls `result = method()` **inline** — no `await`, no `run_in_threadpool` (`graphql/graphql/queries.py:100`, `graphql/graphql/mutations.py:100`); op-mode runs **in-process** via `load_op_mode_as_module` + `func()` (`graphql/session/session.py:176`, `199`) | **runs the command synchronously on the single event loop** → a slow command **freezes the entire API for all clients**. **Systemic bug.** |
 | **GraphQL mutations vs. REST config ops** | GraphQL mutations take **no lock at all** | GraphQL `LoadConfigFile` (load + commit, `session.py:107`) or a composite set/commit can run **while a REST `/configure` commit is in flight** in a worker thread → both drive the one shared `ConfigSession`. **Bug.** |
@@ -356,6 +359,23 @@ check, or an image download no longer freezes the GUI — and close the
 GraphQL-vs-REST config race.
 Reentrancy audit (2026-11-17): see §7 — no issues in vyos-1x; one Perle item.
 
+**B follow-up — libvyosconfig is not thread-safe (found and fixed 2026-11-30).**
+With B (and `/auth`, `/config-file` in the threadpool), API threads call
+libvyosconfig (`ConfigTree`, used by `Config()`) at the same time. The OCaml
+runtime behind it is not thread-safe and ctypes releases the GIL during each
+call, so concurrent calls corrupted it: `vyos-http-api` died with SIGSEGV three
+times in an hour of normal GUI and cloud traffic on the reference unit
+(systemd restarted it; requests in flight got 502). Reproduced: 4 threads
+parsing the config crashed 3/3; 16 concurrent API clients crashed the API
+within 90 s. Fix (`360e3e686`): every libvyosconfig call takes one
+process-wide lock (`LIB_LOCK` in `vyos.configtree`, loaded through
+`load_library()`; `vyos.referencetree` uses the same loader). Library calls
+are ~2% of a `Config()` load (the rest waits on `cli-shell-api`), so threads
+still overlap: 8 parallel `/auth` ran 1.84× faster than sequential on the
+2-core unit. After the fix: 4/8-thread parsing clean, 16 concurrent clients
+no crash. Rule: load libvyosconfig only through
+`vyos.configtree.load_library()`.
+
 **C. Cache the update checks (remove internet from the request path).**
 *(Implemented 2026-11-17 — see "C — implementation and test results".)* Applies
 to **both** the ISO update check and the cellular modem firmware check (C.2).
@@ -516,8 +536,24 @@ for configure (`/configure?in_background=true` +
 - Tests: `src/tests/test_graphql_background.py` (real Ariadne schema built
   from the generator template; skipped where Ariadne/FastAPI are missing).
 - **Not covered:** config-session and composite mutations (`LoadConfigFile`,
-  `SaveConfigFile`, …) — their generators were not changed. Not yet tested on
-  the reference unit; the GraphQL schema is regenerated at package install.
+  `SaveConfigFile`, …) — their generators were not changed. The GraphQL
+  schema is regenerated at package install.
+
+**D — test results** (reference unit, image `999.202611301725`, 2026-12-01,
+over the local API socket):
+
+| Check | Result |
+|---|---|
+| Schema | `in_background` and `operation` on all generated op-mode mutations (19 schema files, in-tree and Perle); `BackgroundOperations` query present |
+| `GeneratePkiKeyPairPkiMutation` with `in_background: true` | returns in 0.16 s, `status: running`, `name` set, no `data.result`; polled to `succeeded`; `result` has the same shape as the synchronous call (`success`, `data`); timestamps are floats |
+| Invalid input in the background (`key_type: "bogus"`) | `status: failed`, `error` and `result.errors` carry the message |
+| Long job: `AddSystemImagePerleImageMutation` from a local server trickling a 3 MB unsigned image (~60 s) | returned in 0.04 s; `running` for 63 s, then `failed` (unsigned image refused); during the job `/info` ≤ 0.02 s and GraphQL `ShowConfig` ≤ 0.24 s; nothing installed, partial download removed |
+| List without `op_id` | all background jobs of the run, each with its `name` |
+| Unknown `op_id` | `success: true`, empty list |
+| Through nginx without a key | start and poll both refused (`invalid API key`) |
+
+Not tested: API restart during a job (records are in memory by design).
+
 
 GUI use (Perle repo, optional): for an image install, call
 `AddSystemImagePerleImageMutation(data: {key, …, in_background: true})`, keep
@@ -632,6 +668,12 @@ affected (no proxy in the path).
 - Stop-gap: raise `proxy_read_timeout` on the API location (e.g. 1 h), or
   have the GUI call the API's unix socket directly instead of going through
   nginx.
+- **Solved for the GUI (2026-11-30):** the GUI now calls the API on the
+  root-only local socket `/run/api-local.sock`, not through nginx
+  (flask-react-dev `36c10f06`, GUI security findings §5e item 3), and its
+  software-update job runs in a background thread, so the 600 s limit no
+  longer applies to a GUI install. Still true: an API restart kills an install
+  in progress; adopting fix D in the GUI would also let it show progress.
 
 How to tell which cause hit a given failure: `/var/log/nginx/error.log`
 `upstream timed out` and a 504 / Gateway Time-out in the GUI job error, with
@@ -785,6 +827,36 @@ GUI follow-ups from this trace:
 - **Set a timeout on the Flask→API `requests` call** consistent with the
   above (> 120 s wait + commit), so a hung API can't pin a greenlet forever.
 
+**Status 2026-12-01 (flask-react-dev, tested on the reference unit).** A scan
+found 71 functions in 46 files that commit config; 38 send the hidden
+"Success" event before the commit and 28 write the local DB before it. Rather
+than reorder each page, the fix is central (`core/api/http/config_write.py`,
+hooked on the `/webapi` blueprint):
+
+- **Success after the commit — done.** During a `/webapi` write request,
+  Socket.IO `notification` events are held and sent when the request ends. If
+  any commit in the request failed, visible success popups are dropped; the
+  hidden `ignore` events still go out so the page leaves its "saving" state.
+- **Local DB on failure — done (re-sync).** If a commit failed, the GUI
+  reloads its cache from the router. `refresh_config()` only refreshed
+  sections present on the router, so the tables of a section that is absent
+  kept their rows. It now clears them (`clear_absent_sections`). This also
+  fixes stale GUI rows after a section is deleted from the CLI.
+- **Timeout — done:** 10 s connect, 280 s read for `/configure` (above the
+  120 s lock wait plus a commit, below nginx's 300 s).
+- **Non-2xx on failure — not done.** Error handling differs per page; left
+  for a page-by-page pass.
+- **Keep the user's edits — not done.** A React change; the General Routing
+  pilot needs a React build.
+- **Background operations for config writes — not done** (later, with fix D).
+
+| Test (commit lock held 150 s unless noted) | Before | After |
+|---|---|---|
+| Syslog save while busy | "Success" popup at 3 s; failure at 131 s | No success popup; error at 132.6 s with the response |
+| Syslog save, router idle | Popup before the commit ran | Popup when the commit returns |
+| DNS forwarding save while busy | GUI kept the uncommitted values | GUI matches the router (no forwarding) |
+| DNS forwarding deleted from the CLI, then any GUI re-sync | GUI kept the deleted values | GUI row cleared |
+
 #### 5.2.2 To consider: process-wide output redirection in Perle GraphQL scripts (found 2026-11-17)
 
 `perle_image_mutation.add_system_image()`
@@ -814,6 +886,13 @@ Options:
 3. Accept as is (document that captured text may contain unrelated lines).
 
 Option 1 is preferred, and fits fix D (long-running ops as background jobs).
+
+Also seen (2026-12-01, fix D test): when the installer exits after the
+download (unsigned image refused), the mutation's error is the first line of
+the captured output — "The file is 3.000 MiB." — not the reason. Its
+`_extract_cli_error_message()` picks the wrong line; the GUI would show that
+text. Fix with the same rework (structured result from the installer), which
+also overlaps the G5 signature work (GUI security findings §5a).
 `wwan_query.show_all()` also uses `redirect_stdout`, but only for
 `raw=False`, which GraphQL never uses, so it is not affected. Any new
 in-process GraphQL script should avoid `redirect_stdout`/`redirect_stderr`,
@@ -876,12 +955,10 @@ Paths under `src/services/api/` unless stated. Line numbers re-verified
   unsigned ISOs under `no_prompt` and flip the GUI's
   `proceed_without_signature` default; decide build-input (TOML) integrity
   controls.
-- **Image download reliability** (§5.1 E): resume/retry done (E.1, ISO and
-  cellular firmware). The proper fix for E.2, GraphQL background jobs (fix D),
-  is now in vyos-1x; the GUI still has to adopt it. Until it does, decide
-  whether to apply the stop-gap (raise the API location's
-  `proxy_read_timeout`, or GUI → unix socket) — resume makes slow downloads
-  succeed but they can still exceed nginx's 600 s on the GUI path.
+- ~~**Image download reliability**~~ (§5.1 E): resume/retry done (E.1, ISO and
+  cellular firmware). E.2 solved for the GUI on 2026-11-30: the GUI calls the
+  API on the local socket, so nginx's 600 s limit is no longer in the path.
+  Optional: the GUI adopts fix D (tested 2026-12-01) for progress reporting.
 - ~~**Deferred HTTPS commit hand-off**~~ — **decided 2026-11-16:** acquire the
   lock in the background task only (§5.1 A); the short exposure window is
   accepted.
@@ -1011,3 +1088,17 @@ as a background job and returns an `operation` record; poll with the new
 `BackgroundOperations` query. Separate manager from REST, one thread per job;
 REST background behavior unchanged. Unit-tested locally; not yet tested on the
 reference unit.
+
+**2026-12-01** — fix D tested on the reference unit (§5.1 D results).
+Recorded the 2026-11-30 changes: libvyosconfig made thread-safe after
+SIGSEGV crashes under concurrent requests (B follow-up), `/retrieve` moved to
+the threadpool (§2), E.2 solved for the GUI by the local API socket (§5.1 E,
+§7). Found: the Perle image mutation reports the first output line instead of
+the failure reason (§5.2.2). Related, not concurrency: importing `vyos.config`
+dropped from ~4.2 s to ~1.2 s (lazy imports, `1a3644c85`), which halves
+op-mode commands such as `/show`.
+
+**2026-12-01 (GUI save flow)** — §5.2.1 follow-ups partly done in the GUI:
+success shown only after the commit, cache re-synced on failure (and cleared
+for sections absent on the router), and a `/configure` timeout. Non-2xx on
+failure, keeping edits, and background config writes remain.

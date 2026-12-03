@@ -123,6 +123,8 @@ if __name__ == "__main__":
         (True, re.compile(r'md5-key \S+'), 'md5-key xxxxxx'),
         # Strip WireGuard private-key
         (True, re.compile(r'private-key \S+'), 'private-key xxxxxx'),
+        # Strip WireGuard peer preshared-key and SNMP communities (igOS)
+        (True, re.compile(r'(preshared-key|community) \S+'), r'\1 xxxxxx'),
 
         # Strip MAC addresses
         (args.mac, re.compile(r'([0-9a-fA-F]{2}\:){5}([0-9a-fA-F]{2}((\:{0,1})){3})'), r'xx:xx:xx:xx:xx:\2'),

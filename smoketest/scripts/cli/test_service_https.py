@@ -213,9 +213,12 @@ class TestHTTPSService(VyOSUnitTestSHIM.TestCase):
         self.assertTrue(process_named_running(PROCESS_NAME))
         self.debug = False
 
-    def test_api_missing_keys(self):
-        self.cli_set(base_path + ['api'])
-        self.assertRaises(ConfigSessionError, self.cli_commit)
+    def test_api_without_keys(self):
+        # igOS: keys are optional; the GUI and cloud agent use the local API
+        # socket, and remote clients through nginx need a key
+        self.cli_set(base_path + ['api', 'rest'])
+        self.cli_commit()
+        self.assertTrue(process_named_running(PROCESS_NAME))
 
     def test_api_incomplete_key(self):
         self.cli_set(base_path + ['api', 'keys', 'id', 'key-01'])
