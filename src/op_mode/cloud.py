@@ -71,6 +71,8 @@ def set_registration(code: str, raw: bool):
             'Could not parse cloud configuration'
         ) from error
 
+    # A new PIN is a deliberate start, even after the unit gave up on crashes
+    call(f'systemctl reset-failed {service_name}')
     call(f'systemctl start {service_name}')
 
 

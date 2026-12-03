@@ -39,10 +39,11 @@ class TestCloudAgentRestart(unittest.TestCase):
                 patch.object(service_cloud, 'config_file', f'{tmp}/agent/agent.conf'), \
                 patch.object(service_cloud, 'persistent_config_file', f'{tmp}/persist.conf'):
             name = service_cloud.service_name
-            self.assertEqual(self.commit({'enabled': {}}), [f'systemctl restart {name}'])
-            self.assertEqual(self.commit({'enabled': {}}), [f'systemctl start {name}'])
+            reset = f'systemctl reset-failed {name}'
+            self.assertEqual(self.commit({'enabled': {}}), [reset, f'systemctl restart {name}'])
+            self.assertEqual(self.commit({'enabled': {}}), [reset, f'systemctl start {name}'])
             changed = {'enabled': {}, 'override_device_url': 'https://cloud.example/'}
-            self.assertEqual(self.commit(changed), [f'systemctl restart {name}'])
+            self.assertEqual(self.commit(changed), [reset, f'systemctl restart {name}'])
             self.assertEqual(self.commit(None), [f'systemctl stop {name}'])
 
 

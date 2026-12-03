@@ -121,6 +121,9 @@ def apply(cloud):
         return None
 
     action = 'restart' if cloud.get('restart_required') else 'start'
+    # The unit gives up after repeated crashes (StartLimitBurst); a commit
+    # is a deliberate start, so clear that first
+    call(f'systemctl reset-failed {service_name}')
     call(f'systemctl {action} {service_name}')
 
 
