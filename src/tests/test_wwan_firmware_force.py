@@ -56,7 +56,9 @@ class TestForceReinstall(unittest.TestCase):
                 ns['archive_cache_name'] = lambda release: 'archive.tar'
                 result = ns['show_firmware'](raw, 'wwan0', quiet=quiet)
                 if raw:
-                    self.assertEqual(result['running_version'], 'M0V.060001')
+                    self.assertNotIn('firmware_revision', result)
+                    self.assertNotIn('running_version', result)
+                    self.assertTrue(result['versions'][0]['running'])
                     self.assertEqual(result['versions'][0]['version'], '1.0')
                     self.assertEqual(result['versions'][0]['telit_version'], 'M0V.060001')
                 else:

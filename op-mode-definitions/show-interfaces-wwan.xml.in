@@ -62,6 +62,20 @@
                     </properties>
                     <command>sudo ${vyos_op_scripts_dir}/wwan_firmware.py show_firmware --interface="$4"</command>
                     <children>
+                      <node name="update">
+                        <properties>
+                          <help>Show current firmware and available update URL</help>
+                        </properties>
+                        <command>sudo ${vyos_op_scripts_dir}/wwan_firmware.py show_firmware_update --interface="$4"</command>
+                        <children>
+                          <leafNode name="refresh">
+                            <properties>
+                              <help>Check firmware updates now (skip the cache)</help>
+                            </properties>
+                            <command>sudo ${vyos_op_scripts_dir}/wwan_firmware.py show_firmware_update --interface="$4" --refresh</command>
+                          </leafNode>
+                        </children>
+                      </node>
                       <leafNode name="refresh">
                         <properties>
                           <help>Download the firmware catalog now (skip the cache)</help>
