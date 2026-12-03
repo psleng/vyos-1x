@@ -36,6 +36,7 @@ except ModuleNotFoundError:
     sys.modules['cracklib'] = stub
 
 from passlib.hash import sha512_crypt
+from vyos import ConfigError
 from vyos.utils import auth
 from vyos.utils.wwan import sms_command as sms
 
@@ -1506,12 +1507,23 @@ class ConfModeTests(unittest.TestCase):
             if isinstance(node, ast.FunctionDef) and node.name in names
         ]
         self.namespace = {
+            'verify_references': Mock(),
+            'set_dependents': Mock(),
+            'ConfigError': ConfigError,
+            'cellular_firmware_check_wanted': Mock(return_value=False),
             '_dial_on_demand_active': Mock(return_value=False),
             '_detect_passthrough_conflicts': Mock(return_value=[]),
             '_detect_ipv6_bridging_conflicts': Mock(return_value=[]),
         }
         module = ast.fix_missing_locations(ast.Module(body=functions, type_ignores=[]))
         exec(compile(module, str(path), 'exec'), self.namespace)  # noqa: S102 - trusted repository source
+
+    @staticmethod
+    def cli_settings():
+        config = settings()
+        del config['allow_from']
+        config['allow_recipient'] = ['alice']
+        return config
 
     def read_config(self, explicit, sms_config, policy=None):
         conf = Mock()
@@ -1522,6 +1534,12 @@ class ConfModeTests(unittest.TestCase):
             else policy is not None and path == policy_path
         )
         conf.get_config_dict.return_value = policy
+        conf.list_nodes.side_effect = lambda path: (
+            ['alice'] if path == ['system', 'sms', 'recipient'] else []
+        )
+        conf.return_value.side_effect = lambda path: (
+            NUMBER if path == ['system', 'sms', 'recipient', 'alice', 'number'] else None
+        )
         self.namespace['get_interface_dict'] = Mock(
             return_value=('wwan0', {'ifname': 'wwan0', 'sms_command': sms_config})
         )
@@ -1538,17 +1556,26 @@ class ConfModeTests(unittest.TestCase):
     def test_sms_reads_actual_login_policy_path(self):
         policy = {'minimum_length': '14', 'minimum_special': '2'}
         self.assertEqual(
-            self.read_config(True, settings(), policy)['_sms_password_policy'], policy
+            self.read_config(True, self.cli_settings(), policy)['_sms_password_policy'], policy
         )
         self.assertEqual(
-            self.read_config(True, settings(), {})['_sms_password_policy'], {}
+            self.read_config(True, self.cli_settings(), {})['_sms_password_policy'], {}
         )
-        self.assertIsNone(self.read_config(True, settings())['_sms_password_policy'])
+        self.assertIsNone(self.read_config(True, self.cli_settings())['_sms_password_policy'])
 
     def test_explicit_gateway_forwarded(self):
-        wwan = self.read_config(True, settings())
+        wwan = self.read_config(True, self.cli_settings())
         output = self.namespace['build_fsm_config'](wwan)
         self.assertEqual(output['sms_command'], settings())
+        self.assertNotIn('allow_recipient', output['sms_command'])
+        self.namespace['verify_references'].assert_called_once()
+        self.namespace['set_dependents'].assert_called_once()
+
+    def test_missing_shared_recipient_rejected(self):
+        config = self.cli_settings()
+        config['allow_recipient'] = ['missing']
+        with self.assertRaisesRegex(ConfigError, 'recipient missing does not exist'):
+            self.read_config(True, config)
 
     def test_generate_writes_hash_and_removes_password(self):
         wwan = {'ifname': 'wwan0', 'sms_command': settings(password=PASSWORD)}

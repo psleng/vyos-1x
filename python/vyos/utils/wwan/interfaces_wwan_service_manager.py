@@ -170,8 +170,8 @@ class ConfigServiceManager:
         'sim_removed': ('sim', 'WWAN_SIM_REMOVED'),
         'sim_inserted': ('sim', 'WWAN_SIM_INSERTED'),
         'fsm_failed': ('connectivity', 'WWAN_FSM_FAILED'),
-        'usage_warning': ('usage', 'WWAN_USAGE_WARNING'),
-        'usage_limit_exceeded': ('usage', 'WWAN_USAGE_LIMIT_EXCEEDED'),
+        'data_usage_warning': ('usage', 'WWAN_USAGE_WARNING'),
+        'data_usage_limit_reached': ('usage', 'WWAN_USAGE_LIMIT_EXCEEDED'),
     }
 
     _ALLOWED_STATES = {'open', 'cleared', 'acked'}

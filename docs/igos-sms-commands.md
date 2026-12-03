@@ -9,7 +9,7 @@ It requires no separate `sms-command.service`, process, or periodic polling loop
 
 Configuration is per interface under `interfaces wwan <interface> sms-command`.
 There is no separate enable leaf. An explicitly configured gateway requires both
-a nonempty `allow-from` list and a password or supported password hash. Without
+a nonempty `allow-recipient` list and a password or supported password hash. Without
 that subtree, XML defaults do not activate command handling, and ordinary SMS
 reception/history remain available. The gateway is not invoked for those messages.
 
@@ -21,7 +21,8 @@ Replace the example number and password before use:
 
 ```text
 configure
-set interfaces wwan wwan0 sms-command allow-from '+15555551234'
+set system sms recipient alice number '+15555551234'
+set interfaces wwan wwan0 sms-command allow-recipient alice
 set interfaces wwan wwan0 sms-command password 'Securesms!42'
 set interfaces wwan wwan0 sms-command max-reply-segments 4
 set interfaces wwan wwan0 sms-command rate-limit 5
@@ -40,14 +41,14 @@ supported hash may instead be supplied through `password-hash`.
 
 | Setting | Default | Meaning |
 | --- | --- | --- |
-| `allow-from` | Required; no default | One or more authorized E.164 sender numbers |
+| `allow-recipient` | Required; no default | One or more shared `system sms recipient` names |
 | `password` | Required unless a hash is supplied | New nonempty, whitespace-free secret; hashed on commit |
 | `password-hash` | Generated from `password` | Complete SHA-256 crypt or SHA-512 crypt hash |
 | `rate-limit` | 5 | Admitted requests per sender in a rolling 60-second window |
 | `timeout` | 20 | Command execution timeout in seconds; not an SMS delivery timeout |
 | `max-reply-segments` | 4 | Encoding-unit budget for replies to one incoming request |
 | `privileged verb` | None | Individually enabled action verbs from the catalog |
-| `privileged allow-from` | No additional restriction | Additional sender list for action verbs; main list still applies |
+| `privileged allow-recipient` | No additional restriction | Additional recipient list for action verbs; must be a subset of the main list |
 
 The three numeric limits must be positive integers. The implementation adds no
 separate fixed upper bounds on these settings, allowlist size, or request length.
@@ -62,9 +63,17 @@ save
 exit
 ```
 
-### E.164 matching
+### Shared contacts and E.164 matching
 
-Configured sender numbers must start with `+`, followed by 2–15 digits, with a
+Contacts are shared with alert `notify sms <name>` destinations. Creating a
+contact grants no command access. Recipient `enable` controls outbound alerts
+only; command authorization is explicit, and command replies do not require it.
+Changing a referenced number refreshes the gateway and invalidates pending
+confirmations. Referenced contacts cannot be deleted. Existing raw-number
+`allow-from` lists migrate to shared names; new contacts remain muted for alerts.
+
+Numbers on referenced system SMS recipients must start with `+`, followed by
+2–15 digits, with a
 nonzero first digit. Spaces, separators, and `00` international-access prefixes
 are rejected. Validation checks syntax, not whether a number is assigned.
 
@@ -86,13 +95,14 @@ Each is disabled until explicitly enabled. For example:
 configure
 set interfaces wwan wwan0 sms-command privileged verb reset
 set interfaces wwan wwan0 sms-command privileged verb reboot
-set interfaces wwan wwan0 sms-command privileged allow-from '+15555551234'
+set interfaces wwan wwan0 sms-command privileged allow-recipient alice
 commit
 save
 exit
 ```
 
-With the optional privileged list, the sender must match both lists. Every
+With the optional privileged list, the sender must match both lists. Privileged
+recipient names must also appear in the main list. Every
 privileged verb requires confirmation. CLI completion and validation use the
 same JSON catalog as dispatch; catalog policy cannot disable action confirmation.
 

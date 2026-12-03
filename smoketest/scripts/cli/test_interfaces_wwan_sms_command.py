@@ -40,10 +40,13 @@ class SmsCommandCliTest(VyOSUnitTestSHIM.TestCase):
         self.cli_discard()
         self.cli_delete(self.base)
         self.cli_commit()
+        self.cli_delete(['system', 'sms', 'recipient', 'sms-command-test'])
+        self.cli_commit()
         super().tearDown()
 
     def configure_gateway(self):
-        self.cli_set(self.base + ['allow-from', '+15555551234'])
+        self.cli_set(['system', 'sms', 'recipient', 'sms-command-test', 'number'], value='+15555551234')
+        self.cli_set(self.base + ['allow-recipient', 'sms-command-test'])
         self.cli_set(self.base + ['password'], value=PASSWORD)
 
     def test_password_hash_and_rotation(self):
@@ -65,7 +68,7 @@ class SmsCommandCliTest(VyOSUnitTestSHIM.TestCase):
         self.cli_commit()
         self.assertFalse(ConfigTreeQuery().exists(self.base + ['privileged']))
         self.cli_set(self.base + ['privileged', 'verb', 'reset'])
-        self.cli_set(self.base + ['privileged', 'allow-from', '+15555551234'])
+        self.cli_set(self.base + ['privileged', 'allow-recipient', 'sms-command-test'])
         self.cli_commit()
 
     def test_invalid_configuration_rejected(self):

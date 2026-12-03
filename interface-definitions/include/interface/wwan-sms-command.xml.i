@@ -8,8 +8,8 @@
     <leafNode name="password-hash">
       <properties><help>Salted modular-crypt password hash</help><secret/></properties>
     </leafNode>
-    <leafNode name="allow-from">
-      <properties><help>Authorized sender in E.164 format (+countrycode and number, at most 15 digits)</help><multi/></properties>
+    <leafNode name="allow-recipient">
+      <properties><help>Shared system SMS recipient authorized to send commands</help><completionHelp><path>system sms recipient</path></completionHelp><multi/></properties>
     </leafNode>
     <leafNode name="rate-limit">
       <properties>
@@ -45,8 +45,8 @@
             <multi/>
           </properties>
         </leafNode>
-        <leafNode name="allow-from">
-          <properties><help>Additional E.164 sender restriction for action verbs</help><multi/></properties>
+        <leafNode name="allow-recipient">
+          <properties><help>Additional shared recipient restriction for action verbs</help><completionHelp><path>system sms recipient</path></completionHelp><multi/></properties>
         </leafNode>
       </children>
     </node>

@@ -1,4 +1,6 @@
 {
+    "system_email": {"event_handler": ["service_event-handler"]},
+    "system_sms": {"event_handler": ["service_event-handler"], "sms_command": ["interfaces_wwan"]},
     "system_conntrack": {
         "conntrack_sync": ["service_conntrack-sync"],
         "vrf": ["vrf"]
@@ -41,6 +43,7 @@
         "static_arp": ["protocols_static_arp"]
     },
     "interfaces_wwan": {
+        "event_handler": ["service_event-handler"],
         "static_arp": ["protocols_static_arp"]
     },
     "interfaces_wireguard": {

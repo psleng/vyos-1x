@@ -1436,6 +1436,21 @@ def get_known_hosts_files(for_root=True, for_users=True) -> list:
     return files
 
 
+def migrate_alerts(target_dir: str) -> None:
+    """Snapshot alert history, cursors and pending deliveries into the new image."""
+    from vyos.alerts.record import ROOT, history_lock
+
+    if not ROOT.exists():
+        return
+    target = Path(target_dir) / ROOT.relative_to('/')
+    print('Copying alert history and pending deliveries')
+    # History and queue writers use this lock so copied files cannot be torn
+    # or replaced midway through the snapshot.
+    with history_lock(ROOT):
+        copytree(ROOT, target, symlinks=True,
+                 copy_function=copy_preserve_owner, dirs_exist_ok=True)
+
+
 def migrate_known_hosts(target_dir: str):
     """Copy `known_hosts` for root and all users to the new image directory"""
 
@@ -1632,6 +1647,7 @@ def add_image(image_path: str, vrf: str = None, username: str = '',
                     # chmod_2775(target_tpm_dir)
                     copytree(f'{DIR_TPM_REEFS}/', target_tpm_dir, symlinks=True,
                             copy_function=copy_preserve_owner, dirs_exist_ok=True)
+            migrate_alerts(f'{root_dir}/boot/{image_name}/rw')
         else:
             Path(target_config_dir).mkdir(parents=True)
             chown(target_config_dir, group='vyattacfg')

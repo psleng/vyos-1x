@@ -4,6 +4,8 @@ import os
 import sys
 
 from vyos.config import Config
+from vyos.alerts.references import verify_references
+from vyos.configdep import set_dependents, call_dependents
 from vyos import ConfigError
 from vyos import fips
 
@@ -22,6 +24,9 @@ DEFAULT_CA_BUNDLE = f'{SYSTEM_CA_DIR}/ca-certificates.crt'
 def get_config(config=None):
     if config is None:
         config = Config()
+
+    verify_references(config)
+    set_dependents('event_handler', config)
 
     base = ['system', 'email']
 
@@ -159,6 +164,16 @@ def verify(cfg):
     # manner. Whole-feature reject, like WireGuard/PPTP.
     if cfg.get('_fips'):
         fips.reject_feature('System email (msmtp uses GnuTLS, outside the FIPS module)')
+
+    # Recipient aliases must not deliver duplicate messages to one mailbox.
+    destinations = {}
+    for name, recipient in cfg.get('recipients', {}).items():
+        address = (recipient.get('email') or name).strip().casefold()
+        if address in destinations:
+            raise ConfigError(
+                f"Email recipients '{destinations[address]}' and '{name}' use the same address"
+            )
+        destinations[address] = name
 
     active = cfg['active_profile']
 
@@ -394,6 +409,11 @@ def generate(cfg):
 
 
 def apply(cfg):
+    _apply(cfg)
+    call_dependents()
+
+
+def _apply(cfg):
 
     if not cfg:
         return

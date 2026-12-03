@@ -380,8 +380,8 @@ set service event-handler sms-recipient oncall interface wwan0   # optional; def
 set service event-handler alert wan-down type interface-down
 set service event-handler alert wan-down interface eth0
 set service event-handler alert wan-down severity critical       # optional override
-set service event-handler alert wan-down notify email ops         # system email recipient
-set service event-handler alert wan-down notify sms oncall        # sms-recipient
+set service event-handler alert wan-down notify email vidya         # system email recipient
+set service event-handler alert wan-down notify sms vidya        # sms-recipient
 set service event-handler alert wan-down notify script /config/scripts/wan-down.sh
 set service event-handler alert wan-down disable                  # keep config, stop matching
 

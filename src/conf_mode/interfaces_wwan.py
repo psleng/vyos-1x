@@ -31,6 +31,8 @@ import time
 import subprocess
 
 from vyos.config import Config
+from vyos.alerts.references import verify_references
+from vyos.configdep import set_dependents, call_dependents
 from vyos.configdict import get_interface_dict
 from vyos.configverify import verify_vrf
 from vyos.configverify import verify_mirror_redirect
@@ -426,6 +428,9 @@ def get_config(config=None):
     else:
         conf = Config()
 
+    verify_references(conf)
+    set_dependents('event_handler', conf)
+
     base = ['interfaces', 'wwan']
 
     # get_interface_dict() handles VYOS_TAGNODE_VALUE, deleted detection,
@@ -583,6 +588,13 @@ def get_config(config=None):
     if not conf.exists(iface_base + ['sms-command']):
         wwan.pop('sms_command', None)
     if 'sms_command' in wwan:
+        from vyos.alerts.sms import sms_recipients, resolve_command_recipients
+        try:
+            wwan['sms_command'] = resolve_command_recipients(
+                wwan['sms_command'], sms_recipients(conf)
+            )
+        except (ValueError, TypeError) as exc:
+            raise ConfigError(f'SMS command configuration: {exc}') from None
         policy_path = ['system', 'login', 'enhanced-policy', 'password']
         wwan['_sms_password_policy'] = (
             conf.get_config_dict(
@@ -1310,6 +1322,11 @@ def generate(wwan):
 # ---------------------------------------------------------------------------
 
 def apply(wwan):
+    _apply(wwan)
+    call_dependents()
+
+
+def _apply(wwan):
     ifname = wwan.get('ifname', 'wwan0')
     # Extract numeric interface index from wwanN
     match = re.search(r'(\d+)$', ifname)
