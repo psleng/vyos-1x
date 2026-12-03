@@ -1214,7 +1214,7 @@ New command `TUNNEL_OPEN` (cloud → proxy, `requiresResponse: true`):
   "relayToken": "<one-time token>",
   "idleTimeout": 600,
   "maxDuration": 3600,
-  "user": {"id": "…", "name": "…", "role": "administrator"}
+  "role": "administrator"
 }
 ```
 
