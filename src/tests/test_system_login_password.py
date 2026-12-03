@@ -43,6 +43,36 @@ class TestPasswordResetPermission(unittest.TestCase):
         with self.assertRaises(LookupError):
             self.check('admin1', 'newuser', admin=True, exists=False)
 
+    def test_commit_leaves_config_writable_for_administrators(self):
+        import os
+        import sys
+        import types
+        from unittest import mock
+
+        seen = {}
+
+        class Session:
+            def __init__(self, *args):
+                seen['umask'] = os.umask(0o022)
+                os.umask(seen['umask'])
+
+            def set(self, *args, **kwargs):
+                pass
+
+            def commit(self):
+                pass
+
+        fake = types.ModuleType('vyos.configsession')
+        fake.ConfigSession = Session
+        old = os.umask(0o022)
+        try:
+            with mock.patch.dict(sys.modules, {'vyos.configsession': fake}), \
+                 mock.patch.dict(os.environ):
+                password.set_password('op1', 'pw', 'helpdesk')
+        finally:
+            os.umask(old)
+        self.assertEqual(seen['umask'], 0o002)
+
 
 if __name__ == '__main__':
     unittest.main()
