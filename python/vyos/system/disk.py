@@ -18,7 +18,6 @@ from os import sync
 from dataclasses import dataclass
 from time import sleep
 
-from psutil import disk_partitions
 
 from vyos.utils.process import run, cmd
 
@@ -52,6 +51,8 @@ def find_persistence() -> str:
     Returns:
         str: Path where 'persistence' pertition is mounted, Empty if not found
     """
+    from psutil import disk_partitions
+
     mounted_partitions = disk_partitions()
     for partition in mounted_partitions:
         if partition.mountpoint.endswith('/persistence'):
@@ -207,6 +208,8 @@ def find_device(mountpoint: str) -> str:
     Returns:
         str: Path to device, Empty if not found
     """
+    from psutil import disk_partitions
+
     mounted_partitions = disk_partitions(all=True)
     for partition in mounted_partitions:
         if partition.mountpoint == mountpoint:

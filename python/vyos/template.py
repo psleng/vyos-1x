@@ -16,9 +16,6 @@
 import functools
 import os
 
-from jinja2 import Environment
-from jinja2 import FileSystemLoader
-from jinja2 import ChainableUndefined
 from vyos.defaults import directories
 from vyos.utils.dict import dict_search_args
 from vyos.utils.file import makedir
@@ -42,6 +39,11 @@ _CLEVER_FUNCTIONS = {}
 @functools.lru_cache(maxsize=2)
 def _get_environment(location=None):
     from os import getenv
+    # jinja2 on first render, not on import: most scripts that import this
+    # module render nothing in a given run
+    from jinja2 import ChainableUndefined
+    from jinja2 import Environment
+    from jinja2 import FileSystemLoader
 
     if location is None:
         loc_loader=FileSystemLoader(DEFAULT_TEMPLATE_DIR)
