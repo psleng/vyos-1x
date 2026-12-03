@@ -1433,6 +1433,7 @@ What each team needs from this document, and what is still open. Rows marked
 | Target names | §16.4 | Send names unchanged; use the typed name for `Host`/SNI; optional device pick list from the gateway |
 | Store-and-forward and short polls | §10 | Asks 1–5 (metered duty cycle) |
 | Transition | §16.8, §19.8 g | Protocol-1 devices get `PROXY_CONNECT` and gateway only; retire `PROXY_CONNECT` after phase 2 |
+| **O1** Audit link (router log ↔ cloud audit) | §19.9 | Open (decided 2026-12-03). The router never learns which cloud user acted; instead it records the cloud's request id so a router log line can be found in PerleCLOUD's per-user audit. Gateway calls already carry `taskId`; GUI tunnel sessions carry `proxyId` (already logged by the agent). Cloud side: keep `taskId`/`proxyId` in the audit record of each user action and make them searchable. Router side (agent + vyos-1x): pass `taskId` to the API with the acting identity and record it in the commit log (e.g. `by PerleCLOUD via cloud, task <taskId>`) and in the agent journal |
 
 ### 17.3 GUI (flask-react-dev) team
 
@@ -1940,8 +1941,9 @@ carries no API key and no user (§11.2, Cloud identity):
 2. Refuse a request with `body.key` (`400`); GraphQL documents need no `key`
    argument.
 3. Apply no level: PerleCLOUD decides which of its users may send which
-   requests, and keeps the audit of who asked. The cloud's `taskId` links a
-   router-side commit to that audit.
+   requests, and keeps the audit of who asked. The cloud's `taskId` is to link
+   a router-side commit to that audit (not implemented yet: §17.2 "Audit
+   link").
 
 The router GUI is the only place a cloud level applies: `role` in
 `PROXY_CONNECT` goes into the GUI session cookie (§18.3) and the GUI enforces
