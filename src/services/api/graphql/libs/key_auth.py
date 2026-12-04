@@ -23,6 +23,7 @@ from ...caller import is_local
 from ...caller import local_caller
 from ...caller import set_caller
 from ...session import SessionState
+from ... import audit
 from ... import levels
 
 LOG = logging.getLogger('http_api.graphql')
@@ -42,6 +43,17 @@ def auth_required(key):
 
 
 def authorize(info, data: Optional[dict]) -> tuple[dict, Optional[str]]:
+    """Authenticate a GraphQL resolver call (see _authorize); mutations that
+    pass are recorded with the caller (api.audit)."""
+    data, error = _authorize(info, data)
+    operation = getattr(getattr(getattr(info, 'operation', None), 'operation', None),
+                        'value', None)
+    if error is None and operation == 'mutation':
+        audit.log_action(f'graphql {info.field_name}', data)
+    return data, error
+
+
+def _authorize(info, data: Optional[dict]) -> tuple[dict, Optional[str]]:
     """Authenticate a GraphQL resolver call; return (data, error).
 
     Local-socket requests (api.caller) need no key or token. Otherwise the
