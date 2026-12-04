@@ -1,0 +1,11 @@
+[Unit]
+Description=Retry the access point on %I after repeated failures
+# Started only by hostapd@%i.service OnFailure= (see its override.conf)
+ConditionFileNotEmpty=/run/hostapd/%i.conf
+
+[Service]
+Type=oneshot
+TimeoutStartSec=infinity
+ExecStart=/bin/sleep 900
+ExecStart=/bin/systemctl reset-failed hostapd@%i.service
+ExecStart=/bin/systemctl --no-block start hostapd@%i.service

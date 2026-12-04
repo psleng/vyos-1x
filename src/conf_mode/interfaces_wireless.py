@@ -22,8 +22,10 @@ from netaddr import EUI, mac_unix_expanded
 from time import sleep
 
 from vyos.config import Config
+from vyos.base import Warning
 from vyos.configdep import set_dependents
 from vyos.configdep import call_dependents
+from vyos.configdep import called_as_dependent
 from vyos.configdict import get_interface_dict
 from vyos.configdict import dict_merge
 from vyos.configverify import verify_address
@@ -69,7 +71,8 @@ def find_other_stations(conf, base, ifname):
             if interface == ifname:
                 continue
             # the following node is mandatory
-            if conf.exists([interface, 'physical-device', phy]):
+            configured = conf.return_value([interface, 'physical-device']) or ''
+            if nxpwifiutils.resolve_phy(configured) == phy:
                 tmp = conf.return_value([interface, 'type'])
                 if tmp == 'station':
                     list.append(interface)
@@ -90,6 +93,11 @@ def get_config(config=None):
     base = ['interfaces', 'wireless']
 
     ifname, wifi = get_interface_dict(conf, base)
+
+    # The radio's current name: after a Wi-Fi firmware reset the NXP radios
+    # are mwiphy<N> instead of the configured phy<N>
+    if 'physical_device' in wifi:
+        wifi['physical_device'] = nxpwifiutils.resolve_phy(wifi['physical_device'])
 
     # retrieve global Wireless regulatory domain setting
     if conf.exists(country_code_path):
@@ -281,6 +289,19 @@ def verify(wifi):
         required_band = mode_band.get(mode)
         if mode == 'n':
             required_band = '5' if channel > 14 else '2.4'
+        # The world regulatory domain (00) marks every 5 GHz channel no-IR:
+        # an access point may not transmit there, so hostapd exits without
+        # starting it
+        ap_band = required_band
+        if mode == 'ax':
+            ax_width = dict_search('capabilities.he.channel_set_width', wifi)
+            ap_band = '2.4' if ax_width in ('81', '83', '84') else '5'
+        if wifi.get('country_code') == '00' and ap_band == '5':
+            Warning(f'{wifi["ifname"]}: with country-code 00 (world regulatory '
+                    f'domain) no 5 GHz channel allows an access point; it will '
+                    f'not start. Set "{" ".join(country_code_path)}" to the '
+                    f'country the unit operates in.')
+
         if required_band is not None:
             supported_bands = wifi_phy_supported_bands(physical_device)
             if supported_bands is not None:
@@ -405,6 +426,42 @@ def verify(wifi):
     return None
 
 
+def _read_files(paths):
+    contents = []
+    for path in paths:
+        try:
+            with open(path, 'rb') as f:
+                contents.append(f.read())
+        except OSError:
+            contents.append(None)
+    return contents
+
+
+def _bridge_master(interface):
+    try:
+        return os.path.basename(os.readlink(f'/sys/class/net/{interface}/master'))
+    except OSError:
+        return None
+
+
+def hostapd_already_serving(wifi):
+    """True if hostapd already runs this access point as configured.
+
+    A bridge commit re-runs this script for its wireless members so that
+    hostapd joins the bridge. If hostapd already runs the same config in the
+    right bridge, a restart only interrupts the AP: at boot it came right
+    after the first start, while both radios were still scanning for a
+    channel, which hung the NXP 88W9098 firmware."""
+    if wifi.get('type') != 'access-point' or 'disable' in wifi:
+        return False
+    if wifi.get('hostapd_config_changed', True):
+        return False
+    if not is_systemd_service_active(f'hostapd@{wifi["ifname"]}.service'):
+        return False
+    bridge = next(iter(wifi.get('is_bridge_member') or {}), None)
+    return _bridge_master(wifi['ifname']) == bridge
+
+
 def generate(wifi):
     check_kmod('mac80211')
 
@@ -466,9 +523,12 @@ def generate(wifi):
 
     # render appropriate new config files depending on access-point or station mode
     if wifi['type'] == 'access-point':
+        files = [hostapd_conf, hostapd_accept_station_conf, hostapd_deny_station_conf]
+        before = _read_files(f.format(**wifi) for f in files)
         render(hostapd_conf.format(**wifi), 'wifi/hostapd.conf.j2', wifi)
         render(hostapd_accept_station_conf.format(**wifi), 'wifi/hostapd_accept_station.conf.j2', wifi)
         render(hostapd_deny_station_conf.format(**wifi), 'wifi/hostapd_deny_station.conf.j2', wifi)
+        wifi['hostapd_config_changed'] = before != _read_files(f.format(**wifi) for f in files)
 
     elif wifi['type'] == 'station':
         render(wpa_suppl_conf.format(**wifi), 'wifi/wpa_supplicant.conf.j2', wifi)
@@ -477,6 +537,12 @@ def generate(wifi):
 
 def apply(wifi):
     interface = wifi['ifname']
+
+    if 'deleted' not in wifi and called_as_dependent() and hostapd_already_serving(wifi):
+        if 'static_arp' in wifi:
+            call_dependents()
+        return None
+
     # From systemd source code:
     # If there's a stop job queued before we enter the DEAD state, we shouldn't act on Restart=,
     # in order to not undo what has already been enqueued. */
@@ -485,6 +551,8 @@ def apply(wifi):
     # the service instead of restarting it, when it was not yet properly stopped
     # systemd[1]: hostapd@wlan1.service: Deactivated successfully.
     # Thus kill all WIFI service and start them again after it's ensured nothing lives
+    # A pending slow retry (hostapd-retry@) must not start the old AP later
+    call(f'systemctl stop hostapd-retry@{interface}.service')
     call(f'systemctl stop hostapd@{interface}.service')
     call(f'systemctl stop wpa_supplicant@{interface}.service')
 
@@ -512,6 +580,9 @@ def apply(wifi):
         # Physical interface is now configured. Proceed by starting hostapd or
         # wpa_supplicant daemon. When type is monitor we can just skip this.
         if wifi['type'] == 'access-point':
+            # A commit starts afresh: clear a failed state and the start rate
+            # limit, which counts these starts too
+            call(f'systemctl reset-failed hostapd@{interface}.service')
             call(f'systemctl start hostapd@{interface}.service')
 
         elif wifi['type'] == 'station':
