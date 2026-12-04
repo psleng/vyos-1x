@@ -207,5 +207,39 @@ class TestUnattendedSignature(unittest.TestCase):
             ask.assert_not_called()
 
 
+class TestSingleInstallation(unittest.TestCase):
+    def test_only_one_image_is_added_at_a_time(self):
+        import fcntl
+        from contextlib import contextmanager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = load('single_installation', 'add_image', contextmanager=contextmanager,
+                      flock=fcntl.flock, LOCK_EX=fcntl.LOCK_EX, LOCK_NB=fcntl.LOCK_NB,
+                      exit=sys.exit, IMAGE_INSTALL_LOCK=f'{tmp}/lock',
+                      MSG_ERR_INSTALL_IN_PROGRESS='busy')
+            added = []
+
+            def first(url, *args):
+                added.append(url)
+                # e.g. a cloud retry or a GUI update, here from the same
+                # process as the GUI's in-process GraphQL call
+                with self.assertRaises(SystemExit) as refused:
+                    ns['add_image']('http://unit/second.iso')
+                self.assertEqual(refused.exception.code, 'busy')
+
+            ns['_add_image'] = first
+            ns['add_image']('http://unit/first.iso')
+
+            # released after a failed installation too
+            ns['_add_image'] = lambda url, *args: sys.exit('download failed')
+            with self.assertRaises(SystemExit) as failed:
+                ns['add_image']('http://unit/broken.iso')
+            self.assertEqual(failed.exception.code, 'download failed')
+
+            ns['_add_image'] = lambda url, *args: added.append(url)
+            ns['add_image']('http://unit/third.iso')
+            self.assertEqual(added, ['http://unit/first.iso', 'http://unit/third.iso'])
+
+
 if __name__ == '__main__':
     unittest.main()
