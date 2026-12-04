@@ -72,6 +72,8 @@ class TestWifiApRecover(unittest.TestCase):
         # re-created under the same name before hostapd finished stopping
         self.assertEqual(self._stopped(now='12'), start)
         self.assertEqual(self._stopped(), [])                # commit, shutdown, own exit
+        self.assertEqual(self._stopped(started=None), [])    # started before the record
+        self.assertEqual(self._stopped(now=None, started=None), start)
         self.assertEqual(self._stopped(now=None, conf=False), [])   # no longer an AP
         self.assertEqual(self._stopped(now=None, commit=True), [])  # the commit deleted it
         self.assertEqual(self._stopped(now=None, booted=False), [])

@@ -111,7 +111,9 @@ def stopped(ifname):
     vanished. The driver can re-create it under the same name before hostapd
     has finished stopping, so compare the interface index, not the name."""
     current = ifindex(ifname)
-    if current is not None and current == started_ifindex(ifname):
+    started = started_ifindex(ifname)
+    # No record (started before it was kept): the interface being there will do
+    if current is not None and started in (None, current):
         return 0
     if not os.path.exists(f'/run/hostapd/{ifname}.conf'):
         return 0
