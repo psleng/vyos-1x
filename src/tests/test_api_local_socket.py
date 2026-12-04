@@ -361,6 +361,65 @@ class TestLevelPolicy(unittest.TestCase):
         self.assertIsNone(g('administrator', 'mutation', 'Reboot'))
 
 
+@unittest.skipIf(httpx is None, 'needs fastapi and httpx')
+class TestImageAddInBackground(unittest.TestCase):
+    """/image add?in_background=true returns an operation the agent can poll."""
+
+    def add(self, install, in_background=True):
+        import json
+        from api.rest import routers
+        from api.rest.models import ImageModel
+
+        manager = BackgroundOpManager()
+        session = SimpleNamespace(install_image=install)
+        with patch.object(routers, 'background_op_manager', manager), \
+                patch.object(routers, 'SessionState', lambda: SimpleNamespace(session=session)), \
+                patch.object(routers.audit, 'log_action'):
+            response = routers.image_op(
+                ImageModel(op='add', url='http://host/x.iso'), in_background
+            )
+        return manager, json.loads(response.body)
+
+    def wait_for(self, manager, op_id):
+        for _ in range(100):
+            record = manager.get_record(op_id)
+            if record.status.is_completed:
+                return record
+            threading.Event().wait(0.05)
+        self.fail('background image install did not finish')
+
+    def test_install_runs_after_the_response(self):
+        release = threading.Event()
+
+        def install(url):
+            release.wait(5)
+            return f'installed {url}'
+
+        manager, body = self.add(install)
+        op = body['data']['operation']
+        self.assertEqual((body['success'], op['name']), (True, 'image add'))
+        self.assertFalse(manager.get_record(op['op_id']).status.is_completed)
+        release.set()
+        record = self.wait_for(manager, op['op_id'])
+        self.assertEqual((record.status, record.result), ('succeeded', 'installed http://host/x.iso'))
+
+    def test_installer_failure_is_reported_on_the_operation(self):
+        from vyos.configsession import ConfigSessionError
+
+        def install(url):
+            raise ConfigSessionError('Another image installation is in progress.')
+
+        manager, body = self.add(install)
+        record = self.wait_for(manager, body['data']['operation']['op_id'])
+        self.assertEqual(record.status, 'failed')
+        self.assertEqual(record.error, 'Another image installation is in progress.')
+
+    def test_without_flag_install_is_synchronous(self):
+        manager, body = self.add(lambda url: 'done', in_background=False)
+        self.assertEqual(body, {'success': True, 'data': 'done', 'error': None})
+        self.assertEqual(manager.get_records(), [])
+
+
 class TestCommitLogUser(unittest.TestCase):
     def get_user(self, login, commit_user):
         from vyos.config_mgmt import ConfigMgmt

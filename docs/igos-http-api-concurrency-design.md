@@ -563,6 +563,18 @@ limit (E.2) for that path. A firmware flash started this way still runs inside
 the API process (§5.1 C.2 item 4): it no longer blocks a request, but an API
 restart still kills it.
 
+Cloud use *(implemented 2026-12-04)*: REST `/image` with `op: add` accepts
+`?in_background=true` and returns an operation record (`name: "image add"`) to
+poll via `/retrieve/background-operations`. It is started with
+`BackgroundOpManager.start()`, never `enqueue()`, so an install lasting hours
+never delays a background configure. The cloud agent (`igos-cloud-proxy`)
+sets the flag, polls the operation, and answers the cloud with the same
+status/body as the direct call, so its own request timeout (up to 24 h for
+`/image`) bounds the install instead of one HTTP request; it also releases
+its mutation lock once the install has started, so cloud configuration keeps
+working during the download. Without the flag `/image` is unchanged. Tests:
+`src/tests/test_api_local_socket.py` (`TestImageAddInBackground`).
+
 **E. Image download reliability (reported 2026-11-17).** A user reported that a
 GUI system image (ISO) download failed. Phase 1/2 do **not** fix this: they
 stop an install from freezing the rest of the API but change no timeouts. Two

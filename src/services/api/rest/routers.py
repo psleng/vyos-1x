@@ -52,6 +52,7 @@ from vyos.configsession import ConfigSessionError
 
 from ..background import BackgroundOpManager
 from ..background import BackgroundOpError
+from ..background import BackgroundOpFailed
 from ..caller import Caller
 from ..cloud_agent import AgentHTTPError
 from ..cloud_agent import agent_request
@@ -813,8 +814,15 @@ def config_file_op(data: ConfigFileModel, background_tasks: BackgroundTasks):
     return success(msg)
 
 
+def _install_image(session, url: str) -> str:
+    try:
+        return session.install_image(url)
+    except ConfigSessionError as e:
+        raise BackgroundOpFailed(str(e)) from None
+
+
 @router.post('/image')
-def image_op(data: ImageModel):
+def image_op(data: ImageModel, in_background: bool = Query(False)):
     if str(getattr(data.op, 'value', data.op)) != 'show':
         audit.log_action('/image', data)
     state = SessionState()
@@ -823,6 +831,17 @@ def image_op(data: ImageModel):
     op = data.op
 
     try:
+        if op == 'add' and in_background:
+            # A download over a slow link can take hours: return an operation
+            # to poll via /retrieve/background-operations. Not enqueued, so it
+            # never delays background config commits.
+            try:
+                record = background_op_manager.start(
+                    lambda: _install_image(session, data.url), name='image add'
+                )
+            except BackgroundOpError as e:
+                return error(503, str(e))
+            return success({'operation': record.model_dump()})
         if op == 'add':
             res = session.install_image(data.url)
         elif op == 'delete':
