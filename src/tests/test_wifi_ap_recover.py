@@ -56,21 +56,25 @@ class TestWifiApRecover(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def _stopped(self, exists=False, conf=True, booted=True, commit=False):
+    def _stopped(self, now='7', started='7', conf=True, booted=True, commit=False):
         self.systemctl.clear()
-        with patch.object(recover, 'interface_exists', lambda i: exists), \
+        with patch.object(recover, 'ifindex', lambda i: now), \
+             patch.object(recover, 'started_ifindex', lambda i: started), \
              patch.object(recover.os.path, 'exists', lambda p: conf), \
              patch.object(recover, 'boot_complete', lambda: booted), \
              patch.object(recover, 'commit_in_progress', lambda: commit):
             recover.stopped('wlan1')
         return self.systemctl
 
-    def test_only_a_vanished_interface_starts_recovery(self):
-        self.assertEqual(self._stopped(), [('start', '--no-block', recover.RECOVER_UNIT)])
-        self.assertEqual(self._stopped(exists=True), [])    # commit, shutdown, own exit
-        self.assertEqual(self._stopped(conf=False), [])     # no longer an access point
-        self.assertEqual(self._stopped(commit=True), [])    # the commit deleted it
-        self.assertEqual(self._stopped(booted=False), [])
+    def test_only_a_removed_or_recreated_interface_starts_recovery(self):
+        start = [('start', '--no-block', recover.RECOVER_UNIT)]
+        self.assertEqual(self._stopped(now=None), start)            # gone
+        # re-created under the same name before hostapd finished stopping
+        self.assertEqual(self._stopped(now='12'), start)
+        self.assertEqual(self._stopped(), [])                # commit, shutdown, own exit
+        self.assertEqual(self._stopped(now=None, conf=False), [])   # no longer an AP
+        self.assertEqual(self._stopped(now=None, commit=True), [])  # the commit deleted it
+        self.assertEqual(self._stopped(now=None, booted=False), [])
 
     def test_waits_until_the_reset_has_settled(self):
         before = (('mwiphy1', ('muap0',)),)

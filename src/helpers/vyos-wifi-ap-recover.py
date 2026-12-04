@@ -23,8 +23,9 @@ bridge, addresses). The radios come back as mwiphy<N> rather than phy<N>;
 interfaces_wireless.py resolves that (nxpwifiutils.resolve_phy). Nothing
 restarted them: the access points stayed down until a commit or reboot.
 
---stopped IF   ExecStopPost of hostapd@IF: if IF is gone outside a commit,
-               start vyos-wifi-ap-recover.service (one run for all radios).
+--stopped IF   ExecStopPost of hostapd@IF: if IF was removed or re-created
+               (its interface index changed) outside a commit, start
+               vyos-wifi-ap-recover.service (one run for all radios).
 --recover      that service: wait for the radios and their interfaces to
                settle, then re-apply each configured
                access point whose hostapd is not running, one at a time so
@@ -54,10 +55,6 @@ SCAN_GAP_SECONDS = 20
 
 def log(priority, message):
     syslog.syslog(priority, message)
-
-
-def interface_exists(ifname):
-    return os.path.exists(f'/sys/class/net/{ifname}')
 
 
 def systemctl(*args):
@@ -91,16 +88,36 @@ def configured_access_points():
                   and 'disable' not in conf)
 
 
+def ifindex(ifname):
+    try:
+        with open(f'/sys/class/net/{ifname}/ifindex') as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def started_ifindex(ifname):
+    """The interface index hostapd@ifname started on (its ExecStartPost)."""
+    try:
+        with open(f'/run/hostapd/{ifname}.ifindex') as f:
+            return f.read().strip() or None
+    except OSError:
+        return None
+
+
 def stopped(ifname):
-    """hostapd@ifname has stopped. A commit or shutdown stops it with its
-    interface still present; only a vanished interface needs recovery."""
-    if interface_exists(ifname):
+    """hostapd@ifname has stopped. A commit or shutdown stops it on the
+    interface it started on; recovery is only needed when that interface
+    vanished. The driver can re-create it under the same name before hostapd
+    has finished stopping, so compare the interface index, not the name."""
+    current = ifindex(ifname)
+    if current is not None and current == started_ifindex(ifname):
         return 0
     if not os.path.exists(f'/run/hostapd/{ifname}.conf'):
         return 0
     if not boot_complete() or commit_in_progress():
         return 0
-    log(syslog.LOG_WARNING, f'{ifname} disappeared while its access point was '
+    log(syslog.LOG_WARNING, f'{ifname} was removed while its access point was '
                             f'running (Wi-Fi driver reset?); starting recovery')
     return systemctl('start', '--no-block', RECOVER_UNIT)
 
