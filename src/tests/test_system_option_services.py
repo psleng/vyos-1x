@@ -16,7 +16,14 @@ import importlib
 import os
 import sys
 import unittest
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
+
+# grub_util reads the running image's version.json when imported, which the
+# package build environment does not have; this test does not use it
+try:
+    importlib.import_module('vyos.system.grub_util')
+except OSError:
+    sys.modules['vyos.system.grub_util'] = MagicMock()
 
 try:
     system_option = importlib.import_module('src.conf_mode.system_option')
