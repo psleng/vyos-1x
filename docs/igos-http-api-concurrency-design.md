@@ -747,12 +747,24 @@ Follow-ups:
    signed Perle ISO (e.g. an old one) or hide updates; HTTPS limits this to
    someone able to impersonate download.perle.com. Needs a publishing step,
    since the build writes the listing but nothing signs or uploads it.
-2. **Refuse unsigned ISOs when nobody can be asked.** In `image_fetch()` a
-   missing `.minisig` only prompts interactively; with `no_prompt` the install
-   continues unsigned. Make `no_prompt` refuse a missing signature (an
-   invalid signature already always prompts), and change the GUI default
-   `proceed_without_signature` from `True` to `False`
-   (`flask/app/core/operation/service.py`, Perle repo).
+2. ~~**Refuse unsigned ISOs when nobody can be asked.**~~ Done:
+   `no_prompt` refuses a missing or invalid signature (`c684817b6`). Since
+   2026-12-05 the signature rule is one policy, set at build time:
+   - **Strict builds** (nexus-build `IGOS_SIGNED_IMAGES=1` → vyos-build
+     `require_image_signature`, marker `/usr/share/vyos/keys/
+     signature-required`): every image without a valid signature is
+     refused, for every caller, without asking; `show version` reports
+     `Image signatures: required`.
+   - **Other builds**: the CLI and the local GUI ask (default No); REST
+     `/image`, the cloud (also through `/graphql` and its GUI sessions) and
+     API-key callers are refused. The GraphQL resolver forces
+     `proceed_without_signature` to false unless the caller is `via=gui`.
+   - Local image files are checked against their own `<image>.minisig`
+     (left in place), like downloads.
+   - GUI: `proceed_without_signature` defaults to false; the job stops at the
+     router's question, the page shows it (default No) and a Yes reruns the
+     job answering it; an optional `.minisig` can be uploaded with the ISO.
+   - Builds without the minisign key no longer trust the stock VyOS keys.
 3. **Build-input (TOML) integrity.** The build-flavor TOMLs (e.g.
    `igos-am64x-all.toml`, which sets `update_url` and
    `wwan_firmware_map_url`) are never downloaded by units; their values are
@@ -963,10 +975,8 @@ Paths under `src/services/api/` unless stated. Line numbers re-verified
 
 ## 7. Open items / decisions
 
-- **Download authenticity** (§5.1 F): sign the image update listing; refuse
-  unsigned ISOs under `no_prompt` and flip the GUI's
-  `proceed_without_signature` default; decide build-input (TOML) integrity
-  controls.
+- **Download authenticity** (§5.1 F): sign the image update listing; decide
+  build-input (TOML) integrity controls. (Unsigned ISOs: done, item 2.)
 - ~~**Image download reliability**~~ (§5.1 E): resume/retry done (E.1, ISO and
   cellular firmware). E.2 solved for the GUI on 2026-11-30: the GUI calls the
   API on the local socket, so nginx's 600 s limit is no longer in the path.

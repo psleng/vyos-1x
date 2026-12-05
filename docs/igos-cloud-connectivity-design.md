@@ -1696,11 +1696,11 @@ API items (2–9) apply to both options.
    the new image as default and copies the config directory, with no options.
    That is right for unattended updates; options are cheap to add if the
    cloud wants them, but are not needed.
-9. **Unsigned images through `/graphql`.** `/image` refuses unsigned images,
-   but the GUI's `AddSystemImagePerleImageMutation` accepts one when
-   `proceed_without_signature` is true, and the gateway allows `/graphql`.
-   The GUI also defaults to accepting unsigned images. Open decision:
-   enforce signatures on the router for all callers (GUI security findings).
+9. ~~**Unsigned images through `/graphql`.**~~ Done 2026-12-05: the router
+   refuses an image without a valid signature for every cloud call (gateway
+   `/image` and `/graphql`, and cloud GUI sessions). Builds made with
+   `IGOS_SIGNED_IMAGES=1` refuse them for every caller (concurrency design
+   §5.1 F item 2).
 10. **`EXECUTE_VYOS_COMMAND` message type.** Gateway parameters are encoded
     four levels deep today (message → `messageParams` → `commandBody` string
     → `body` → fields). A dedicated message type with the gateway fields

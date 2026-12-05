@@ -55,6 +55,7 @@ from vyos.config_mgmt import unsaved_commits
 from vyos.defaults import base_dir
 from vyos.defaults import directories
 from vyos.defaults import activation_hint
+from vyos.defaults import image_signature_required
 from vyos.flavor import get_image_serial_console
 from vyos.flavor import get_image_dm_verity
 from vyos.flavor import get_image_secure_grub
@@ -194,6 +195,7 @@ IMAGE_DOWNLOAD_KEEP_DAYS: int = 7
 # Held while an image is added: by the CLI, the HTTP API (cloud) and the GUI
 # (its GraphQL mutation calls add_image() in the API server process)
 IMAGE_INSTALL_LOCK: str = '/run/vyos-image-install.lock'
+IMAGE_SIGNATURE_REQUIRED_FILE: str = image_signature_required
 
 external_download_script: str = f'{base_dir}/simple-download.py'
 external_latest_image_url_script: str = f'{base_dir}/latest-image-url.py'
@@ -730,15 +732,39 @@ MSG_ERR_ISO_SIGN_NO_PROMPT: str = (
     'Image signature is missing or not valid; '
     'refusing to install it without confirmation (--no-prompt).'
 )
+MSG_ERR_ISO_SIGN_REQUIRED: str = (
+    'Image signature is missing or not valid; '
+    'this system installs only signed images.'
+)
 
 
-def validate_signature(file_path: str, sign_type: str, no_prompt: bool = False) -> None:
+def signature_required() -> bool:
+    """True on builds that refuse every image without a valid signature"""
+    return Path(IMAGE_SIGNATURE_REQUIRED_FILE).exists()
+
+
+def _unsigned_image_allowed(question: str, no_prompt: bool) -> bool:
+    """Decide on an image with a missing or invalid signature.
+
+    Refused (ValueError) on builds that require signatures and for unattended
+    callers (--no-prompt); otherwise the user is asked, default No.
+    """
+    if signature_required():
+        raise ValueError(MSG_ERR_ISO_SIGN_REQUIRED)
+    if no_prompt:
+        raise ValueError(MSG_ERR_ISO_SIGN_NO_PROMPT)
+    return ask_yes_no(question, default=False)
+
+
+def validate_signature(file_path: str, sign_type: str, no_prompt: bool = False,
+                       keep_signature: bool = False) -> None:
     """Validate a file by signature and delete a signature file
 
     Args:
         file_path (str): a path to file
         sign_type (str): a signature type
         no_prompt (bool): refuse an invalid signature instead of asking
+        keep_signature (bool): keep the signature file (a local image's own)
     """
     print('Validating signature')
     signature_valid: bool = False
@@ -749,16 +775,14 @@ def validate_signature(file_path: str, sign_type: str, no_prompt: bool = False) 
                   ) == 0:
                 signature_valid = True
                 break
-        Path(f'{file_path}.minisig').unlink()
+        if not keep_signature:
+            Path(f'{file_path}.minisig').unlink()
     else:
         exit(MSG_ERR_UNSUPPORTED_SIGNATURE_TYPE)
 
-    # warn or pass
+    # warn or pass; a refusal raises so image_fetch() removes a downloaded image
     if not signature_valid:
-        if no_prompt:
-            # raised so image_fetch() removes the downloaded image
-            raise ValueError(MSG_ERR_ISO_SIGN_NO_PROMPT)
-        if not ask_yes_no(MSG_WARN_ISO_SIGN_INVALID, default=False):
+        if not _unsigned_image_allowed(MSG_WARN_ISO_SIGN_INVALID, no_prompt):
             exit(MSG_INFO_INSTALL_EXIT)
     else:
         print('Signature is valid')
@@ -865,10 +889,7 @@ def image_fetch(image_path: str, vrf: str = None,
             # Validate the signature if it is available
             if sign_file[0]:
                 validate_signature(ISO_DOWNLOAD_PATH, sign_file[1], no_prompt)
-            elif no_prompt:
-                # unattended installs (API, cloud) never accept an unsigned image
-                raise ValueError(MSG_ERR_ISO_SIGN_NO_PROMPT)
-            elif not ask_yes_no(MSG_WARN_ISO_SIGN_UNAVAL, default=False):
+            elif not _unsigned_image_allowed(MSG_WARN_ISO_SIGN_UNAVAL, no_prompt):
                 cleanup()
                 exit(MSG_INFO_INSTALL_EXIT)
 
@@ -876,6 +897,14 @@ def image_fetch(image_path: str, vrf: str = None,
         else:
             local_path: Path = Path(image_path)
             if local_path.is_file():
+                # A local image is checked against its own <image>.minisig,
+                # which is left in place
+                if Path(f'{local_path}.minisig').is_file():
+                    validate_signature(str(local_path), 'minisig', no_prompt,
+                                       keep_signature=True)
+                elif not _unsigned_image_allowed(MSG_WARN_ISO_SIGN_UNAVAL,
+                                                 no_prompt):
+                    exit(MSG_INFO_INSTALL_EXIT)
                 return local_path
             else:
                 raise FileNotFoundError
