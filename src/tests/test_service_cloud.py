@@ -29,7 +29,8 @@ except ModuleNotFoundError:  # for unittest.main()
 class TestCloudAgentRestart(unittest.TestCase):
     def commit(self, cloud):
         calls = []
-        with patch.object(service_cloud, 'call', calls.append):
+        with patch.object(service_cloud, 'call', calls.append), \
+                patch.object(service_cloud, 'run', calls.append):
             service_cloud.generate(cloud)
             service_cloud.apply(cloud)
         return calls

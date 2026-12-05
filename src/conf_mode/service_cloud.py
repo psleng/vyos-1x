@@ -19,6 +19,7 @@ import os
 
 from vyos.config import Config
 from vyos.utils.process import call
+from vyos.utils.process import run
 from vyos import ConfigError
 from vyos import airbag
 
@@ -123,7 +124,7 @@ def apply(cloud):
     action = 'restart' if cloud.get('restart_required') else 'start'
     # The unit gives up after repeated crashes (StartLimitBurst); a commit
     # is a deliberate start, so clear that first
-    call(f'systemctl reset-failed {service_name}')
+    run(f'systemctl reset-failed {service_name}')
     call(f'systemctl {action} {service_name}')
 
 

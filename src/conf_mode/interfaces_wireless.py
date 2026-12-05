@@ -39,6 +39,7 @@ from vyos.template import render
 from vyos.utils.dict import dict_search
 from vyos.utils.kernel import check_kmod
 from vyos.utils.process import call
+from vyos.utils.process import run
 from vyos.utils.process import cmd
 from vyos.utils.process import is_systemd_service_active
 from vyos.utils.process import is_systemd_service_running
@@ -582,7 +583,7 @@ def apply(wifi):
         if wifi['type'] == 'access-point':
             # A commit starts afresh: clear a failed state and the start rate
             # limit, which counts these starts too
-            call(f'systemctl reset-failed hostapd@{interface}.service')
+            run(f'systemctl reset-failed hostapd@{interface}.service')
             call(f'systemctl start hostapd@{interface}.service')
 
         elif wifi['type'] == 'station':

@@ -89,6 +89,7 @@ class TestHostapdRestart(unittest.TestCase):
         with patch.object(wireless, 'called_as_dependent', lambda: dependent), \
              patch.object(wireless, 'hostapd_already_serving', lambda wifi: serving), \
              patch.object(wireless, 'call', calls.append), \
+             patch.object(wireless, 'run', calls.append), \
              patch.object(wireless, 'is_systemd_service_running', lambda unit: False), \
              patch.object(wireless, 'is_systemd_service_active', lambda unit: False), \
              patch.object(wireless, 'interface_exists', lambda ifname: True), \
