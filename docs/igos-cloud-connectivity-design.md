@@ -1214,7 +1214,7 @@ New command `TUNNEL_OPEN` (cloud → proxy, `requiresResponse: true`):
   "relayToken": "<one-time token>",
   "idleTimeout": 600,
   "maxDuration": 3600,
-  "user": {"id": "…", "name": "…", "role": "administrator"}
+  "role": "administrator"
 }
 ```
 
@@ -1418,8 +1418,8 @@ What each team needs from this document, and what is still open. Rows marked
 | Item | Where | Status |
 | --- | --- | --- |
 | **O1** Capability report and `UNSUPPORTED_COMMAND` | §19.1 | Drafted. To confirm: the cloud ignores unknown `messageParams` fields |
-| **O1** Optional `role` in `PROXY_CONNECT` | §18.3 | Drafted |
-| **O1** Gateway: no key | §11.2, §19.9 | Agent side done 2026-12-01 (`body.key` refused). The cloud does not use the gateway yet |
+| **O1** Optional `role` in `PROXY_CONNECT` | §18.3 | Agent side done 2026-12-01 (`role`: `operator`, `operator+`, `administrator`; absent → administrator; anything else refuses the session). PerleCLOUD to send it |
+| **O1** Gateway: no key | §11.2, §19.9 | Done: agent refuses `body.key` (2026-12-01); the cloud no longer sends keys and uses the gateway for Refresh and all tasks (cloud team, 2026-12-04) |
 | **O1** `nextPollDelay` for metered devices | §18.2 | Drafted; choose the delay |
 | **O1** Status display | §8, §18.1 | States and reasons, including `blocked` (and `standby` in Option 2) |
 | **O1** Alert reading | §15.1–15.2, §19.8 f | Drafted; exact GraphQL query and `--raw` output schema to be fixed with the alerting implementation |
@@ -1433,6 +1433,14 @@ What each team needs from this document, and what is still open. Rows marked
 | Target names | §16.4 | Send names unchanged; use the typed name for `Host`/SNI; optional device pick list from the gateway |
 | Store-and-forward and short polls | §10 | Asks 1–5 (metered duty cycle) |
 | Transition | §16.8, §19.8 g | Protocol-1 devices get `PROXY_CONNECT` and gateway only; retire `PROXY_CONNECT` after phase 2 |
+| **O1** Audit link (router log ↔ cloud audit) | §19.9 | Open (decided 2026-12-03). The router never learns which cloud user acted; instead it records the cloud's request id so a router log line can be found in PerleCLOUD's per-user audit. Gateway calls already carry `taskId`; GUI tunnel sessions carry `proxyId` (already logged by the agent). Cloud side: keep `taskId`/`proxyId` in the audit record of each user action and make them searchable. Router side (agent + vyos-1x): pass `taskId` to the API with the acting identity and record it in the commit log (e.g. `by PerleCLOUD via cloud, task <taskId>`) and in the agent journal |
+| **O1** Software update timeout | §18.8 | Device side done 2026-12-04 (background install, `/image` `timeout` up to 86400 s). Cloud: send a long enough `timeout` and poll the task that long, slowly |
+| **O1** Retired routes | §18.8 | Done 2026-12-04: `…/system` and `…/easyport/interfaces/all` return `404` |
+| **O1** Configuration backup with version string | §18.8 item 4 | Router operation returning the exact `config.boot` to be designed; then the cloud stores it unchanged and drops its release-match check |
+| **O1** Restore confirmation | §18.8 item 5 | Reproduce; router reports whether a confirmation is pending; cloud treats "nothing pending" after an unchanged load as success |
+| **O1** Reboot acknowledgement | §18.8 item 6 | Router answers before rebooting; cloud confirms by reconnect |
+| **O1** Base MAC from the router | §18.8 item 2 | Router reports it; cloud stops reading eth0 |
+| `EXECUTE_VYOS_COMMAND` | §18.8 item 10 | Proposed; agent accepts both forms during the transition |
 
 ### 17.3 GUI (flask-react-dev) team
 
@@ -1444,9 +1452,8 @@ What each team needs from this document, and what is still open. Rows marked
 | Remote-access settings and sessions | §16.5, §18.3 | `service cloud remote-access` page; session list with end-session action (Option 1: the HTTP-only subset, no session list) |
 | **O1** Alarm page | §15, alerting design §8 | Read `show event-handler alerts` with `since`; keep only read/dismissed state in Flask; remove `/callback`; show delivery results |
 | **O1** Web CLI URLs | §0.6 | Replace hard-coded `ws://` / `http://` and missing port in `constants/api.ts`, `XTerm.tsx`, `ShellCLI.tsx` with relative or same-scheme URLs |
-| **O1** Web CLI authorization | §0.6 | Verify nginx `/cli/shell/ws` → ttyd bypassing Flask's administrator check, and which account the ttyd shell runs as |
-| **O1** Router API access | §11.2, §18.7 | Call the API on `/run/api-local.sock` instead of `https://127.0.0.1:443`; drop `VYOS_APIKEY` from `.env`; send the acting user (`X-Igos-User`, `X-Igos-Via: gui`) |
-| Phase 2 readiness | §16.8 | GUI served from a cloud subdomain: relative URLs, cookie path/SameSite, Socket.IO over the tunnel, real cloud role in the session token |
+| **O1** Web CLI authorization | §0.6 | Done 2026-12-03 on `flask-jf` (nginx `auth_request`, per-GUI-session ttyd, `login -f` as the user); ttyd packaging open |
+| **O1** Router API access | §11.2, §18.7 | Done (local socket, no key, acting user and level sent) |
 | Phase 2 readiness | §16.8 | GUI served from a cloud subdomain: relative URLs, cookie path/SameSite, Socket.IO over the tunnel, real cloud role in the session token |
 
 ---
@@ -1475,7 +1482,10 @@ and mostly optional.
   (op-mode `register` sends SIGHUP instead of stop/start).
 - **Bounded restarts and backoff.** systemd `RestartSec=10`,
   `StartLimitIntervalSec=300`, `StartLimitBurst=5`. Poll and registration
-  backoff 2 s → 300 s with full jitter.
+  backoff 2 s → 300 s with full jitter. **Restarts done 2026-12-03**
+  (igos-cloud-proxy `e3e3ac0`; `service cloud` commit and `register` run
+  `systemctl reset-failed` first, vyos-1x `569bc2ebe`); unit log level
+  raised from critical (1) to info (4). Jittered backoff not done.
 - **TPM seal failure** after registration: keep the token in memory, report
   it, retry sealing later — never re-register in a loop.
 - **All Appendix A fixes.**
@@ -1506,7 +1516,8 @@ and mostly optional.
 (and accepted by the GUI only through the tunnel), cloud level in
 `PROXY_CONNECT`, and binary request bodies are done (igos-cloud-proxy
 `dev/jf-fips-cryptography`, flask-react-dev `flask-jf`). Optional LAN access
-waits for `service cloud remote-access` (§16.5). Poll retry delay remains.
+waits for `service cloud remote-access` (§16.5). Poll retry delay and the
+`PROXY_CONNECT` audit log are done too (2026-12-02/03).
 
 - **Default target: the local GUI only.** `proxyRequestUri` must be the
   router's own GUI (`https://127.0.0.1:<service https port>`, the `routerURI`
@@ -1534,7 +1545,8 @@ waits for `service cloud remote-access` (§16.5). Poll retry delay remains.
   `role` (`administrator` | `operator+` | `operator`), placed in the session
   JWT. Absent → `administrator` (today's behavior, for compatibility).
 - **Audit.** Log each `PROXY_CONNECT` (proxy id, level) and each request to
-  a non-GUI target.
+  a non-GUI target. **Done 2026-12-03** (`PROXY_CONNECT` at info,
+  igos-cloud-proxy `e3e3ac0`; refused non-GUI targets logged as warnings).
 - **Fixes:** poll retry without delay, binary request bodies (Appendix A).
 
 ### 18.4 Alerts
@@ -1588,6 +1600,120 @@ and is small:
   `https://127.0.0.1:443`; drop `VYOS_APIKEY` from `.env`; send the acting
   GUI user.
 - PerleCLOUD: send `role` in `PROXY_CONNECT`; never a key.
+
+### 18.8 PerleCLOUD feedback on routes and tasks (2026-12-04)
+
+From the cloud team's status of IGOS support (Thomas Graupner, 2026-11-16 and
+2026-12-04). These items keep today's transport (`EXECUTE_REST_COMMAND`,
+long-poll); they do **not** cover moving to the stream tunnel (Option 2,
+§16, §19). If that direction is chosen, revisit items 1 and 10 (result
+delivery and message format) together with the Option 2 protocol; the router
+API items (2–9) apply to both options.
+
+**Done (2026-12-04):**
+
+- **Retired routes removed.** `/api/v1.1/managed-devices/system` and
+  `…/easyport/interfaces/all` are no longer used by the cloud and now return
+  `404` like any unknown route (igos-cloud-proxy `65e1abc`). Still served:
+  `…/vyos` (Refresh and all tasks), `…/services/cloud-services/status`
+  (cloud interface, address and role) and `…/cli` (Diag. Info).
+- **Cloud interface role** is `WAN` on a cellular default route (Appendix A;
+  verified 2026-12-04 on a unit connected by `wwan0`), so update tasks set not
+  to run on metered connections are held back.
+- **Software update over cellular** (task failed after several hundred MB):
+  - The router installs `/image` `add` in the background
+    (`?in_background=true`) and the gateway polls it, answering with the
+    same status and body as the direct call (vyos-1x `f2d9878c4`,
+    igos-cloud-proxy `9ab342b`). The gateway accepts a `timeout` of up to
+    86400 s for `/image` (1800 s for other endpoints). Other cloud requests,
+    including configuration, are no longer held up while an image downloads.
+  - An interrupted download is kept and resumed when the same URL is
+    requested again.
+  - Only one image installation runs at a time; another request fails with
+    "Another image installation is in progress" (vyos-1x `21729bfec`).
+  - `/image` refuses images without a valid signature (`--no-prompt`,
+    vyos-1x `c684817b6`).
+  - **Cloud:** send a `timeout` that covers the slowest expected download
+    (806 MB at 1 Mbit/s ≈ 1 h 50 min; at 256 kbit/s ≈ 7 h), keep polling the
+    task that long, and poll slowly on long tasks (item 1).
+
+**Recommendations:**
+
+1. **Task results: keep polling (for now).** The cloud polls a `taskId` until
+   it completes or the timeout lapses. Pushing results from the device looks
+   simpler, but it needs a device-side queue and resend while the cloud is
+   unreachable, plus duplicate handling in the cloud; polling recovers from
+   all of that by itself, and the gateway keeps results for 24 h after
+   completion. To limit cellular data, back off: e.g. every 5 s for the first
+   minute, then every 30–60 s. A "task finished" notice can be added later
+   on top of polling (`DEVICE_EVENT`, §15.3), never instead of it.
+2. **Base MAC address — report it from the router.** The cloud reads eth0's
+   MAC as the base MAC (as on SCRX). That is not guaranteed on every igOS
+   model; the router should take it from the board's identity data (EEPROM)
+   rather than an interface name. Add it to a device
+   information answer (e.g. a `base_mac` field in `/info` or the capability
+   report, §18.5) instead of the cloud inferring it.
+3. **Diag. Info — keep it on the device, rename the route.** Collecting it on
+   the router lets us add information without a cloud change. `…/cli` runs no
+   CLI command: it always returns one "show tech-support" bundle (masked
+   config, version, memory, storage, log). Add an honest name (e.g.
+   `…/tech-support`) and keep `…/cli` as an alias until the cloud has
+   switched. **Do not** make `…/cli` run arbitrary CLI commands: that would be
+   an unrestricted command channel; `/show`, `/generate` and GraphQL through
+   the gateway are structured and audited.
+4. **Configuration backup with its version string (highest priority).**
+   `/retrieve` returns the configuration without the
+   `// vyos-config-version: "…"` footer, so a backup cannot be migrated after
+   a software update; the release comment the cloud appends does not help the
+   router's migration. Add a router operation that returns the saved
+   `/config/config.boot` exactly, footer included (via `/config-file` or
+   `/retrieve`). Decide whether backups keep secrets (needed for a complete
+   restore) or mask them (then a restore is not complete). With the footer,
+   the router migrates the file itself on load, so restores work across
+   updates and the cloud's release-match check can go.
+5. **Configuration restore: "no confirmation pending" — reproduce first.**
+   `/config-file` `load` with `confirm_time` runs commit-confirm, but only if
+   the load changed something. Likely causes:
+   - The restored configuration equals the running one: nothing is
+     committed, so nothing waits for confirmation.
+   - The configuration changes `service https`: the router commits after its
+     reply (deferred), so an immediate `confirm` can arrive before the
+     confirm timer exists.
+
+   Router: report in the `load` answer whether a confirmation is pending.
+   Cloud: treat "nothing pending" after a load that changed nothing as
+   success.
+6. **Reboot: acknowledge, then reboot.** `/reboot` `now` reboots before its
+   answer gets back, so the cloud reads a timeout as success. The router
+   should answer "rebooting" and reboot a few seconds later; the cloud can
+   then confirm by the device reconnecting with a new uptime.
+7. **Software update: free space.** Instead of a cloud-side "delete old
+   images first" setting, let the router remove the oldest image that is
+   neither running nor the default when space is short, behind an option the
+   cloud sets per request ("make room: yes/no"). The router knows its own
+   layout.
+8. **Software update: default image and config copy.** `/image` `add` sets
+   the new image as default and copies the config directory, with no options.
+   That is right for unattended updates; options are cheap to add if the
+   cloud wants them, but are not needed.
+9. ~~**Unsigned images through `/graphql`.**~~ Done 2026-12-05: the router
+   refuses an image without a valid signature for every cloud call (gateway
+   `/image` and `/graphql`, and cloud GUI sessions). Builds made with
+   `IGOS_SIGNED_IMAGES=1` refuse them for every caller (concurrency design
+   §5.1 F item 2).
+10. **`EXECUTE_VYOS_COMMAND` message type.** Gateway parameters are encoded
+    four levels deep today (message → `messageParams` → `commandBody` string
+    → `body` → fields). A dedicated message type with the gateway fields
+    directly in `messageParams` is worth doing; the agent can accept both
+    forms during the transition (announced through the capability report,
+    §18.5). Renaming the `/api/v1.1/managed-devices` prefix is cosmetic and
+    not worth a coordinated change.
+11. **GUI level in `PROXY_CONNECT`.** Not sent yet (part of the cloud's RBAC
+    work). Until it is, every cloud GUI session is `administrator` (§18.3);
+    acceptable while the cloud restricts who may open the GUI, but a known
+    gap.
+
+**Suggested order:** 4, 5, 6, 2, 7, 10, 3.
 
 ---
 
@@ -1936,8 +2062,9 @@ carries no API key and no user (§11.2, Cloud identity):
 2. Refuse a request with `body.key` (`400`); GraphQL documents need no `key`
    argument.
 3. Apply no level: PerleCLOUD decides which of its users may send which
-   requests, and keeps the audit of who asked. The cloud's `taskId` links a
-   router-side commit to that audit.
+   requests, and keeps the audit of who asked. The cloud's `taskId` is to link
+   a router-side commit to that audit (not implemented yet: §17.2 "Audit
+   link").
 
 The router GUI is the only place a cloud level applies: `role` in
 `PROXY_CONNECT` goes into the GUI session cookie (§18.3) and the GUI enforces

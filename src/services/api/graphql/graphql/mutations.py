@@ -26,6 +26,7 @@ from makefun import with_signature
 from vyos.opmode import Error as OpModeError
 
 from ...background import BackgroundOpError, BackgroundOpFailed
+from ...caller import get_caller
 from ...config_lock import config_lock
 from ...session import SessionState
 from ..libs import key_auth
@@ -114,6 +115,14 @@ def make_mutation_resolver(mutation_name, class_name, session_func):
 
             # Never pass the background flag on to the mutation itself
             in_background = bool(data.pop('in_background', False))
+
+            # Only a local GUI user may accept an image without a valid
+            # signature (image installer's question); the cloud (gateway or
+            # its GUI sessions) and API-key callers may not
+            if 'proceed_without_signature' in data:
+                caller = get_caller()
+                if caller is None or caller.via != 'gui':
+                    data['proceed_without_signature'] = False
 
             session = state.session
 

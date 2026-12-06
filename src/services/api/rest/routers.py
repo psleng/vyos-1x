@@ -52,6 +52,7 @@ from vyos.configsession import ConfigSessionError
 
 from ..background import BackgroundOpManager
 from ..background import BackgroundOpError
+from ..background import BackgroundOpFailed
 from ..caller import Caller
 from ..cloud_agent import AgentHTTPError
 from ..cloud_agent import agent_request
@@ -60,6 +61,7 @@ from ..caller import get_caller
 from ..caller import is_local
 from ..caller import local_caller
 from ..caller import set_caller
+from .. import audit
 from .. import levels
 from ..config_lock import config_lock
 from ..config_lock import wait_for_system_commit
@@ -740,6 +742,7 @@ async def retrieve_background_operations(
 
 @router.post('/config-file')
 def config_file_op(data: ConfigFileModel, background_tasks: BackgroundTasks):
+    audit.log_action('/config-file', data)
     state = SessionState()
     session = state.session
     env = session.get_session_env()
@@ -811,14 +814,34 @@ def config_file_op(data: ConfigFileModel, background_tasks: BackgroundTasks):
     return success(msg)
 
 
+def _install_image(session, url: str) -> str:
+    try:
+        return session.install_image(url)
+    except ConfigSessionError as e:
+        raise BackgroundOpFailed(str(e)) from None
+
+
 @router.post('/image')
-def image_op(data: ImageModel):
+def image_op(data: ImageModel, in_background: bool = Query(False)):
+    if str(getattr(data.op, 'value', data.op)) != 'show':
+        audit.log_action('/image', data)
     state = SessionState()
     session = state.session
 
     op = data.op
 
     try:
+        if op == 'add' and in_background:
+            # A download over a slow link can take hours: return an operation
+            # to poll via /retrieve/background-operations. Not enqueued, so it
+            # never delays background config commits.
+            try:
+                record = background_op_manager.start(
+                    lambda: _install_image(session, data.url), name='image add'
+                )
+            except BackgroundOpError as e:
+                return error(503, str(e))
+            return success({'operation': record.model_dump()})
         if op == 'add':
             res = session.install_image(data.url)
         elif op == 'delete':
@@ -838,6 +861,7 @@ def image_op(data: ImageModel):
 
 @router.post('/container-image')
 def container_image_op(data: ContainerImageModel):
+    audit.log_action('/container-image', data)
     state = SessionState()
     session = state.session
 
@@ -871,6 +895,7 @@ def container_image_op(data: ContainerImageModel):
 
 @router.post('/generate')
 def generate_op(data: GenerateModel):
+    audit.log_action('/generate', data)
     state = SessionState()
     session = state.session
 
@@ -919,6 +944,7 @@ def show_op(data: ShowModel):
 
 @router.post('/reboot')
 def reboot_op(data: RebootModel):
+    audit.log_action('/reboot', data)
     state = SessionState()
     session = state.session
 
@@ -941,6 +967,7 @@ def reboot_op(data: RebootModel):
 
 @router.post('/renew')
 def renew_op(data: RenewModel):
+    audit.log_action('/renew', data)
     state = SessionState()
     session = state.session
 
@@ -963,6 +990,7 @@ def renew_op(data: RenewModel):
 
 @router.post('/reset')
 def reset_op(data: ResetModel):
+    audit.log_action('/reset', data)
     state = SessionState()
     session = state.session
 
@@ -986,6 +1014,7 @@ def reset_op(data: ResetModel):
 @router.post('/import-pki')
 def import_pki(data: ImportPkiModel):
     # pylint: disable=consider-using-with
+    audit.log_action('/import-pki', data)
 
     state = SessionState()
     session = state.session
@@ -1028,6 +1057,7 @@ def import_pki(data: ImportPkiModel):
 
 @router.post('/poweroff')
 def poweroff_op(data: PoweroffModel):
+    audit.log_action('/poweroff', data)
     state = SessionState()
     session = state.session
 
@@ -1050,6 +1080,7 @@ def poweroff_op(data: PoweroffModel):
 
 @router.post('/traceroute')
 def traceroute_op(data: TracerouteModel):
+    audit.log_action('/traceroute', data)
     state = SessionState()
     session = state.session
 

@@ -36,19 +36,17 @@ declares the ``_SHUT_N`` pin ``active_low`` (the natural ``_N`` convention)
 yields it — otherwise enabling a protocol would drive the transceiver into
 shutdown instead of onto the bus.
 
-The pin map (:mod:`vyos.hardware.pinmap`) ships a small ``VARIANT='test'``
-stub in vyos-1x; on real hardware images vyos-build overlays a per-flavor pin
-map on top of it at build time. This file therefore contains no
+The pin map (:mod:`vyos.hardware.pinmap`) is not shipped by vyos-1x; on
+hardware images vyos-build installs the per-flavor pin map at build time.
+This file therefore contains no
 board-specific data — only the semantic helpers (modem reset, SIM select,
 serial protocol) that are common to every SKU. If a particular SKU needs
 different sequencing, override here behind a ``VARIANT`` check or move the
 helper into ``pinmap.py``.
 
-If ``vyos.hardware.pinmap`` is missing, or defines no pins, importing this
-module still succeeds — ``BOARD`` falls back to a stub that raises a clear
-error on first use. The bundled test stub does define pins, so on a generic
-image ``BOARD`` is an ordinary board built from that stub; it stays inert
-because nothing on a non-hardware path performs a pin operation.
+If ``vyos.hardware.pinmap`` is missing (generic images), or defines no
+pins, importing this module still succeeds — ``BOARD`` falls back to a stub
+that raises a clear error on first use, and no serial ports are listed.
 """
 
 from typing import Dict, List, Optional

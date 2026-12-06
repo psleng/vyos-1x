@@ -76,6 +76,10 @@ component_version_json = os.path.join(directories['data'], 'component-versions.j
 
 config_default = os.path.join(directories['data'], 'config.boot.default')
 
+# Shipped by builds made with vyos-build require_image_signature: every image
+# without a valid signature is refused, without asking (image_installer)
+image_signature_required = os.path.join(directories['data'], 'keys', 'signature-required')
+
 rt_symbolic_names = {
   # Standard routing tables for Linux & reserved IDs for VyOS
   'default': 253, # Confusingly, a final fallthru, not the default.

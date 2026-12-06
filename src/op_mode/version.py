@@ -18,9 +18,11 @@
 #    Displays image version and system information.
 #    Used by the "run show version" command.
 
+import os
 import sys
 import typing
 
+import vyos.defaults
 import vyos.opmode
 import vyos.version
 import vyos.limericks
@@ -47,6 +49,7 @@ Architecture:     {{system_arch}}
 Boot via:         {{boot_via}}
 System type:      {{system_type}}
 Secure Boot:      {{secure_boot}}
+Image signatures: {{image_signatures}}
 
 Hardware vendor:  {{hardware_vendor}}
 Hardware model:   {{hardware_model}}
@@ -64,6 +67,12 @@ def _get_raw_data(funny=False):
         version_data["secure_boot"] = "disabled"
         if get_secure_boot_state():
             version_data["secure_boot"] = "enabled"
+
+    # Builds made to require signed images refuse others in add system image
+    if os.path.exists(vyos.defaults.image_signature_required):
+        version_data["image_signatures"] = "required"
+    else:
+        version_data["image_signatures"] = "optional"
 
     if funny:
         version_data["limerick"] = vyos.limericks.get_random()

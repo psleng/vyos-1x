@@ -13,7 +13,6 @@
 # You should have received a copy of the GNU Lesser General Public
 # License along with this library.  If not, see <http://www.gnu.org/licenses/>.
 
-import hashlib
 
 from json import loads
 from socket import AF_INET
@@ -104,6 +103,8 @@ def gen_mac(name: str, addr: str, ident: str) -> str:
     Returns:
         str: Deterministic MAC address in standard "xx:xx:xx:xx:xx:xx" format.
     """
+    import hashlib
+
     h = hashlib.sha256(f"{ident}:{name}:{addr}".encode()).hexdigest()
     # 0x02 = locally-administered, unicast
     b = [0x02] + [int(h[i : i + 2], 16) for i in range(0, 10, 2)]  # 5 bytes = 40 bits

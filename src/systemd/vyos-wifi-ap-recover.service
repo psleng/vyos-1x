@@ -1,0 +1,10 @@
+[Unit]
+Description=Restore wireless access points after a Wi-Fi driver reset
+# Started by hostapd@.service ExecStopPost (vyos-wifi-ap-recover.py --stopped)
+# when an access point's interface vanished outside a commit; never at boot
+After=vyos-router.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=15min
+ExecStart=/usr/libexec/vyos/vyos-wifi-ap-recover.py --recover

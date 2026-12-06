@@ -19,7 +19,6 @@ import base64
 
 from vyos.utils.process import rc_cmd
 from pathlib import Path
-from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 default_pcrs = ['0','2','4','7']
 tpm_handle = 0x81000000
@@ -142,6 +141,8 @@ def read_tpm_key_file(key_file):
             long_key_json = json.load(f)
         nonce = base64.b64decode(long_key_json["nonce"])
         long_key = base64.b64decode(long_key_json["key"])
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
         cipher = AESGCM(tpm_key)
         tpm_key = cipher.decrypt(nonce, long_key, None)
 
@@ -165,6 +166,8 @@ def write_tpm_key_file(key, save_file):
 
         # Generate AES key first, then encrypt original private in a new file, and tpm seal the AES key
         aes_256_key_bytes = os.urandom(32)
+        from cryptography.hazmat.primitives.ciphers.aead import AESGCM
+
         cipher = AESGCM(aes_256_key_bytes)
         nonce = os.urandom(12)
         cipher_text = cipher.encrypt(nonce, key, None)

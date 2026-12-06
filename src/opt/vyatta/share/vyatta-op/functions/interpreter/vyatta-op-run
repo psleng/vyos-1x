@@ -152,6 +152,30 @@ _vyatta_op_conv_run_cmd ()
   echo -ne "$outcmd"
 }
 
+# Record who ran an operational command (reboot, reset, clear, image, generate,
+# ...) in the journal, as commits already are. Read-only commands (show,
+# monitor) and shell settings are not recorded. Admin commands run through
+# sudo, which VyOS configures not to log (`Defaults !syslog`), and operator
+# commands through vyos-op-run, which does not log either.
+_vyatta_op_log_cmd ()
+{
+    case "$1" in
+      show|monitor|configure) return ;;
+      set) [[ "$2" =~ ^(builtin|terminal)$ ]] && return ;;
+    esac
+    local user tty from cmd
+    user=$(id -un 2>/dev/null)
+    local login_user=$(logname 2>/dev/null)
+    [[ -n "$login_user" && "$login_user" != "$user" ]] && user="$login_user as $user"
+    tty=$(tty 2>/dev/null); tty=${tty#/dev/}
+    from=${SSH_CLIENT%% *}
+    cmd="$*"
+    cmd=${cmd//[$'\n\r']/ }
+    command /usr/bin/logger -t vyos-op-cmd -p auth.notice -- \
+      "user ${user:-unknown} on ${tty:-unknown}${from:+ from $from}: $cmd" 2>/dev/null
+    return 0
+}
+
 _vyatta_op_run ()
 {
     # if run with bash builtin "set -/+*" run set and return
@@ -245,6 +269,7 @@ _vyatta_op_run ()
     local cmd_regex="^(LESSOPEN=|less|pager|tail|(sudo )?$file_cmd).*"
     if [ -n "$run_cmd" ]; then
       eval $restore_shopts
+      _vyatta_op_log_cmd "${args[@]}"
       if [[ "${args[1]}" == "configure" ]]; then
         # The "configure" command modifies the shell environment
         # and must run in the current shell.

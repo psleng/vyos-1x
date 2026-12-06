@@ -26,6 +26,7 @@ import urllib3
 from vyos.configquery import ConfigTreeQuery
 import vyos.opmode
 from vyos.utils.process import call
+from vyos.utils.process import run
 
 default_https_port = 443
 cloud_status_path = '/perlecloud/status'
@@ -72,7 +73,7 @@ def set_registration(code: str, raw: bool):
         ) from error
 
     # A new PIN is a deliberate start, even after the unit gave up on crashes
-    call(f'systemctl reset-failed {service_name}')
+    run(f'systemctl reset-failed {service_name}')
     call(f'systemctl start {service_name}')
 
 

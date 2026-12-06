@@ -45,7 +45,8 @@ def _format_show_images_summary(images_summary: image.BootDetails) -> str:
             running: str = ''
 
         table_data.append([name, default, running])
-    tabulated: str = tabulate(table_data, headers)
+    # igOS image names such as 999.202612050403 parse as numbers
+    tabulated: str = tabulate(table_data, headers, disable_numparse=True)
 
     return tabulated
 
@@ -68,7 +69,8 @@ def _format_show_images_details(
                                          precision=1, int_below_exponent=30)
         table_data.append([name, version, disk_ro, disk_rw, disk_total])
     tabulated: str = tabulate(table_data, headers,
-                              colalign=('left', 'left', 'right', 'right', 'right'))
+                              colalign=('left', 'left', 'right', 'right', 'right'),
+                              disable_numparse=True)
 
     return tabulated
 

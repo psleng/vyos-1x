@@ -19,7 +19,6 @@ from collections import deque
 
 from vyos import debug
 from vyos.logger import syslog
-from vyos.version import get_full_version_data
 from vyos.defaults import airbag_noteworthy_size
 
 
@@ -70,6 +69,10 @@ def bug_report(dtype, value, trace):
 
     sys.stdout.flush()
     sys.stderr.flush()
+
+    # vyos.version (image tools, ~0.3 s) only for a bug report: every
+    # process running a command imports this module via vyos.utils.process
+    from vyos.version import get_full_version_data
 
     information = get_full_version_data()
     trace = '\n'.join(format_exception(dtype, value, trace)).replace('\n\n','\n')

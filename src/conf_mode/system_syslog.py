@@ -29,8 +29,6 @@ from vyos.utils.network import is_addr_assigned
 from vyos.utils.process import call
 from vyos.utils.dict import dict_search
 from vyos.utils.file import write_file
-from vyos.pki import wrap_certificate
-from vyos.pki import wrap_private_key
 from vyos.template import render
 from vyos.template import is_ipv4
 from vyos.template import is_ipv6
@@ -104,6 +102,10 @@ def _verify_tls_remote_options(remote, remote_options, syslog):
 
 
 def _save_tls_certificates_for_remote(syslog, remote_options):
+    # cryptography only for remotes using TLS
+    from vyos.pki import wrap_certificate
+    from vyos.pki import wrap_private_key
+
     ca_certificate = remote_options['tls'].get('ca_certificate')
     ca_cert_file_path = None
     if ca_certificate:
