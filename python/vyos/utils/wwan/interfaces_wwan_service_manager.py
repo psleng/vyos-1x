@@ -170,8 +170,8 @@ class ConfigServiceManager:
         'sim_removed': ('sim', 'WWAN_SIM_REMOVED'),
         'sim_inserted': ('sim', 'WWAN_SIM_INSERTED'),
         'fsm_failed': ('connectivity', 'WWAN_FSM_FAILED'),
-        'usage_warning': ('usage', 'WWAN_USAGE_WARNING'),
-        'usage_limit_exceeded': ('usage', 'WWAN_USAGE_LIMIT_EXCEEDED'),
+        'data_usage_warning': ('usage', 'WWAN_USAGE_WARNING'),
+        'data_usage_limit_reached': ('usage', 'WWAN_USAGE_LIMIT_EXCEEDED'),
     }
 
     _ALLOWED_STATES = {'open', 'cleared', 'acked'}
@@ -476,7 +476,8 @@ class ConfigServiceManager:
                        extra={'interface_number': interface_number})
 
             # Create FSM without configuration - will be set via D-Bus SetConfiguration
-            fsm = ModemStateMachine(interface_number, self.bus, alert_emitter=self.emit_alert)
+            fsm = ModemStateMachine(
+                interface_number, self.bus, alert_emitter=self.emit_alert)
             logger.info("State machine created without configuration - awaiting D-Bus SetConfiguration",
                        extra={'interface_number': interface_number})
 

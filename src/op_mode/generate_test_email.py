@@ -6,11 +6,11 @@
 # it under the terms of the GNU General Public License version 2 or later as
 # published by the Free Software Foundation.
 
-import subprocess
 import sys
 from datetime import datetime
 
 from vyos.defaults import directories
+from vyos.utils.email import send_mail
 sys.path.append(directories['conf_mode'])
 
 # sys.path.append('/usr/libexec/vyos/conf_mode')
@@ -50,8 +50,6 @@ def send_test_email(message: str) -> None:
     print(f"Processing delivery to {len(enabled_recipients)} enabled recipient(s)...")
 
     success_count = 0
-    date_str = datetime.now().astimezone().strftime("%a, %d %b %Y %H:%M:%S %z")
-    # date_str = datetime.now().strftime("%a, %d %b %Y %H:%M:%S %z")
 
     for alias, data in enabled_recipients.items():
         target_email = data.get('email') or alias
@@ -73,10 +71,6 @@ def send_test_email(message: str) -> None:
             )
 
         email_body = (
-            f"To: {target_email}\n"
-            f"Subject: {subject_line}\n"
-            f"Date: {date_str}\n"
-            "X-Mailer: VyOS SMTP Client Extension\n\n"
             "Hello,\n\n"
             f"{message_content}\n\n"
             f"Timestamp: {datetime.now().isoformat()}\n"
@@ -84,17 +78,10 @@ def send_test_email(message: str) -> None:
             "Status: System verification successful.\n"
         )
 
-        cmd = ['msmtp', f'--account={active_profile}', target_email]
-
         try:
-            process = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-            stdout, stderr = process.communicate(input=email_body)
-
-            if process.returncode == 0:
-                print(f" -> Sent successfully to [{target_email}]")
-                success_count += 1
-            else:
-                print(f" -> Failed sending to [{target_email}]: {stderr.strip()}")
+            send_mail([target_email], subject_line, email_body, active_profile)
+            print(f" -> Sent successfully to [{target_email}]")
+            success_count += 1
         except Exception as e:
             print(f" -> Execution error sending to [{target_email}]: {str(e)}")
 

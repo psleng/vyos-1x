@@ -1,5 +1,9 @@
 # igOS SMS Command Gateway — Design Sketch
 
+> Current CLI uses shared `system sms recipient` contacts through
+> `allow-recipient` and `privileged allow-recipient`. Raw-number `allow-from`
+> examples below describe the original design; see [current usage](igos-sms-commands.md).
+
 Status: **Design complete — decisions locked, ready for implementation handoff
 (2026-11-11).** See §8 (locked decisions) and §11 (implementation checklist).
 No code written yet.

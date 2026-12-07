@@ -771,7 +771,7 @@ Design questions:
 - `src/op_mode/event_handler.py` — `show`/`clear` commands (§5f).
 - `op-mode-definitions/event-handler.xml.in`.
 - `src/migration-scripts/igos/1-to-2` — GUI event migration (§9).
-- `src/tests/test_alert_catalog.py` — every catalog entry compiles; every match
+- `src/tests/test_sms_alerts_commands.py` — every catalog entry compiles; every match
   regex hits recorded sample lines (§12) and rejects near-misses (`veth0`,
   `sudo` sessions).
 

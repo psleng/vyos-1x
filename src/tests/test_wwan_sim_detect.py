@@ -301,6 +301,26 @@ class TestGpioMuxControllerWatch(TestCase):
         ])
 
 
+class TestSimInsertionAlerts(IsolatedAsyncioTestCase):
+    def make_fsm(self):
+        fsm = SimpleNamespace(
+            _sim_removed_slots=set(),
+            _active_slot_for_alert=lambda slot: slot or 1,
+            _emit_alert=Mock(),
+            _read_slot_iccid=AsyncMock(return_value='12345'),
+            interface_number=0,
+        )
+        fsm._emit_sim_inserted_alert = lambda *args, **kwargs: (
+            ModemStateMachine._emit_sim_inserted_alert(fsm, *args, **kwargs))
+        return fsm
+
+    async def test_boot_presence_does_not_emit_insertion(self):
+        fsm = self.make_fsm()
+        await ModemStateMachine._emit_sim_inserted(fsm, 1)
+        fsm._emit_alert.assert_not_called()
+        fsm._read_slot_iccid.assert_not_awaited()
+
+
 class TestActiveSimRemovalPolicy(IsolatedAsyncioTestCase):
     async def test_one_removal_edge_only_arms_confirmation(self):
         fsm = SimpleNamespace(

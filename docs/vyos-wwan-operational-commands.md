@@ -7,6 +7,9 @@ conflicts with ModemManager).
 
 For the configuration (`set`) commands, see `vyos-wwan-set-commands.md`.
 
+For router-wide alert rules, recipients, and produced alert history, see
+[igOS Alerts — Command Reference](igos-alerts-commands.md).
+
 ---
 
 ## Command Tree
