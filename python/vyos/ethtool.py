@@ -19,7 +19,6 @@ import contextlib
 from json import loads
 from vyos.utils.network import interface_exists
 from vyos.utils.process import popen
-from vyos.netlink import coalesce
 
 # These drivers do not support using ethtool to change the speed, duplex, or
 # flow control settings
@@ -125,7 +124,11 @@ class Ethtool:
         if not bool(err):
             self._channels = out.lower()
 
-        # Get information about NIC coalesce settings
+        # Get information about NIC coalesce settings. pyroute2 is imported
+        # here, not with this module: vyos.ifconfig users that never read a
+        # NIC would pay for it otherwise
+        from vyos.netlink import coalesce
+
         with contextlib.suppress(coalesce.CoalesceError, coalesce.GeneralNetlinkError):
             self._coalesce = coalesce.get_coalesce(ifname)
 

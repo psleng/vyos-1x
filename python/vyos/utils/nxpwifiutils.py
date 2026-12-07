@@ -313,3 +313,25 @@ def provisioned_ap_passphrase() -> str:
     if 8 <= len(passphrase) <= 63:
         return passphrase
     return ''
+
+
+IEEE80211_CLASS = '/sys/class/ieee80211'
+
+
+def resolve_phy(name: str, sysfs: str = IEEE80211_CLASS) -> str:
+    '''
+    The radio a configured physical-device refers to.
+
+    nxp.sh renames the NXP driver's radios mwiphy<N> to phy<N> when it loads
+    the driver. When the firmware hangs, the driver resets it and registers
+    the radios again as mwiphy<N>, and they cannot be renamed back: the
+    kernel allows the name phy<N> only for the radio whose index is N, and
+    indexes are never reused. So phy<N> means mwiphy<N> when there is no
+    phy<N>.
+    '''
+    if os.path.exists(os.path.join(sysfs, name)):
+        return name
+    match = re.fullmatch(r'phy(\d+)', name)
+    if match and os.path.exists(os.path.join(sysfs, f'mwiphy{match[1]}')):
+        return f'mwiphy{match[1]}'
+    return name

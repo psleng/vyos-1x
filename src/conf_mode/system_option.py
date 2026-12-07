@@ -16,7 +16,6 @@
 
 import os
 import platform
-import psutil
 import re
 
 from sys import exit
@@ -38,6 +37,7 @@ from vyos.utils.file import write_file
 from vyos.utils.file import read_file
 from vyos.utils.kernel import check_kmod
 from vyos.utils.process import cmd
+from vyos.utils.process import run
 from vyos.utils.process import is_systemd_service_running
 from vyos.utils.network import is_addr_assigned
 from vyos.utils.network import is_intf_addr_assigned
@@ -49,8 +49,6 @@ from vyos import fips
 from vyos import ConfigError
 from vyos import airbag
 
-from vyos.vpp.config_resource_checks import memory as mem_check
-from vyos.vpp.config_resource_checks.resource_defaults import default_resource_map
 
 airbag.enable()
 
@@ -312,6 +310,8 @@ def verify(options):
 
         isolate_cpus = dict_search('kernel.cpu.isolate_cpus', options)
         if isolate_cpus:
+            from vyos.vpp.config_resource_checks.resource_defaults import default_resource_map
+
             available_cores = sorted({int(cpu['cpu']) for cpu in get_available_cpus()})
             cpus_list = range_str_to_list(isolate_cpus)
             reserved_cpus = default_resource_map.get('reserved_cpu_cores')
@@ -337,6 +337,10 @@ def verify(options):
             options['kernel'].get('memory', {})
         )
         if hp_memory_bytes:
+            # psutil and the VPP checks (vpp_papi) only for hugepage settings
+            import psutil
+            from vyos.vpp.config_resource_checks import memory as mem_check
+
             memory = psutil.virtual_memory()
             memory_total_bytes = memory.total
 
@@ -588,6 +592,17 @@ def generate_cmdline_for_kexec(options):
     return kexec_required, new_cmdline
 
 
+def set_service_enabled(service, enable):
+    """Enable or disable a unit only if its state differs: each systemctl
+    enable/disable reloads systemd (~3.5 s on AM64x), and this runs at
+    every boot, twice."""
+    enabled = run(f'systemctl is-enabled --quiet {service}') == 0
+    if enable and not enabled:
+        cmd(f'systemctl enable {service}')
+    elif not enable and enabled:
+        cmd(f'systemctl disable {service}')
+
+
 def apply(options):
     kexec_required, cmdline_new = generate_cmdline_for_kexec(options)
     if kexec_required:
@@ -623,10 +638,7 @@ def apply(options):
 
     # System bootup beep
     beep_service = 'vyos-beep.service'
-    if 'startup_beep' in options:
-        cmd(f'systemctl enable {beep_service}')
-    else:
-        cmd(f'systemctl disable {beep_service}')
+    set_service_enabled(beep_service, 'startup_beep' in options)
 
     # Ctrl-Alt-Delete action
     if os.path.exists(systemd_action_file):
@@ -675,10 +687,8 @@ def apply(options):
         cmd('loadkeys {keyboard_layout}'.format(**options))
 
     # Enable/diable root-partition-auto-resize SystemD service
-    if 'root_partition_auto_resize' in options:
-        cmd('systemctl enable root-partition-auto-resize.service')
-    else:
-        cmd('systemctl disable root-partition-auto-resize.service')
+    set_service_enabled('root-partition-auto-resize.service',
+                        'root_partition_auto_resize' in options)
 
     # Time format 12|24-hour
     if 'time_format' in options:

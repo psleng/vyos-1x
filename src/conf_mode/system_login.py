@@ -473,6 +473,22 @@ def verify(login):
                         f'User {user} is configured as an operator but is not assigned to any operator groups'
                     )
 
+    for group, group_config in (login.get('operator_group') or {}).items():
+        if 'password_reset' not in group_config:
+            continue
+        policy = dict_search('command_policy.allow', group_config) or []
+        # Same matching as vyos-op-run: each word equal or '*', and a
+        # shorter policy allows every command below it
+        command = ['set', 'system', 'login', 'user', 'USER', 'password']
+        allows = lambda words: len(words) <= len(command) and all(  # noqa: E731
+            w in ('*', c) for w, c in zip(words, command))
+        if not any(allows(p.split()) for p in policy):
+            Warning(
+                f'Operator group "{group}" has password-reset, but its command '
+                f'policy does not allow "set system login user": its members '
+                f'cannot run the command.'
+            )
+
     if 'user' in login:
         for user, user_config in login['user'].items():
             if 'serial' in user_config:
@@ -887,6 +903,17 @@ def generate(login):
     return None
 
 
+def force_logout(user):
+    """Hang up the user's processes until none are left (pkill returns 1 when
+    nothing matched). A login record without processes (stale utmp) must not
+    loop forever; processes that ignore SIGHUP are killed after 5 seconds."""
+    for _ in range(20):
+        if run(f'pkill -HUP -u {user}') != 0:
+            return
+        sleep(0.250)
+    run(f'pkill -KILL -u {user}')
+
+
 def apply(login):
     enable_otp = False
     if 'user' in login:
@@ -1029,9 +1056,7 @@ def apply(login):
                 # Logout user if he is still logged in
                 if user in list(set([tmp[0] for tmp in users()])):
                     print(f'{user} is logged in, forcing logout!')
-                    # re-run command until user is logged out
-                    while run(f'pkill -HUP -u {user}'):
-                        sleep(0.250)
+                    force_logout(user)
 
                 # Remove user account but leave home directory in place. Re-run
                 # command until user is removed - userdel might return 8 as

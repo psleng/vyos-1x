@@ -26,6 +26,7 @@ from makefun import with_signature
 from vyos.opmode import Error as OpModeError
 
 from ...background import BackgroundOpError, BackgroundOpFailed
+from ...caller import get_caller
 from ...config_lock import config_lock
 from ...session import SessionState
 from ..libs import key_auth
@@ -106,39 +107,22 @@ def make_mutation_resolver(mutation_name, class_name, session_func):
     @with_signature(func_sig, func_name=resolver_name)
     async def func_impl(*args, **kwargs):
         try:
-            auth_type = state.auth_type
-
-            if auth_type == 'key':
-                data = kwargs['data']
-                key = data['key']
-
-                auth = key_auth.auth_required(key)
-                if auth is None:
-                    return {'success': False, 'errors': ['invalid API key']}
-
-                # We are finished with the 'key' entry, and may remove so as to
-                # pass the rest of data (if any) to function.
-                del data['key']
-
-            elif auth_type == 'token':
-                data = kwargs['data']
-                if data is None:
-                    data = {}
-                info = kwargs['info']
-                user = info.context.get('user')
-                if user is None:
-                    error = info.context.get('error')
-                    if error is not None:
-                        return {'success': False, 'errors': [error]}
-                    return {'success': False, 'errors': ['not authenticated']}
-            else:
-                # AtrributeError will have already been raised if no
-                # auth_type; validation and defaultValue ensure it is
-                # one of the previous cases, so this is never reached.
-                pass
+            data, auth_error = key_auth.authorize(
+                kwargs.get('info'), kwargs.get('data')
+            )
+            if auth_error is not None:
+                return {'success': False, 'errors': [auth_error]}
 
             # Never pass the background flag on to the mutation itself
             in_background = bool(data.pop('in_background', False))
+
+            # Only a local GUI user may accept an image without a valid
+            # signature (image installer's question); the cloud (gateway or
+            # its GUI sessions) and API-key callers may not
+            if 'proceed_without_signature' in data:
+                caller = get_caller()
+                if caller is None or caller.via != 'gui':
+                    data['proceed_without_signature'] = False
 
             session = state.session
 

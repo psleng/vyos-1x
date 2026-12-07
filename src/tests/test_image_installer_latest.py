@@ -133,5 +133,150 @@ class TestImageDownloadFiles(unittest.TestCase):
             self.assertEqual(list(Path(tmp).iterdir()), [])
 
 
+class TestSignaturePolicy(unittest.TestCase):
+    """Unattended callers (API, cloud) and builds that require signatures
+    never install an image without a valid signature; otherwise the user is
+    asked, default No. Local images are checked against their own .minisig."""
+
+    def namespace(self, tmp, required, answer=True, signature_available=False,
+                  valid=False):
+        marker = Path(tmp) / 'signature-required'
+        if required:
+            marker.write_text('')
+
+        def download_file(local, remote, vrf, **kwargs):
+            if remote.endswith('.minisig'):
+                if not signature_available:
+                    raise OSError('404')
+                Path(local).write_text('sig')
+
+        self.ask = Mock(return_value=answer)
+        self.remove = Mock()
+        return load(
+            'image_fetch', 'validate_signature', '_unsigned_image_allowed',
+            'signature_required',
+            urlparse=__import__('urllib.parse').parse.urlparse,
+            Path=Path,
+            glob=lambda pattern: ['key.pub'],
+            run=lambda command: 0 if valid else 1,
+            IMAGE_SIGNATURE_REQUIRED_FILE=str(marker),
+            ISO_DOWNLOAD_PATH='',
+            ISO_DOWNLOAD_COMPLETE=False,
+            _image_download_path=lambda url: str(Path(tmp) / 'dl.iso'),
+            download_file=download_file,
+            _print_resume_hint=Mock(),
+            ask_yes_no=self.ask,
+            cleanup=Mock(),
+            _remove_downloaded_image=self.remove,
+            exit=Mock(side_effect=SystemExit),
+            print=Mock(),
+            MSG_WARN_ISO_SIGN_UNAVAL='unavailable?',
+            MSG_WARN_ISO_SIGN_INVALID='invalid?',
+            MSG_ERR_ISO_SIGN_NO_PROMPT='refused: no prompt',
+            MSG_ERR_ISO_SIGN_REQUIRED='refused: signatures required',
+            MSG_ERR_UNSUPPORTED_SIGNATURE_TYPE='unsupported',
+            MSG_INFO_INSTALL_EXIT='bye',
+        )
+
+    def fetch(self, path=None, no_prompt=False, **kwargs):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = self.namespace(tmp, **kwargs)
+            if path is not None:
+                path = Path(tmp) / path
+                path.write_text('iso')
+            self.printed = ns['print']
+            try:
+                result = ns['image_fetch'](str(path) if path else 'https://x/a.iso',
+                                           no_prompt=no_prompt)
+            except SystemExit:
+                result = None
+            self.kept = sorted(p.name for p in Path(tmp).iterdir())
+            return result
+
+    def refused_with(self, message):
+        printed = ' '.join(str(c.args[0]) for c in self.printed.call_args_list)
+        self.assertIn(message, printed)
+        self.ask.assert_not_called()
+
+    def test_missing_signature_asks_on_developer_builds(self):
+        self.assertIsNotNone(self.fetch(required=False))
+        self.ask.assert_called_once_with('unavailable?', default=False)
+
+    def test_missing_signature_refused_without_prompt(self):
+        self.assertIsNone(self.fetch(required=False, no_prompt=True))
+        self.refused_with('refused: no prompt')
+        self.remove.assert_called_once()
+
+    def test_missing_signature_refused_unasked_when_required(self):
+        self.assertIsNone(self.fetch(required=True))
+        self.refused_with('refused: signatures required')
+        self.remove.assert_called_once()
+
+    def test_invalid_signature_refused_unasked_when_required(self):
+        self.assertIsNone(self.fetch(required=True, signature_available=True))
+        self.refused_with('refused: signatures required')
+
+    def test_invalid_signature_asks_on_developer_builds(self):
+        self.assertIsNotNone(self.fetch(required=False, signature_available=True))
+        self.ask.assert_called_once_with('invalid?', default=False)
+
+    def test_valid_signature_installs_when_required(self):
+        self.assertIsNotNone(
+            self.fetch(required=True, signature_available=True, valid=True))
+        self.ask.assert_not_called()
+
+    def test_unsigned_local_image_is_checked_like_a_download(self):
+        self.assertIsNotNone(self.fetch('a.iso', required=False))
+        self.ask.assert_called_once_with('unavailable?', default=False)
+        self.assertIsNone(self.fetch('a.iso', required=False, no_prompt=True))
+        self.refused_with('refused: no prompt')
+        self.assertIsNone(self.fetch('a.iso', required=True))
+        self.refused_with('refused: signatures required')
+        self.assertEqual(self.kept, ['a.iso', 'signature-required'])
+
+    def test_local_image_signature_is_verified_and_kept(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = self.namespace(tmp, required=True, valid=True)
+            iso = Path(tmp) / 'a.iso'
+            iso.write_text('iso')
+            Path(f'{iso}.minisig').write_text('sig')
+            self.assertEqual(ns['image_fetch'](str(iso)), iso)
+            self.assertTrue(Path(f'{iso}.minisig').exists())
+
+
+class TestSingleInstallation(unittest.TestCase):
+    def test_only_one_image_is_added_at_a_time(self):
+        import fcntl
+        from contextlib import contextmanager
+
+        with tempfile.TemporaryDirectory() as tmp:
+            ns = load('single_installation', 'add_image', contextmanager=contextmanager,
+                      flock=fcntl.flock, LOCK_EX=fcntl.LOCK_EX, LOCK_NB=fcntl.LOCK_NB,
+                      exit=sys.exit, IMAGE_INSTALL_LOCK=f'{tmp}/lock',
+                      MSG_ERR_INSTALL_IN_PROGRESS='busy')
+            added = []
+
+            def first(url, *args):
+                added.append(url)
+                # e.g. a cloud retry or a GUI update, here from the same
+                # process as the GUI's in-process GraphQL call
+                with self.assertRaises(SystemExit) as refused:
+                    ns['add_image']('http://unit/second.iso')
+                self.assertEqual(refused.exception.code, 'busy')
+
+            ns['_add_image'] = first
+            ns['add_image']('http://unit/first.iso')
+
+            # released after a failed installation too
+            ns['_add_image'] = lambda url, *args: sys.exit('download failed')
+            with self.assertRaises(SystemExit) as failed:
+                ns['add_image']('http://unit/broken.iso')
+            self.assertEqual(failed.exception.code, 'download failed')
+
+            ns['_add_image'] = lambda url, *args: added.append(url)
+            ns['add_image']('http://unit/third.iso')
+            self.assertEqual(added, ['http://unit/first.iso', 'http://unit/third.iso'])
+
+
 if __name__ == '__main__':
     unittest.main()

@@ -33,10 +33,6 @@ from vyos.configdict import list_diff
 from vyos.configdict import dict_merge
 from vyos.configdict import get_vlan_ids
 from vyos.defaults import directories
-from vyos.pki import find_chain
-from vyos.pki import encode_certificate
-from vyos.pki import load_certificate
-from vyos.pki import wrap_private_key
 from vyos.system.hardware import get_stable_hardware_id
 from vyos.template import is_ipv4
 from vyos.template import is_ipv6
@@ -1847,6 +1843,12 @@ class Interface(Control):
 
             cert_file_path = os.path.join(cfg_dir, f'{self.ifname}_cert.pem')
             cert_key_path = os.path.join(cfg_dir, f'{self.ifname}_cert.key')
+
+            # cryptography only when EAPoL certificates are configured
+            from vyos.pki import encode_certificate
+            from vyos.pki import find_chain
+            from vyos.pki import load_certificate
+            from vyos.pki import wrap_private_key
 
             cert_name = self.config['eapol']['certificate']
             pki_cert = self.config['pki']['certificate'][cert_name]

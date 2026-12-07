@@ -13,8 +13,9 @@
 # You should have received a copy of the GNU Lesser General Public License
 # along with this library.  If not, see <http://www.gnu.org/licenses/>.
 
-from ctypes import cdll, c_char_p, c_void_p, c_bool
+from ctypes import c_char_p, c_void_p, c_bool
 
+from vyos.configtree import load_library
 from vyos.defaults import reference_tree_cache
 
 LIBPATH = '/usr/lib/libvyosconfig.so.0'
@@ -28,7 +29,7 @@ class ReferenceTree:
     # pylint: disable=too-many-instance-attributes
     def __init__(self, cache_file=reference_tree_cache, libpath=LIBPATH):
         self.__pointer = None
-        self.__lib = cdll.LoadLibrary(libpath)
+        self.__lib = load_library(libpath)
 
         # Import functions
         self.__get_error = self.__lib.get_error

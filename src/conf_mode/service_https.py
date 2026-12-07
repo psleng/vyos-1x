@@ -158,33 +158,14 @@ def verify(https):
 
     # Verify API server settings, if present
     if 'api' in https:
-        keys = dict_search('api.keys.id', https)
-        gql_auth_type = dict_search('api.graphql.authentication.type', https)
-
-        # If "api graphql" is not defined and `gql_auth_type` is None,
-        # there's certainly no JWT auth option, and keys are required
-        jwt_auth = gql_auth_type == "token"
-
-        # Check for incomplete key configurations in every case
-        valid_keys_exist = False
-        if keys:
-            for k in keys:
-                if 'key' not in keys[k]:
-                    raise ConfigError(f'Missing HTTPS API key string for key id "{k}"')
-                else:
-                    valid_keys_exist = True
-
-        # If only key-based methods are enabled,
-        # fail the commit if no valid key configurations are found
-        if (not valid_keys_exist) and (not jwt_auth):
-            raise ConfigError(
-                'At least one HTTPS API key is required unless GraphQL token authentication is enabled!'
-            )
-
-        if (not valid_keys_exist) and jwt_auth:
-            Warning(
-                f'API keys are not configured: classic (non-GraphQL) API will be unavailable!'
-            )
+        # Keys are optional (igOS): the GUI and cloud agent use the root-only
+        # local API socket, which needs none. Through nginx a key (or a
+        # GraphQL token) is still required, so with no keys remote clients
+        # get nothing; a factory-fresh unit ships with none.
+        keys = dict_search('api.keys.id', https) or {}
+        for k in keys:
+            if 'key' not in keys[k]:
+                raise ConfigError(f'Missing HTTPS API key string for key id "{k}"')
 
     return None
 

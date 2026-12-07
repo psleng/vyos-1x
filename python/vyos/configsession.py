@@ -22,6 +22,7 @@ import subprocess
 import sys
 import weakref
 from tempfile import NamedTemporaryFile
+from typing import TYPE_CHECKING
 from typing import TypeAlias
 from typing import Union
 
@@ -30,10 +31,12 @@ from vyos.utils.process import is_systemd_service_running
 from vyos.utils.dict import dict_to_paths
 from vyos.utils.boot import boot_configuration_complete
 from vyos.utils.backend import vyconf_backend
-from vyos.vyconf_session import VyconfSession
 from vyos.base import Warning as Warn
 from vyos.defaults import DEFAULT_COMMIT_CONFIRM_MINUTES
 from vyos.configtree import ConfigTree
+
+if TYPE_CHECKING:
+    from vyos.vyconf_session import VyconfSession
 
 # type of config file path or configtree
 ConfigObj: TypeAlias = Union[str, ConfigTree]
@@ -196,6 +199,10 @@ class ConfigSession(object):
         self.__run_command([CLI_SHELL_API, 'setupSession'])
 
         if vyconf_backend() and boot_configuration_complete():
+            # Imported here: only the vyconf backend needs it, and its
+            # dependencies are slow to import
+            from vyos.vyconf_session import VyconfSession
+
             self._vyconf_session = VyconfSession(
                 pid=session_id, on_error=ConfigSessionError
             )
@@ -235,7 +242,7 @@ class ConfigSession(object):
                 )
 
     @classmethod
-    def finalize_vyconf(cls, session: VyconfSession):
+    def finalize_vyconf(cls, session: 'VyconfSession'):
         if session.session_changed():
             Warn('Exiting with uncommitted changes')
             session.discard()

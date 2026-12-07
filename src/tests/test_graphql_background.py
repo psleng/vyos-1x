@@ -40,6 +40,8 @@ if ariadne is not None:
     from vyos import opmode
     from api.background import BackgroundOpError, BackgroundOpManager
     from api.background import BackgroundOpStatus
+    from api import caller as api_caller
+    from starlette.requests import Request
     from api.session import SessionState
     from api.graphql.generate import schema_from_op_mode
     from api.graphql.graphql.directives import directives_dict
@@ -85,6 +87,17 @@ def add_thing(name: str):
     """Fake op-mode mutation; the schema is generated from this signature"""
 
 
+def add_image(location: str, proceed_without_signature: bool):
+    """Fake image mutation answering the installer's signature question"""
+
+
+IMAGE_MUTATION = """
+mutation ($data: AddImageDemoInput) {
+  AddImageDemo(data: $data) { success errors }
+}
+"""
+
+
 def wait_until(predicate, timeout=5.0):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -103,6 +116,7 @@ class TestGraphQLBackground(unittest.TestCase):
             (SCHEMA_DIR / 'background_operations.graphql').read_text(),
             schema_from_op_mode.create_error_schema(),
             schema_from_op_mode.create_schema('add_thing', 'demo', add_thing, {}),
+            schema_from_op_mode.create_schema('add_image', 'demo', add_image, {}),
         ]
         cls.schema = ariadne.make_executable_schema(
             type_defs,
@@ -128,12 +142,12 @@ class TestGraphQLBackground(unittest.TestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def run_query(self, document, data):
+    def run_query(self, document, data, context=None):
         ok, response = asyncio.run(
             ariadne.graphql(
                 self.schema,
                 {'query': document, 'variables': {'data': data}},
-                context_value={},
+                context_value=context or {},
             )
         )
         self.assertTrue(ok, response)
@@ -208,6 +222,23 @@ class TestGraphQLBackground(unittest.TestCase):
         self.assertEqual(response['data']['result'], 'added y')
         self.assertIsNone(response['operation'])
         self.assertEqual(self.calls, [{'name': 'y'}])
+
+    def test_only_local_gui_users_may_accept_unsigned_images(self):
+        def local_request(via):
+            scope = {'type': 'http', 'method': 'POST', 'path': '/graphql',
+                     'headers': [(b'x-igos-via', via.encode())],
+                     api_caller.SCOPE_LOCAL: True}
+            return {'request': Request(scope)}
+
+        for name, context in (('gui', local_request('gui')),
+                              ('cloud', local_request('cloud')),
+                              ('api key', {})):
+            self.calls.clear()
+            self.run_query(IMAGE_MUTATION, {
+                'key': KEY, 'location': 'u', 'proceed_without_signature': True},
+                context=context)
+            self.assertEqual(self.calls[0]['proceed_without_signature'],
+                             name == 'gui', name)
 
     def test_invalid_key_rejected(self):
         response = self.run_query(

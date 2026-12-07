@@ -31,11 +31,9 @@ Example of the version data dict::
 
 import os
 
-import requests
 import vyos.defaults
 from vyos.system.image import is_live_boot
 from vyos.system.hardware import get_hardware_info
-from urllib3.util import retry
 
 from vyos.utils.file import read_json
 from vyos.utils.process import popen
@@ -144,6 +142,11 @@ def get_remote_version(url):
       }
     ]
     """
+
+    # Imported here: requests takes about a second to import on small CPUs,
+    # and only the update check needs it
+    import requests
+    from urllib3.util import retry
 
     headers = {}
     session = requests.Session()
