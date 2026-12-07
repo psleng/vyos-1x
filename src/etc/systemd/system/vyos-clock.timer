@@ -1,0 +1,13 @@
+[Unit]
+Description=Clock: save the time; take it from GNSS, cellular or HTTPS while NTP is unavailable
+
+[Timer]
+# Early runs while a cellular link may still be coming up
+OnBootSec=1min
+OnBootSec=2min
+OnBootSec=3min
+OnUnitActiveSec=5min
+AccuracySec=30s
+
+[Install]
+WantedBy=timers.target

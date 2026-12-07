@@ -2,6 +2,16 @@
 <interfaceDefinition>
   <node name="show">
     <children>
+      <node name="system">
+        <children>
+          <node name="clock">
+            <properties>
+              <help>Show where the system time came from and whether it is trusted</help>
+            </properties>
+            <command>${vyos_libexec_dir}/vyos-clock.py status</command>
+          </node>
+        </children>
+      </node>
       <node name="date">
         <properties>
           <help>Show system time and date</help>
@@ -35,7 +45,7 @@
             <list>&lt;MMDDhhmm&gt; &lt;MMDDhhmmYY&gt; &lt;MMDDhhmmCCYY&gt; &lt;MMDDhhmmCCYY.ss&gt;</list>
           </completionHelp>
         </properties>
-        <command>bash -c "/bin/date '$3' &amp;&amp; hwclock --systohc --localtime"</command>
+        <command>sudo ${vyos_libexec_dir}/vyos-clock.py set --source manual --user "$USER" --date "$3"</command>
       </tagNode>
     </children>
   </node>

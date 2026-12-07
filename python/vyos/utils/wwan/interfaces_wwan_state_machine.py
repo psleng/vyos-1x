@@ -5906,6 +5906,11 @@ class ModemStateMachine:
                 pass
 
             self._network_time_applied = True
+            try:
+                from vyos.utils import clock
+                clock.record('cellular', f'NITZ, wwan{self.interface_number}')
+            except Exception:
+                pass
             logger.warning(
                 "System clock set from cellular network time (NITZ)",
                 extra={'interface_number': self.interface_number,
