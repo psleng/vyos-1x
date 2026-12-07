@@ -47,6 +47,7 @@ from vyos.utils.dict import dict_search
 from vyos.utils.file import move_recursive, write_file
 from vyos.utils.network import is_addr_assigned
 from vyos.utils.permission import chown
+from vyos.utils import account_expiry
 from vyos.utils.process import cmd, is_systemd_service_running
 from vyos.utils.process import call
 from vyos.utils.process import run
@@ -374,7 +375,30 @@ def verify(login):
                 f'identifier will not be accessible: {names}'
             )
 
+        administrators = [
+            user for user, user_config in login['user'].items()
+            if 'operator' not in user_config
+        ]
+        if administrators and all(
+            'valid_until' in login['user'][user] for user in administrators
+        ):
+            raise ConfigError(
+                'At least one administrator account must have no valid-until, '
+                'or the router becomes unmanageable once they all expire'
+            )
+
         for user, user_config in login['user'].items():
+            if 'valid_until' in user_config:
+                try:
+                    if account_expiry.has_expired(user_config['valid_until']):
+                        Warning(f'User "{user}": valid-until is in the past; '
+                                'the account is expired')
+                except ValueError:
+                    raise ConfigError(
+                        f'User "{user}": valid-until '
+                        f'"{user_config["valid_until"]}" is not a valid date and time'
+                    )
+
             # Linux system users range up until UID 1000, we can not create a
             # VyOS CLI user which already exists as system user
             for s_user in system_users:
@@ -1031,8 +1055,12 @@ def apply(login):
                 lock_unlock = '--lock'
             cmd(f'usermod {lock_unlock} {user}')
 
+            # Temporary account: expire it at valid-until (or now, if passed)
+            account_expiry.apply(user, user_config.get('valid_until'))
+
     if 'rm_users' in login:
         for user in login['rm_users']:
+            account_expiry.disarm(user)
             try:
                 # Disable user to prevent re-login
                 call(f'usermod -s /sbin/nologin {user}')
