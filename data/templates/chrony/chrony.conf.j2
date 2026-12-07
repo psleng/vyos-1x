@@ -48,6 +48,9 @@ user {{ user }}
 {%     endfor %}
 {% endif %}
 
+# NTP servers learned by DHCP/DHCPv6 clients (dhclient hook, dhcp6c script)
+sourcedir /run/chrony-dhcp
+
 # Allowed clients configuration
 {% if allow_client.address is vyos_defined %}
 {%     for address in allow_client.address %}

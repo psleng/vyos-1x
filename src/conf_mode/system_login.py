@@ -47,6 +47,7 @@ from vyos.utils.dict import dict_search
 from vyos.utils.file import move_recursive, write_file
 from vyos.utils.network import is_addr_assigned
 from vyos.utils.permission import chown
+from vyos.utils import account_expiry
 from vyos.utils.process import cmd, is_systemd_service_running
 from vyos.utils.process import call
 from vyos.utils.process import run
@@ -185,6 +186,16 @@ def get_config(config=None):
     )
 
     D = get_config_diff(conf)
+
+    # Temporary accounts whose valid-until is set or changed by this commit
+    # (the 30-day cap applies to those only, never at boot)
+    if 'user' in login and boot_configuration_complete():
+        login['valid_until_changed'] = [
+            user for user, user_config in login['user'].items()
+            if 'valid_until' in user_config and user_config['valid_until']
+            != conf.return_effective_value(['system', 'login', 'user', user, 'valid-until'])
+        ]
+
     # users no longer existing in the running configuration need to be deleted
     local_users = get_local_users()
     cli_users = []
@@ -374,7 +385,38 @@ def verify(login):
                 f'identifier will not be accessible: {names}'
             )
 
+        administrators = [
+            user for user, user_config in login['user'].items()
+            if 'operator' not in user_config
+        ]
+        if administrators and all(
+            'valid_until' in login['user'][user] for user in administrators
+        ):
+            raise ConfigError(
+                'At least one administrator account must have no valid-until, '
+                'or the router becomes unmanageable once they all expire'
+            )
+
+        max_days = login.get('temporary_account', {}).get(
+            'max_lifetime', account_expiry.DEFAULT_MAX_LIFETIME_DAYS)
         for user, user_config in login['user'].items():
+            if 'valid_until' in user_config:
+                try:
+                    if account_expiry.has_expired(user_config['valid_until']):
+                        Warning(f'User "{user}": valid-until is in the past; '
+                                'the account is expired')
+                    elif user in login.get('valid_until_changed', []) and \
+                            account_expiry.exceeds_max_lifetime(user_config['valid_until'], max_days):
+                        raise ConfigError(
+                            f'User "{user}": valid-until must be at most {max_days} days '
+                            'from now (system login temporary-account max-lifetime)'
+                        )
+                except ValueError:
+                    raise ConfigError(
+                        f'User "{user}": valid-until '
+                        f'"{user_config["valid_until"]}" is not a valid date and time'
+                    )
+
             # Linux system users range up until UID 1000, we can not create a
             # VyOS CLI user which already exists as system user
             for s_user in system_users:
@@ -1031,8 +1073,12 @@ def apply(login):
                 lock_unlock = '--lock'
             cmd(f'usermod {lock_unlock} {user}')
 
+            # Temporary account: expire it at valid-until (or now, if passed)
+            account_expiry.apply(user, user_config.get('valid_until'))
+
     if 'rm_users' in login:
         for user in login['rm_users']:
+            account_expiry.disarm(user)
             try:
                 # Disable user to prevent re-login
                 call(f'usermod -s /sbin/nologin {user}')

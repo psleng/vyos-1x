@@ -21,11 +21,16 @@ from time import ctime
 
 from tabulate import tabulate
 from vyos.config import Config
+from vyos.utils import account_expiry
 from vyos.utils.auth import get_local_passwd_entries
 
 class UserInfo:
-    def __init__(self, uid, name, user_type, is_locked, login_time, tty, host):
+    def __init__(self, uid, name, user_type, is_locked, login_time, tty, host,
+                 valid_until=None):
         self.uid = uid
+        # system login user <name> valid-until: a temporary account
+        self.valid_until = valid_until
+        self.is_expired = bool(valid_until) and account_expiry.has_expired(valid_until)
         self.name = name
         self.user_type = user_type
         self.is_locked = is_locked
@@ -39,6 +44,7 @@ filters = {
     'vyos': lambda user: user.user_type == 'vyos',
     'other': lambda user: user.user_type != 'vyos',
     'locked': lambda user: user.is_locked,
+    'expired': lambda user: user.is_expired,
     'all': lambda user: True
 }
 
@@ -91,24 +97,30 @@ def list_users():
                 is_locked=is_locked(name),
                 login_time=lastlog_info[0],
                 tty=lastlog_info[1],
-                host=lastlog_info[2])
+                host=lastlog_info[2],
+                valid_until=cfg.return_effective_value(
+                    ['system', 'login', 'user', name, 'valid-until']))
             users.append(user_info)
     return users
 
 
 def main():
     parser = argparse.ArgumentParser(prog=sys.argv[0], add_help=False)
-    parser.add_argument('type', nargs='?', choices=['all', 'vyos', 'other', 'locked'])
+    parser.add_argument('type', nargs='?', choices=['all', 'vyos', 'other', 'locked', 'expired'])
     args = parser.parse_args()
 
     filter_type = args.type if args.type is not None else 'default'
     filter_expr = filters[filter_type]
 
-    headers = ['Username', 'Type', 'Locked', 'Tty', 'From', 'Last login']
+    headers = ['Username', 'Type', 'Locked', 'Valid until', 'Tty', 'From', 'Last login']
     table_data = []
     for user in list_users():
         if filter_expr(user):
-            table_data.append([user.name, user.user_type, user.is_locked, user.tty, user.host, user.login_time])
+            valid_until = user.valid_until or ''
+            if user.is_expired:
+                valid_until += ' (expired)'
+            table_data.append([user.name, user.user_type, user.is_locked, valid_until,
+                               user.tty, user.host, user.login_time])
     print(tabulate(table_data, headers, tablefmt='simple'))
 
 

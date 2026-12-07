@@ -1,0 +1,16 @@
+[Unit]
+Description=Clock floor: never start before the last saved time or the image build time
+DefaultDependencies=no
+After=local-fs.target
+Before=sysinit.target time-sync.target chrony.service shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/bin/python3 /usr/libexec/vyos/vyos-clock.py boot
+# Stopped at shutdown: keep the time for the next boot
+ExecStop=/usr/bin/python3 /usr/libexec/vyos/vyos-clock.py save
+
+[Install]
+WantedBy=sysinit.target
