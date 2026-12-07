@@ -664,6 +664,27 @@
               <constraintErrorMessage>Maximum logins must be between 1 and 65536</constraintErrorMessage>
             </properties>
           </leafNode>
+          <node name="temporary-account">
+            <properties>
+              <help>Temporary accounts (user valid-until)</help>
+            </properties>
+            <children>
+              <leafNode name="max-lifetime">
+                <properties>
+                  <help>Longest a valid-until may be set ahead of now</help>
+                  <valueHelp>
+                    <format>u32:1-365</format>
+                    <description>Days</description>
+                  </valueHelp>
+                  <constraint>
+                    <validator name="numeric" argument="--range 1-365"/>
+                  </constraint>
+                  <constraintErrorMessage>Maximum lifetime must be between 1 and 365 days</constraintErrorMessage>
+                </properties>
+                <defaultValue>30</defaultValue>
+              </leafNode>
+            </children>
+          </node>
           <leafNode name="timeout">
             <properties>
               <help>Session timeout</help>

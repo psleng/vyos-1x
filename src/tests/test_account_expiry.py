@@ -62,8 +62,12 @@ class TestApply(unittest.TestCase):
 
 
 class TestVerify(unittest.TestCase):
-    def verify(self, users):
+    def verify(self, users, changed=None, max_days=None):
         login = {'user': users}
+        if changed is not None:
+            login['valid_until_changed'] = changed
+        if max_days is not None:
+            login['temporary_account'] = {'max_lifetime': max_days}
         with patch.object(system_login, 'get_local_passwd_entries', return_value=[]), \
                 patch.object(system_login, 'Warning'):
             system_login.verify(login)
@@ -75,6 +79,20 @@ class TestVerify(unittest.TestCase):
         with self.assertRaisesRegex(system_login.ConfigError, 'At least one administrator'):
             self.verify({'temp1': {'valid_until': '2099-01-01T00:00'},
                          'op1': {'operator': {'group': {'default': {}}}}})
+
+    def test_lifetime_over_max_is_refused_when_set(self):
+        def ahead(days):
+            return (datetime.now() + account_expiry.timedelta(days=days, hours=1)).strftime('%Y-%m-%dT%H:%M')
+        users = {'igos': {}, 'temp1': {'valid_until': ahead(30)}}
+        with self.assertRaisesRegex(system_login.ConfigError, 'at most 30 days'):
+            self.verify(users, changed=['temp1'])
+        # an unchanged value (another commit, or the boot commit) is not re-checked
+        self.verify(users, changed=[])
+        # the cap follows system login temporary-account max-lifetime
+        self.verify(users, changed=['temp1'], max_days='90')
+        users['temp1']['valid_until'] = ahead(7)
+        with self.assertRaisesRegex(system_login.ConfigError, 'at most 7 days'):
+            self.verify(users, changed=['temp1'], max_days='7')
 
     def test_impossible_date_is_refused(self):
         with self.assertRaisesRegex(system_login.ConfigError, 'not a valid date'):

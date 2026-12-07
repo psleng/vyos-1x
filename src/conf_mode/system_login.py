@@ -186,6 +186,16 @@ def get_config(config=None):
     )
 
     D = get_config_diff(conf)
+
+    # Temporary accounts whose valid-until is set or changed by this commit
+    # (the 30-day cap applies to those only, never at boot)
+    if 'user' in login and boot_configuration_complete():
+        login['valid_until_changed'] = [
+            user for user, user_config in login['user'].items()
+            if 'valid_until' in user_config and user_config['valid_until']
+            != conf.return_effective_value(['system', 'login', 'user', user, 'valid-until'])
+        ]
+
     # users no longer existing in the running configuration need to be deleted
     local_users = get_local_users()
     cli_users = []
@@ -387,12 +397,20 @@ def verify(login):
                 'or the router becomes unmanageable once they all expire'
             )
 
+        max_days = login.get('temporary_account', {}).get(
+            'max_lifetime', account_expiry.DEFAULT_MAX_LIFETIME_DAYS)
         for user, user_config in login['user'].items():
             if 'valid_until' in user_config:
                 try:
                     if account_expiry.has_expired(user_config['valid_until']):
                         Warning(f'User "{user}": valid-until is in the past; '
                                 'the account is expired')
+                    elif user in login.get('valid_until_changed', []) and \
+                            account_expiry.exceeds_max_lifetime(user_config['valid_until'], max_days):
+                        raise ConfigError(
+                            f'User "{user}": valid-until must be at most {max_days} days '
+                            'from now (system login temporary-account max-lifetime)'
+                        )
                 except ValueError:
                     raise ConfigError(
                         f'User "{user}": valid-until '

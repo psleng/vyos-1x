@@ -23,11 +23,15 @@ boot and every system login commit re-check it, so a missed timer is caught.
 
 import syslog
 from datetime import datetime
+from datetime import timedelta
 from time import sleep
 
 from vyos.utils.process import run
 
 VALID_UNTIL_FORMAT = '%Y-%m-%dT%H:%M'
+# Default for system login temporary-account max-lifetime (days): the longest
+# a temporary account may be given at a time; extend it with a new valid-until
+DEFAULT_MAX_LIFETIME_DAYS = 30
 EXPIRE_HELPER = '/usr/libexec/vyos/vyos-login-expire.py'
 
 
@@ -38,6 +42,11 @@ def parse_valid_until(value: str) -> datetime:
 
 def has_expired(value: str, now: datetime = None) -> bool:
     return parse_valid_until(value) <= (now or datetime.now())
+
+
+def exceeds_max_lifetime(value: str, max_days: int = DEFAULT_MAX_LIFETIME_DAYS,
+                         now: datetime = None) -> bool:
+    return parse_valid_until(value) > (now or datetime.now()) + timedelta(days=int(max_days))
 
 
 def timer_unit(user: str) -> str:
