@@ -1024,7 +1024,7 @@ do; Microsoft NPS is believed not to — it would need a `radsecproxy` in front)
 
 | Package | Source today | Change |
 |---|---|---|
-| `radsecproxy` | stock Debian (1.9.2 in bookworm) | add to `vyos-1x` Depends; no build |
+| `radsecproxy` | Debian 1.11.5 rebuilt for bookworm (bookworm's 1.9.2 lacks `ServerName`, SNI, certificate reload; see [igos-radsec-design.md](igos-radsec-design.md) §3.1) | vyos-build rebuild; add to `vyos-1x` Depends |
 | hostapd | vyos-build `scripts/package-build/hostap` (upstream git `525bbfca3`; target `2.11-1020-g525bbfca3`) | patch (option C) via the `series` list `build.sh` writes; optionally enable upstream's "preliminary RADIUS/TLS" (2.11) — not found in the current binary |
 | accel-ppp-ng | vyos-build `linux-kernel/build-accel-ppp-ng.sh` | patch (option C) — only if IPoE RADIUS under FIPS is wanted |
 | strongSwan | vyos-build (`5.9.11-2+vyos0`; `6.0.7-1+vyos0` with the strongSwan 6 update) | none — `fips_plugins.conf.j2` change in vyos-1x |
@@ -2024,9 +2024,9 @@ feasibility"):
     added to `packages` (**DONE**); add to other FIPS-capable flavors as needed.
   - **`scripts/package-build-iGOS/openssl-3.5/`** — **unchanged** (base library;
     no `enable-fips`, no `fips.so`).
-  - **`radsecproxy`** (conditional, §4.1/§8.8) — stock Debian package (1.9.2), so
-    no package build; add to the image / `vyos-1x` Depends if RADIUS is required
-    under FIPS. The OpenSSL-linked RADIUS clients additionally need an MD5 source:
+  - **`radsecproxy`** (§4.1/§8.8) — Debian 1.11.5 rebuilt for bookworm (decided
+    2026-12-08, [igos-radsec-design.md](igos-radsec-design.md) §3.1); add to
+    `vyos-1x` Depends. RadSec is wanted in both builds, not only under FIPS. The OpenSSL-linked RADIUS clients additionally need an MD5 source:
     a **hostap** patch in `scripts/package-build/hostap` and, for IPoE, an
     **accel-ppp-ng** patch (§4.1 "RadSec feasibility").
   - **Kernel config (Phase 4, §8.3)** — `CONFIG_CRYPTO_FIPS=y`

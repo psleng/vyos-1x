@@ -1,8 +1,9 @@
 # igOS RadSec (RADIUS over TLS) design
 
-Status: **design, not implemented** (2026-12-08). The FIPS-specific analysis
-this builds on is in [igos-fips-140-3-design.md](igos-fips-140-3-design.md)
-§4.1 "RadSec feasibility" and §8.8.
+Status: **design, not implemented** (2026-12-08; decisions of 2026-12-08
+folded in). The FIPS-specific analysis this builds on is in
+[igos-fips-140-3-design.md](igos-fips-140-3-design.md) §4.1 "RadSec
+feasibility" and §8.8.
 
 ## 1. Goal
 
@@ -14,8 +15,25 @@ Let every igOS RADIUS consumer reach its RADIUS servers over **RadSec**
   RADIUS service) without IPsec.
 - **FIPS:** RadSec is the only way RADIUS is allowed. Classic UDP RADIUS stays
   rejected because its protection is MD5.
+- **Long term: RADIUS/1.1** (RFC 9765), RadSec without MD5. It is never
+  forced: customers' servers speak RadSec today, so it is a per-server
+  setting that falls back to RadSec (§4.4, §10).
+- **Full feature set**, including server-initiated CoA / Disconnect (§4.5).
 
 TACACS+ is out of scope: it has no TLS form in use.
+
+### Decisions (2026-12-08)
+
+1. RADIUS/1.1 is the long-term target, offered per server, never required by
+   default.
+2. Transport stays configurable per server: classic UDP or RadSec (non-FIPS);
+   some customers have RadSec servers, others don't.
+3. The client key may optionally live in the TPM, through the PKI / TPM key
+   management restructure, not as a RadSec-specific mechanism (§4.6).
+4. `radsecproxy` 1.11.5 rebuilt for bookworm, not bookworm's 1.9.2 (§3.1).
+5. CoA / Disconnect are fully supported. Over cellular, RADIUS runs inside a
+   VPN, so the server can reach the router and no reverse CoA is needed
+   (§4.5).
 
 ## 2. Consumers today
 
@@ -48,8 +66,25 @@ accel-ppp ───────┘  per-consumer port │ (one daemon) │      
   supports it in our builds (hostapd 2.11's "preliminary RADIUS/TLS" is not
   in our binary). One proxy means one TLS stack, one certificate setup, one
   place to enforce FIPS, and no patches for the non-FIPS build.
-- **Package:** `radsecproxy` from Debian (1.9.2 in bookworm), added to
-  vyos-1x `Depends`. No vyos-build package work.
+- **Package:** `radsecproxy` 1.11.5 rebuilt for bookworm in vyos-build
+  (§3.1), added to vyos-1x `Depends`.
+
+### 3.1 Why not bookworm's `radsecproxy` 1.9.2
+
+1.9.2 (January 2023) is safe (Debian patched CVE-2026-104201 in
+`1.9.2-2+deb12u1`) but lacks what this design uses:
+
+| Missing in 1.9.2 | Added in | Needed for |
+|---|---|---|
+| `ServerName`: check the server certificate against a configured name | 1.10.0 | `server-name` (§4.1) |
+| SNI on outgoing TLS | 1.10.0 | cloud / multi-tenant RADIUS services |
+| Reload certificates on SIGHUP; re-check live connections | 1.11.0 | certificate renewal without dropping logins |
+| `RequireMessageAuthenticator` | 1.11.0 | Blast-RADIUS (CVE-2024-3596) protection |
+| Fixes for crashes under high load | 1.11.0 | stability |
+| Message-Authenticator checking fixes, including CoA / Disconnect | 1.11.2–1.11.4 | correctness (§4.5) |
+
+`bookworm-backports` has 1.11.2; Debian's 1.11.5 (forky/sid) rebuilt for
+bookworm in vyos-build, as was done for OpenSSL, gets the latest fixes.
 
 ## 4. Configuration
 
@@ -70,6 +105,8 @@ set system radsec vrf <vrf>
 - The server's certificate is always verified against `ca-certificate` and
   `server-name`. There is no "skip verification" option.
 - DTLS (RFC 7360) is left out at first; TLS is what servers support widely.
+- `radsecproxy` sends Message-Authenticator on every request and requires it
+  on replies (`RequireMessageAuthenticator`).
 
 ### 4.2 Consumers
 
@@ -101,6 +138,66 @@ set service ipoe-server authentication radius radsec-server <name>
   and never shown in the config.
 - `radsecproxy` runs as its own user and is restarted when its config changes.
   Listeners bind to `127.0.0.1` only.
+
+### 4.4 RADIUS/1.1 (future)
+
+```
+set system radsec server <name> radius-1-1 <off|prefer|require>   # default off until supported
+```
+
+- RADIUS/1.1 is negotiated in the TLS handshake (ALPN). `prefer` falls back
+  to RadSec with a server that doesn't offer it; `require` fails the
+  connection instead.
+- Only the proxy changes: consumers keep talking classic RADIUS on loopback.
+- Blocked on implementations (§10). The setting is added when a usable proxy
+  supports it.
+- Under FIPS, `require` removes MD5 from the network side entirely, which
+  narrows the lab ruling (§5) to the loopback hop.
+
+### 4.5 Dynamic authorization (CoA / Disconnect, RFC 5176)
+
+Normally the router asks and the server answers. CoA and Disconnect go the
+other way: the server, on its own, tells the router to end a session or
+change it (bandwidth, VLAN). accel-ppp (IPoE / PPPoE) and hostapd
+(WPA-Enterprise clients) act on them; admin login does not.
+
+Over RadSec the server must deliver these over TLS too, either by opening
+its own TLS connection to the router, or by sending them back down the
+connection the router opened ("reverse CoA"). Over cellular, RADIUS runs
+inside a VPN, so the server can reach the router: the first way works
+everywhere we deploy, and `radsecproxy` supports it.
+
+```
+set system radsec server <name> dynamic-authorization
+set system radsec dynamic-authorization listen-address <ip>    # on the VPN
+set system radsec dynamic-authorization port <1-65535>         # default 2083
+```
+
+- `radsecproxy` also accepts TLS from that server, verified with the same
+  `ca-certificate` and `server-name`, and passes each CoA / Disconnect to
+  the local listener of the consumer it belongs to (accel-ppp, hostapd).
+- Listens only on `listen-address` (the VPN side) or in the configured VRF;
+  the firewall opens the port to configured RadSec servers only. It is never
+  reachable on the cellular side.
+- Server side: the customer's server lists each router's VPN address and
+  certificate as a RADIUS client, the usual per-NAS setup for CoA.
+- Reverse CoA (server to router over the router's own connection) is not
+  needed for this; `radsecproxy` doesn't support it. It would only matter
+  for routers reachable without a VPN.
+
+### 4.6 Client key in the TPM (optional)
+
+- The client certificate is always a `pki certificate`. Whether its key is a
+  file or held by the TPM is a property of the PKI entry, not of RadSec.
+- `radsecproxy` loads its key through OpenSSL; with the tpm2-openssl
+  provider loaded for it, a TPM key (`TSS2 PRIVATE KEY` file) works without
+  proxy changes.
+- Depends on the TPM / PKI key management restructure
+  ([igos-tpm-pki-integration-design.md](igos-tpm-pki-integration-design.md)),
+  so that TPM-held and file keys are managed the same way. RadSec gets TPM
+  keys from that work with no RadSec change.
+- FIPS: the TPM provider is outside the validated module. A TPM-held RadSec
+  key under FIPS needs its own answer (open decision §10).
 
 ## 5. FIPS
 
@@ -146,30 +243,47 @@ The non-FIPS design above is unchanged; FIPS only adds rules.
 | Phase | Scope | Non-FIPS | FIPS |
 |---|---|---|---|
 | 1 | `radsecproxy` + `system radsec` + `system login` | works | works after the lab ruling |
-| 2 | WPA-Enterprise, IPoE | works | after the hostapd / accel-ppp MD5 patch |
+| 2 | WPA-Enterprise, IPoE, CoA / Disconnect (§4.5) | works | after the hostapd / accel-ppp MD5 patch |
 | 3 | IPsec EAP-RADIUS | works | after the strongSwan plugin change, with plugin order verified |
 | 4 | PPPoE / L2TP / SSTP | works | stays rejected |
+| later | TPM-held client key (§4.6) | after the TPM / PKI restructure | open decision |
+| later | RADIUS/1.1 (§4.4) | when a proxy supports it | removes MD5 from the network side |
 
 ## 8. Testing
 
 - Lab RADIUS server: FreeRADIUS with its RadSec (`tls`) listener in a
   container, with its own CA and client certificates.
 - Per phase: authentication accept/reject, accounting, failover between two
-  servers, wrong CA, wrong server name, expired certificate, server down.
+  servers, wrong CA, wrong server name, expired certificate, server down,
+  certificate renewal (SIGHUP reload) without dropping logins.
+- Phase 2: CoA and Disconnect from the server over the VPN to accel-ppp and
+  hostapd; the dynamic-authorization port is not reachable outside the VPN.
 - FIPS unit: confirm `openssl dgst -md5` fails, the TLS session uses an
   approved suite, and `verify()` rejects classic `server` entries.
 
 ## 9. Open decisions
 
 1. **Lab ruling** on MD5 inside RadSec and on loopback (FIPS only).
-2. **Customer servers:** FreeRADIUS and Aruba ClearPass speak RadSec.
-   Microsoft NPS is believed not to; customers would need a RadSec proxy in
-   front of it.
-3. **Dynamic authorization (CoA / Disconnect, RFC 5176):** used by IPoE and
-   PPP. Confirm what `radsecproxy` 1.9.2 supports before Phase 2.
-4. **RADIUS/1.1 (RFC 9765, experimental):** RadSec without MD5. The clean
-   long-term answer for FIPS; check `radsecproxy` and server support.
-5. **Private key in the TPM:** whether the client certificate's key may live
-   in the TPM (tpm2-openssl provider) instead of a file.
-6. **`radsecproxy` version:** bookworm's 1.9.2 versus a newer backport, if
-   item 3 or 4 needs it.
+2. **Customer servers:** FreeRADIUS and Aruba ClearPass speak RadSec; Cisco
+   ISE supports RADIUS over DTLS. Microsoft NPS is believed to support
+   neither; customers would need a RadSec proxy in front of it.
+3. **TPM-held key under FIPS** (§4.6).
+4. **RADIUS/1.1 implementation** (§10): add it to `radsecproxy` ourselves
+   and contribute it, or wait. Only once a customer or the lab asks.
+
+## 10. RADIUS/1.1 status (2026-12-08)
+
+| Item | State |
+|---|---|
+| RFC 9765 (RADIUS/1.1) | Experimental, April 2025 |
+| RadSec itself (RFC 6614 / 7360) | Experimental; `draft-ietf-radext-radiusdtls-bis` (rev 18) moving it to the standards track, not yet published |
+| `draft-ietf-radext-deprecating-radius` (rev 10) | Deprecates classic RADIUS's weak practices (MD5-only protection, UDP across untrusted networks) |
+| FreeRADIUS 3.2.x | Since 3.2.3, behind `--with-radiusv11`, off by default, "for testing interoperability". The switch had a typo that left it out of every build until the fix of 2026-10-02 (PR #5956). Standard packages don't enable it |
+| `radsecproxy` | Not supported; feature request open since March 2023; 1.11.5 (Nov 2026) lacks it |
+| hostapd, radcli, pam_radius_auth, accel-ppp, strongSwan | Not supported |
+| Commercial servers | No confirmed support found |
+
+The only usable route today would be a FreeRADIUS built with the option as
+the local proxy, much heavier than `radsecproxy`, little-run code, and only
+useful against another FreeRADIUS. RadSec now and RADIUS/1.1 later is the
+plan; the proxy design means only the proxy changes.
