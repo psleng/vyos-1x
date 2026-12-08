@@ -257,8 +257,33 @@ both ends must be configured. Off by default.
   - Clients matter as much: the OpenConnect client needs GnuTLS with ML-KEM
     or OpenSSL 3.5; support in Cisco Secure Client (AnyConnect) is
     unconfirmed. Server-side support alone gives users nothing.
+- **Cisco status (checked 2026-12-08, from Cisco docs; not tested on the
+  wire):** no Cisco SSL VPN (AnyConnect protocol) product does post-quantum,
+  so a post-quantum ocserv would only help the open-source OpenConnect
+  client built against OpenSSL 3.5+ (it sets no groups of its own).
+  - Cisco Secure Client 5.1.x (latest 5.1.21): TLS 1.3 with classical groups
+    only; DTLS 1.3 not supported; no ML-KEM in any release.
+    ([5.1 release notes](https://www.cisco.com/c/en/us/td/docs/security/vpn_client/anyconnect/Cisco-Secure-Client-5/release/notes/release-notes-cisco-secure-client-5-1.html))
+  - ASA / FTD SSL VPN: classical groups only (ASA `ssl ecdh-group`
+    19/20/21). ASA's RFC 9370 "multiple key exchanges" (9.20) is
+    site-to-site with classical groups only.
+    ([ASA new features](https://www.cisco.com/c/en/us/td/docs/security/asa/roadmap/asa_new_features.html))
+  - Cisco's post-quantum for VPN is IKEv2 only:
+    - PPK (RFC 8784, pre-shared symmetric key mixed into IKEv2): Secure
+      Client 5.1.8+ with ASA 9.18.1+, Windows only.
+    - ML-KEM hybrid IKEv2: Cisco 8000 Secure Routers, IOS XE 26.1+ only.
+      ([IOS XE PQC IKEv2](https://www.cisco.com/c/en/us/td/docs/routers/ios-xe/security-vpn/security-vpn/m-pqc-ikev2.html))
+  - Roadmap (updated 2026-12-07): Secure Client post-quantum **IPsec** and
+    firewall IPsec/SSH/TLS decryption "by June 2027"; no post-quantum TLS
+    for Secure Client listed.
+    ([Cisco quantum-safe roadmap](https://www.cisco.com/c/dam/en_us/about/doing_business/trust-center/docs/quantum-safe-communications-roadmap.pdf))
+  - For igOS: Cisco is heading to IKEv2, which igOS already supports with
+    ML-KEM hybrid (§2.4). igOS IPsec also has a `ppk` option; whether it
+    interoperates with Secure Client's PPK is untested (Cisco documents it
+    only against ASA). Re-check around mid-2027.
 - **Recommendation:** not now; OpenVPN (§2.5) and IPsec with
-  `post-quantum prefer` cover post-quantum remote access. Do the msmtp rebuild if email is in scope;
+  `post-quantum prefer` cover post-quantum remote access, and no Cisco
+  client would benefit from a post-quantum ocserv yet. Do the msmtp rebuild if email is in scope;
   do ocserv when a customer needs it or a distro ships GnuTLS with ML-KEM.
 
 ## 4. FIPS mode
@@ -311,3 +336,4 @@ cat /proc/sys/crypto/fips_enabled
 | 2026-12-08 | Added the claim statement and the exposures table. Corrected: email (msmtp) and OpenConnect (ocserv) use GnuTLS 3.7.9, which has no ML-KEM. |
 | 2026-12-08 | GnuTLS (§3.4): ML-KEM needs GnuTLS ≥ 3.8.9 built with leancrypto (not Debian's); ocserv is GnuTLS-only; options and recommendation. |
 | 2026-12-08 | OpenVPN verified hybrid by default (§2.5); recommended over ocserv for post-quantum remote access. |
+| 2026-12-08 | Cisco post-quantum status for AnyConnect/Secure Client, ASA, FTD, IOS XE (§3.4): no post-quantum SSL VPN; IKEv2 only, roadmap June 2027. |
