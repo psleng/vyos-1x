@@ -37,8 +37,8 @@ impersonate or forge (a live attack), but recorded traffic is not at risk.
 | 4 | HTTPS GUI/API with older browsers | **Exposed** unless forced | Classic for browsers without `X25519MLKEM768` (before Chrome/Edge 131, Firefox 132, Safari 26) | `service https tls-groups X25519MLKEM768` (§2.3) |
 | 5 | Outbound TLS to servers without ML-KEM | **Exposed** | The server decides: e.g. `download.perle.com` (TLS 1.2 only, being fixed), customers' syslog, LDAP, HTTP config-load servers | Upgrade the servers; `system openssl tls-groups` post-quantum-only refuses them instead |
 | 6 | **Email** (`system email`, msmtp 1.8.23) | **Exposed** | msmtp uses GnuTLS 3.7.9 (bookworm), which has no ML-KEM; `system openssl tls-groups` doesn't apply | Rebuild msmtp against OpenSSL 3.5 (msmtp supports both), or a private GnuTLS (§3.4) |
-| 7 | **OpenConnect VPN server** (ocserv 1.1.6) | **Exposed** | ocserv is GnuTLS-only (no OpenSSL option) and GnuTLS 3.7.9 has no ML-KEM. A newer ocserv doesn't help. VPN clients need ML-KEM too | Private GnuTLS with leancrypto (§3.4); use IPsec with `post-quantum prefer` for post-quantum remote access meanwhile |
-| 8 | OpenVPN, SSTP (accel-ppp), Wi-Fi EAP (hostapd, wpa_supplicant) | **Exposed** unless both ends have OpenSSL 3.5+ and TLS 1.3 | OpenSSL-based, so hybrid by default when the peer supports it. They pick up `system openssl tls-groups` only when restarted (only nginx, the cloud agent and rsyslog are restarted automatically) | Restart the service or reboot after changing `system openssl tls-groups` |
+| 7 | **OpenConnect VPN server** (ocserv 1.1.6) | **Exposed** | ocserv is GnuTLS-only (no OpenSSL option) and GnuTLS 3.7.9 has no ML-KEM. A newer ocserv doesn't help. VPN clients need ML-KEM too | Use OpenVPN (§2.5) or IPsec with `post-quantum prefer` for post-quantum remote access; private GnuTLS with leancrypto if ocserv is needed (§3.4) |
+| 8 | OpenVPN, SSTP (accel-ppp), Wi-Fi EAP (hostapd, wpa_supplicant) with an older peer | **Exposed** unless both ends have OpenSSL 3.5+ and TLS 1.3 (OpenVPN verified hybrid, §2.5) | OpenSSL-based, so hybrid by default when the peer supports it. They pick up `system openssl tls-groups` only when restarted (only nginx, the cloud agent and rsyslog are restarted automatically) | Restart the service or reboot after changing `system openssl tls-groups` |
 | 9 | IPsec without `post-quantum` / `additional-key-exchange` | **Exposed** | Off by default; classic proposals only | Set `ike-group <x> post-quantum prefer` (§2.4) |
 | 10 | IPsec with `prefer` and a peer without RFC 9370 | **Exposed** | Falls back to classic (built-in Windows/iOS/Android clients, older firewalls) | `post-quantum require`; peer upgrade |
 | 11 | IPsec with IKEv1 | **Exposed** | IKEv1 has no additional key exchanges | Migrate to IKEv2 |
@@ -61,7 +61,8 @@ keys, the SIM-based cellular air interface.
 |---|---|---|---|
 | SSH server | `mlkem768x25519-sha256`, `mlkem768nistp256-sha256`, `sntrup761x25519-sha512` (+`@openssh.com`) | **on**: ML-KEM offered first | **Done**; CLI values added (§2.1) |
 | HTTPS (GUI, API) | `X25519MLKEM768` by default; `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, pure ML-KEM when configured | **on** (OpenSSL 3.5 defaults) | **Done**; can be forced with `service https tls-groups` (§2.3) |
-| Other TLS on system OpenSSL (cloud agent, syslog-TLS, OpenVPN, SSTP, Wi-Fi EAP) | same OpenSSL 3.5 groups | **on** when the peer supports it | **Done**; can be forced with `system openssl tls-groups` (§2.3) |
+| OpenVPN | `X25519MLKEM768` (TLS control channel) | **on** when the client has OpenSSL 3.5+ | **Done**, verified (§2.5) |
+| Other TLS on system OpenSSL (cloud agent, syslog-TLS, SSTP, Wi-Fi EAP) | same OpenSSL 3.5 groups | **on** when the peer supports it | **Done**; can be forced with `system openssl tls-groups` (§2.3) |
 | TLS on GnuTLS (email/msmtp, OpenConnect/ocserv) | none (GnuTLS 3.7.9) | — | **Exposed** (see the exposures table, rows 6-7) |
 | IPsec | Hybrid: classic + ML-KEM (`post-quantum prefer\|require`, `additional-key-exchange`); ML-KEM alone: `dh-group 33/34/35` | off (needs a matching peer) | **Done** (§2.4) |
 | WireGuard | none (protocol limit) | — | Pre-shared key only (§3.1) |
@@ -195,6 +196,25 @@ both ends must be configured. Off by default.
 - Tests: `src/tests/test_ipsec_post_quantum.py`; smoketest
   `test_site_to_site_post_quantum`.
 
+### 2.5 OpenVPN
+
+- OpenVPN 2.6.14 uses the system OpenSSL 3.5 and sets no TLS groups of its
+  own (only with `--tls-groups`, which igOS doesn't set), so the TLS control
+  channel offers `X25519MLKEM768` first. The data-channel keys are derived
+  from that TLS session, so they get the same protection.
+- Needs a client built with OpenSSL 3.5 or later and TLS 1.3; older clients
+  fall back to classic. To refuse them, set `system openssl tls-groups` to
+  post-quantum groups only, then restart the OpenVPN interfaces (they read
+  `openssl.cnf` only at start).
+- `shared-secret-key` (static key) mode has no key exchange: it is a
+  symmetric key, not exposed to quantum attacks if the key stays secret, but
+  deprecated by OpenVPN.
+- Verified on 10.10.50.165 (2026-12-08), two OpenVPN 2.6.14 instances over
+  loopback: with the server limited to `X25519MLKEM768`, a default client
+  connected and a client limited to `X25519` was refused (TLS handshake
+  failure). OpenVPN's log shows no "peer temporary key" for hybrid groups
+  (it prints only classic ones), so use this test, not the log, to confirm.
+
 ## 3. Planned / open
 
 ### 3.1 WireGuard
@@ -237,8 +257,8 @@ both ends must be configured. Off by default.
   - Clients matter as much: the OpenConnect client needs GnuTLS with ML-KEM
     or OpenSSL 3.5; support in Cisco Secure Client (AnyConnect) is
     unconfirmed. Server-side support alone gives users nothing.
-- **Recommendation:** not now; IPsec with `post-quantum prefer` covers
-  post-quantum remote access. Do the msmtp rebuild if email is in scope;
+- **Recommendation:** not now; OpenVPN (§2.5) and IPsec with
+  `post-quantum prefer` cover post-quantum remote access. Do the msmtp rebuild if email is in scope;
   do ocserv when a customer needs it or a distro ships GnuTLS with ML-KEM.
 
 ## 4. FIPS mode
@@ -290,3 +310,4 @@ cat /proc/sys/crypto/fips_enabled
 | 2026-12-08 | IPsec hybrid key exchange: `ike-group post-quantum prefer\|require` and `proposal additional-key-exchange` (§2.4). |
 | 2026-12-08 | Added the claim statement and the exposures table. Corrected: email (msmtp) and OpenConnect (ocserv) use GnuTLS 3.7.9, which has no ML-KEM. |
 | 2026-12-08 | GnuTLS (§3.4): ML-KEM needs GnuTLS ≥ 3.8.9 built with leancrypto (not Debian's); ocserv is GnuTLS-only; options and recommendation. |
+| 2026-12-08 | OpenVPN verified hybrid by default (§2.5); recommended over ocserv for post-quantum remote access. |
