@@ -484,6 +484,10 @@ def get_first_ike_dh_group(ike_group):
                 return 'dh-group' + proposal['dh_group']
     return 'dh-group2' # Fallback on dh-group2
 
+MLKEM_DH_GROUPS = ('33', '34', '35')
+# ML-KEM group appended by 'ike-group <x> post-quantum'
+POST_QUANTUM_KE = 'mlkem768'
+
 def _get_esp_ike_cipher(group_config, ike_group=None, esn=True):
     """Render strongSwan proposal strings.
 
@@ -532,6 +536,7 @@ def _get_esp_ike_cipher(group_config, ike_group=None, esn=True):
             # both encryption and hash need to be specified for a proposal
             if not {'encryption', 'hash'} <= set(proposal):
                 continue
+            post_quantum = proposal.get('dh_group') in MLKEM_DH_GROUPS
 
             tmp = '{encryption}-{hash}'.format(**proposal)
             if 'prf' in proposal:
@@ -544,14 +549,22 @@ def _get_esp_ike_cipher(group_config, ike_group=None, esn=True):
                     group = get_first_ike_dh_group(ike_group)
                 tmp += '-' + pfs_lut[group]
 
-            ciphers.append(tmp)
+            # RFC 9370 additional key exchanges (IKE only), e.g. -ke1_mlkem768
+            addke = proposal.get('additional_key_exchange', {})
+            for number in sorted(addke, key=int):
+                if 'dh_group' in addke[number]:
+                    dh_group = addke[number]['dh_group']
+                    tmp += f'-ke{number}_' + pfs_lut['dh-group' + dh_group]
+                    post_quantum |= dh_group in MLKEM_DH_GROUPS
+
+            ciphers.append((tmp, post_quantum))
     return ciphers
 
 
 @register_filter('get_esp_cipher')
 def get_esp_cipher(group_config, ike_group=None):
     """ESP/CHILD_SA proposals, where ESN transforms are meaningful."""
-    return _get_esp_ike_cipher(group_config, ike_group=ike_group, esn=True)
+    return [c for c, _ in _get_esp_ike_cipher(group_config, ike_group=ike_group, esn=True)]
 
 
 @register_filter('get_ike_cipher')
@@ -562,7 +575,18 @@ def get_ike_cipher(group_config):
     reject the malformed payload without replying at all (observed with
     Cisco FTD, T9254).
     """
-    return _get_esp_ike_cipher(group_config, esn=False)
+    ciphers = _get_esp_ike_cipher(group_config, esn=False)
+    mode = group_config.get('post_quantum')
+    if not mode:
+        return [c for c, _ in ciphers]
+
+    # 'post-quantum prefer|require': a hybrid copy of every classic proposal
+    # (classic key exchange + ML-KEM-768), in proposal order. 'prefer' keeps
+    # the classic proposals after the hybrid ones as fallback.
+    hybrid = [c if pq else f'{c}-ke1_{POST_QUANTUM_KE}' for c, pq in ciphers]
+    if mode == 'prefer':
+        hybrid += [c for c, pq in ciphers if not pq]
+    return list(dict.fromkeys(hybrid))
 
 @register_filter('get_uuid')
 def get_uuid(seed):

@@ -340,7 +340,10 @@ configd-inspect/test clean):**
     so the override disables `ml` too; strongSwan 5.9 has no such plugin and
     ignores the entry. ML-KEM is not in the validated provider (3.1.2), and the
     `dh-group 33-35` / `pfs dh-group33-35` values it backs are absent from the
-    approved allow-lists, so they are also rejected at commit. The on-target
+    approved allow-lists, so they are also rejected at commit. The hybrid
+    options `ike-group <x> post-quantum` and `proposal <n>
+    additional-key-exchange` are rejected under FIPS too (`reject_under_fips`,
+    so they also block turning FIPS on). The on-target
     "only the `openssl` plugin" check below was done on 5.9 and must be repeated on
     strongSwan 6 (`sudo swanctl --stats` lists loaded plugins; `ipsec statusall`
     needs the `stroke` plugin, which 6.0 no longer enables by default).

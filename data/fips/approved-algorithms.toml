@@ -116,6 +116,15 @@ path = ["vpn", "openconnect", "authentication", "radius"]
 label = "RADIUS (IPsec EAP)"
 path = ["vpn", "ipsec", "remote-access", "radius"]
 
+# ML-KEM is not in the validated module (OpenSSL FIPS provider 3.1.2).
+[[reject_under_fips]]
+label = "IPsec post-quantum key exchange (ike-group post-quantum)"
+path = ["vpn", "ipsec", "ike-group", "*", "post-quantum"]
+
+[[reject_under_fips]]
+label = "IPsec post-quantum key exchange (proposal additional-key-exchange)"
+path = ["vpn", "ipsec", "ike-group", "*", "proposal", "*", "additional-key-exchange"]
+
 [[reject_under_fips]]
 label = "RADIUS (wireless WPA-Enterprise)"
 path = ["interfaces", "wireless", "*", "security", "wpa", "radius"]

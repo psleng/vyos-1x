@@ -460,6 +460,25 @@
                 </properties>
                 <defaultValue>main</defaultValue>
               </leafNode>
+              <leafNode name="post-quantum">
+                <properties>
+                  <help>Hybrid post-quantum key exchange: add ML-KEM-768 to each proposal (IKEv2 only)</help>
+                  <completionHelp>
+                    <list>prefer require</list>
+                  </completionHelp>
+                  <valueHelp>
+                    <format>prefer</format>
+                    <description>Offer hybrid proposals first, keep the classic proposals as fallback</description>
+                  </valueHelp>
+                  <valueHelp>
+                    <format>require</format>
+                    <description>Offer and accept hybrid proposals only</description>
+                  </valueHelp>
+                  <constraint>
+                    <regex>(prefer|require)</regex>
+                  </constraint>
+                </properties>
+              </leafNode>
               <tagNode name="proposal">
                 <properties>
                   <help>IKE proposal</help>
@@ -581,6 +600,43 @@
                     </properties>
                     <defaultValue>2</defaultValue>
                   </leafNode>
+                  <tagNode name="additional-key-exchange">
+                    <properties>
+                      <help>Additional key exchange (RFC 9370, IKEv2 only)</help>
+                      <valueHelp>
+                        <format>u32:1-7</format>
+                        <description>Additional key exchange number</description>
+                      </valueHelp>
+                      <constraint>
+                        <validator name="numeric" argument="--range 1-7"/>
+                      </constraint>
+                    </properties>
+                    <children>
+                      <leafNode name="dh-group">
+                        <properties>
+                          <help>Key exchange method</help>
+                          <completionHelp>
+                            <list>33 34 35</list>
+                          </completionHelp>
+                          <valueHelp>
+                            <format>33</format>
+                            <description>ML-KEM-512 (mlkem512)</description>
+                          </valueHelp>
+                          <valueHelp>
+                            <format>34</format>
+                            <description>ML-KEM-768 (mlkem768)</description>
+                          </valueHelp>
+                          <valueHelp>
+                            <format>35</format>
+                            <description>ML-KEM-1024 (mlkem1024)</description>
+                          </valueHelp>
+                          <constraint>
+                            <regex>(33|34|35)</regex>
+                          </constraint>
+                        </properties>
+                      </leafNode>
+                    </children>
+                  </tagNode>
                   <leafNode name="prf">
                     <properties>
                       <help>Pseudo-Random Functions</help>

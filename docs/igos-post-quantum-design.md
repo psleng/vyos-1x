@@ -15,10 +15,10 @@ impersonate during a live connection, and clients largely can't use them yet.
 | SSH server | `mlkem768x25519-sha256`, `mlkem768nistp256-sha256`, `sntrup761x25519-sha512` (+`@openssh.com`) | **on**: ML-KEM offered first | **Done**; CLI values added (§2.1) |
 | HTTPS (GUI, API) | `X25519MLKEM768` by default; `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, pure ML-KEM when configured | **on** (OpenSSL 3.5 defaults) | **Done**; can be forced with `service https tls-groups` (§2.3) |
 | Other TLS on system OpenSSL (syslog-TLS, email, cloud agent) | same OpenSSL 3.5 groups | **on** when the peer supports it | **Done**; can be forced with `system openssl tls-groups` (§2.3) |
-| IPsec | ML-KEM alone: `dh-group 33/34/35` | off | **Partial**: hybrid planned (§3.1) |
-| WireGuard | none (protocol limit) | — | Pre-shared key only (§3.2) |
-| Certificates (`pki`) | ML-DSA in OpenSSL 3.5, not offered | — | Not planned yet (§3.3) |
-| RadSec (planned) | via TLS groups | — | Follows TLS (§3.4) |
+| IPsec | Hybrid: classic + ML-KEM (`post-quantum prefer\|require`, `additional-key-exchange`); ML-KEM alone: `dh-group 33/34/35` | off (needs a matching peer) | **Done** (§2.4) |
+| WireGuard | none (protocol limit) | — | Pre-shared key only (§3.1) |
+| Certificates (`pki`) | ML-DSA in OpenSSL 3.5, not offered | — | Not planned yet (§3.2) |
+| RadSec (planned) | via TLS groups | — | Follows TLS (§3.3) |
 | FIPS mode | **none**: all post-quantum algorithms refused | — | Blocked on a validated module (§4) |
 
 ## 2. Done
@@ -103,45 +103,67 @@ nothing changes (OpenSSL defaults).
 - Tests: `src/tests/test_tls_groups.py`; smoketests `test_tls_groups`
   (service https) and `test_openssl_tls_groups` (system option).
 
-## 3. Planned / open
+### 2.4 IPsec hybrid key exchange
 
-### 3.1 IPsec hybrid key exchange (next)
+IKEv2 additional key exchanges (RFC 9370, over IKE_INTERMEDIATE, RFC 9242):
+a classic ECDH / MODP exchange plus ML-KEM, and the keys depend on both.
+Unlike TLS there's no automatic mode: igOS writes every IKE proposal from
+the `ike-group`, and the responder only accepts proposals it has itself, so
+both ends must be configured. Off by default.
 
-- **Today:** `dh-group 33/34/35` use ML-KEM-512/768/1024 **alone** as the
-  key exchange (strongSwan 6.0.7, `ml` plugin). Few peers support that.
-- **Plan:** additional key exchanges (RFC 9370, with IKE_INTERMEDIATE,
-  RFC 9242): classic ECDH plus ML-KEM, keys depend on both. strongSwan
-  syntax e.g. `aes256gcm16-prfsha384-ecp384-ke1_mlkem768`.
-  - CLI (proposed): `vpn ipsec ike-group <x> proposal <n>
-    additional-key-exchange <1-7> dh-group <33|34|35>`, and the ESP PFS
-    equivalent so child SA rekeys stay hybrid.
-  - `verify()`: a base `dh-group` must be set; ML-KEM only as an additional
-    exchange; refused under FIPS.
-  - Opt-in per ike-group; recommended pattern is a hybrid proposal first and
-    a classic one as fallback (downgrades are caught by IKE authentication).
+- **Simple (`ike-group <x> post-quantum prefer|require`):** adds a hybrid
+  copy of each proposal (`-ke1_mlkem768`).
+  - `prefer`: hybrid copies first, the classic proposals after them as
+    fallback. A peer without RFC 9370 skips the hybrid proposals and gets
+    classic; a downgrade forced by an attacker is caught by IKE
+    authentication.
+  - `require`: hybrid copies only; classic-only peers are refused
+    (`NO_PROPOSAL_CHOSEN`).
+- **Advanced (`proposal <n> additional-key-exchange <1-7> dh-group
+  <33|34|35>`):** builds the hybrid proposal explicitly, e.g. ML-KEM-1024
+  for CNSA 2.0 or to match a vendor exactly (`ecp384-ke1_mlkem1024`).
+  `post-quantum` leaves such proposals as they are.
+- `verify()`: both need `key-exchange ikev2`; with `additional-key-exchange`
+  the proposal's own `dh-group` must be classic; refused under FIPS.
+- **ESP is unchanged:** every IKEv2 rekey (CHILD_SA and IKE_SA) mixes in
+  `SK_d` from the hybrid IKE SA (RFC 7296 §2.17, §2.18), so child SAs and
+  rekeys keep the post-quantum protection even with classic ESP PFS.
 - **Side effects:** peer must support RFC 9370 (strongSwan 6+, recent
   vendor firewall releases; not the built-in Windows / iOS / Android
-  clients); handshake grows by ~2.3 KB (IKE fragmentation, on by default,
-  covers it; test over cellular, MTU 1440); one extra round trip at setup;
-  no effect on data throughput or existing tunnels.
-- **Tests:** template unit tests, smoketest, live tunnel .165 ↔ another
-  strongSwan 6 endpoint, including over cellular.
+  clients, which fall back with `prefer`); the handshake grows by about
+  1.2 KB per direction for ML-KEM-768 (IKE fragmentation, on by default,
+  covers it); one extra round trip at setup; no effect on data throughput.
+- Verified on 10.10.50.165 (2026-12-08) against strongSwan 6.0.7 (built
+  with `ml`) behind NAT:
+  - `prefer` + hybrid peer → `ECP_384/KE1_ML_KEM_768`; traffic passed; IKE
+    rekey stayed hybrid; CHILD_SA rekey with ECP_384 PFS fine.
+  - `prefer` + classic-only peer → `ECP_384` (fallback).
+  - `require` + classic-only peer → `NO_PROPOSAL_CHOSEN`; + hybrid peer →
+    `KE1_ML_KEM_768`.
+  - `additional-key-exchange 1 dh-group 35` → `KE1_ML_KEM_1024`.
+  - Commit refused for IKEv1, for an ML-KEM base group with
+    `additional-key-exchange`, and for a non-ML-KEM additional group.
+  - Not yet tested over cellular.
+- Tests: `src/tests/test_ipsec_post_quantum.py`; smoketest
+  `test_site_to_site_post_quantum`.
 
-### 3.2 WireGuard
+## 3. Planned / open
+
+### 3.1 WireGuard
 
 - The protocol has no post-quantum key exchange. `peer <x> preshared-key`
   mixes a symmetric key into the handshake, which protects recorded traffic
   if the key is distributed securely (out of band). Document as the
   recommendation; nothing to build.
 
-### 3.3 Post-quantum certificates (ML-DSA)
+### 3.2 Post-quantum certificates (ML-DSA)
 
 - OpenSSL 3.5 supports ML-DSA (verified: 3 ML-DSA signature algorithms
   listed). `pki` generates only RSA / DSA / EC keys. Browsers and most
   clients don't accept ML-DSA certificates yet, and SSH has none. Revisit
   when clients do.
 
-### 3.4 RadSec
+### 3.3 RadSec
 
 - RadSec ([igos-radsec-design.md](igos-radsec-design.md)) runs over TLS
   through system OpenSSL, so it gets the hybrid groups automatically when
@@ -155,8 +177,8 @@ nothing changes (OpenSSL defaults).
     (`data/fips/approved-algorithms.toml`).
   - TLS: NIST curves and FFDHE only (FIPS policy `system openssl tls-groups`,
     written to `openssl.cnf`).
-  - IPsec: strongSwan's `ml` plugin disabled; `dh-group 33-35` refused at
-    commit.
+  - IPsec: strongSwan's `ml` plugin disabled; `dh-group 33-35`,
+    `post-quantum` and `additional-key-exchange` refused at commit.
 - **Path forward:** OpenSSL 3.5's FIPS provider includes ML-KEM (FIPS 203).
   Once a 3.5 module is validated, the natural FIPS choices are
   `SecP256r1MLKEM768` / `SecP384r1MLKEM1024` (TLS) and
@@ -179,6 +201,9 @@ echo | openssl s_client -connect 127.0.0.1:443 -tls1_3 2>/dev/null | grep -i "ne
 openssl list -kem-algorithms
 openssl list -tls-groups
 
+# IPsec: negotiated key exchange (look for KE1_ML_KEM_*)
+sudo swanctl --list-sas | grep -E "ECP|MODP|CURVE"
+
 # FIPS state (1 = all post-quantum off)
 cat /proc/sys/crypto/fips_enabled
 ```
@@ -190,3 +215,4 @@ cat /proc/sys/crypto/fips_enabled
 | 2026-12-08 | Tracker created. SSH CLI accepts the post-quantum key exchanges (vyos-1x `7997a3eae`). |
 | 2026-12-08 | Verified: SSH post-quantum-only enforcement works; PerleCLOUD connections are hybrid; `download.perle.com` is TLS 1.2 only; TLS cannot be forced without new CLI. |
 | 2026-12-08 | TLS group control: `service https tls-groups` and `system openssl tls-groups` (§2.3). Corrected: OpenSSL 3.5's default list has only `X25519MLKEM768` as post-quantum. |
+| 2026-12-08 | IPsec hybrid key exchange: `ike-group post-quantum prefer\|require` and `proposal additional-key-exchange` (§2.4). |

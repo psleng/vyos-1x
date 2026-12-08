@@ -44,6 +44,7 @@ from vyos.pki import wrap_certificate
 from vyos.pki import wrap_crl
 from vyos.pki import wrap_public_key
 from vyos.pki import wrap_private_key
+from vyos.template import MLKEM_DH_GROUPS
 from vyos.template import ip_from_cidr
 from vyos.template import is_ipv4
 from vyos.template import is_ipv6
@@ -277,6 +278,40 @@ def verify_pki_rsa(pki, rsa_conf):
 
     return True
 
+def uses_post_quantum(ike_config):
+    """True if the IKE group sets post-quantum or any additional-key-exchange."""
+    if 'post_quantum' in ike_config:
+        return True
+    return any('additional_key_exchange' in proposal
+               for proposal in ike_config.get('proposal', {}).values())
+
+
+def verify_post_quantum(ike_name, ike_config):
+    """RFC 9370 additional key exchanges exist in IKEv2 only, and add
+    ML-KEM to a classic initial key exchange (hybrid)."""
+    if not uses_post_quantum(ike_config):
+        return
+    if ike_config.get('key_exchange') != 'ikev2':
+        raise ConfigError(
+            f'IKE group "{ike_name}": post-quantum and additional-key-exchange '
+            'need "key-exchange ikev2"'
+        )
+    for proposal, proposal_config in ike_config.get('proposal', {}).items():
+        addke = proposal_config.get('additional_key_exchange', {})
+        for number, ke_config in addke.items():
+            if 'dh_group' not in ke_config:
+                raise ConfigError(
+                    f'IKE group "{ike_name}" proposal "{proposal}": '
+                    f'additional-key-exchange {number} needs a dh-group'
+                )
+        if addke and proposal_config.get('dh_group') in MLKEM_DH_GROUPS:
+            raise ConfigError(
+                f'IKE group "{ike_name}" proposal "{proposal}": with '
+                'additional-key-exchange, dh-group must be a classic group '
+                '(the ML-KEM part goes in additional-key-exchange)'
+            )
+
+
 def verify(ipsec):
     if not ipsec or 'deleted' in ipsec:
         return
@@ -358,6 +393,7 @@ def verify(ipsec):
                     'accept incoming deprecated IKEv1 connections. IKEv1 will be '
                     'removed in the future; please set key-exchange to IKEv2.'
                 )
+            verify_post_quantum(ike_name, ike_config)
             for proposal, proposal_config in ike_config.get('proposal', {}).items():
                 if 'encryption' in proposal_config and 'prf' not in proposal_config:
                     # list of hash algorithms that cannot be mapped to an equivalent PRF
@@ -378,6 +414,11 @@ def verify(ipsec):
             'dh_group': 'vpn ipsec ike-group proposal dh-group',
         }
         for name, ike_config in ipsec.get('ike_group', {}).items():
+            if uses_post_quantum(ike_config):
+                fips.reject_feature(
+                    f'IPsec post-quantum key exchange (IKE group "{name}")',
+                    'Remove post-quantum and additional-key-exchange, or disable FIPS.',
+                )
             for proposal, proposal_config in ike_config.get('proposal', {}).items():
                 messages = fips.reject_unapproved(proposal_config, ike_leaf_map)
                 if messages:
