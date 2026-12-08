@@ -692,7 +692,7 @@ def _raw_firmware_update(compatible: dict, interface: str) -> dict[str, object]:
     available = None if current is None else bool(
         latest is not None and version_key(latest) > version_key(current)
     )
-    release = compatible['releases'][latest] if available else None
+    release = compatible['releases'][latest] if available else {}
     return {
         'error': False,
         'interface': interface,
