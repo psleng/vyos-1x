@@ -53,6 +53,29 @@ class TestSystemOption(VyOSUnitTestSHIM.TestCase):
         self.cli_commit()
         self.assertFalse(os.path.exists('/lib/systemd/system/ctrl-alt-del.target'))
 
+    def test_openssl_tls_groups(self):
+        openssl_cnf = '/etc/ssl/openssl.cnf'
+        openssl_path = ['system', 'openssl']
+        fips_on = fips.fips_enabled()
+        # FIPS verify() only accepts the approved classical groups
+        groups = ['P-384', 'P-256'] if fips_on else ['X25519MLKEM768', 'P-256']
+
+        for group in groups:
+            self.cli_set(openssl_path + ['tls-groups', group])
+        self.cli_commit()
+
+        tmp = read_file(openssl_cnf)
+        self.assertIn('ssl_conf = ssl_sect', tmp)
+        self.assertIn(f'Groups = {":".join(groups)}', tmp)
+
+        self.cli_delete(openssl_path)
+        self.cli_commit()
+
+        tmp = read_file(openssl_cnf)
+        if not fips_on:
+            self.assertNotIn('ssl_conf = ssl_sect', tmp)
+        self.assertNotIn(f'Groups = {":".join(groups)}', tmp)
+
     def test_reboot_on_panic(self):
         panic_file = '/proc/sys/kernel/panic'
 

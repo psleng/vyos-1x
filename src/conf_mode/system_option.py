@@ -244,10 +244,26 @@ def get_config(config=None):
         set_dependents('ip_ipv6', conf)
         set_dependents('sysctl', conf)
 
+    # system openssl tls-groups: the openssl.cnf group list for every OpenSSL
+    # application that does not set its own. Services read openssl.cnf when
+    # they start, so a post-boot change restarts the ones that use it.
+    tls_groups = conf.return_values(['system', 'openssl', 'tls-groups'])
+    if tls_groups:
+        options['openssl_tls_groups'] = tls_groups
+    if is_node_changed(conf, ['system', 'openssl']) and boot_configuration_complete():
+        options['openssl_changed'] = {}
+
     return options
 
 
 def verify(options):
+    if 'fips' in options and 'openssl_tls_groups' in options:
+        messages = fips.reject_unapproved(
+            {'tls_groups': options['openssl_tls_groups']},
+            {'tls_groups': 'system openssl tls-groups'})
+        if messages:
+            raise ConfigError('\n'.join(messages))
+
     if 'fips' in options:
         if arch is None:
             raise ConfigError(
@@ -403,11 +419,15 @@ def generate(options):
     # system_default), so OpenSSL apps don't negotiate X25519/X448 by default.
     if 'fips' in options:
         options['fips_tls'] = {
-            'groups': ':'.join(fips.default('system openssl tls groups')),
+            'groups': ':'.join(options.get('openssl_tls_groups')
+                               or fips.default('system openssl tls-groups')),
             'tls_min_protocol': fips.default('system openssl tls min-protocol')[0],
             'dtls_min_protocol': fips.default('system openssl dtls min-protocol')[0],
             'cipher_string': fips.default('system openssl tls cipher-string')[0],
         }
+
+    elif 'openssl_tls_groups' in options:
+        options['tls_groups'] = ':'.join(options['openssl_tls_groups'])
 
     render(openssl_config, 'openssl/openssl.cnf.j2', options)
 
@@ -680,6 +700,13 @@ def apply(options):
         cmd('systemctl stop tuned.service')
 
     call_dependents()
+
+    # Long-running OpenSSL users read openssl.cnf only when they start (an
+    # nginx reload is not enough), so restart them; try-restart leaves stopped
+    # services stopped.
+    if 'openssl_changed' in options:
+        for service in ('nginx.service', 'igos-cloud-proxy.service', 'rsyslog.service'):
+            run(f'systemctl try-restart {service}')
 
     # Keyboard layout - there will be always the default key inside the dict
     # but we check for key existence anyway

@@ -13,12 +13,12 @@ impersonate during a live connection, and clients largely can't use them yet.
 | Feature | Post-quantum key exchange | Default (non-FIPS) | Status |
 |---|---|---|---|
 | SSH server | `mlkem768x25519-sha256`, `mlkem768nistp256-sha256`, `sntrup761x25519-sha512` (+`@openssh.com`) | **on**: ML-KEM offered first | **Done**; CLI values added (§2.1) |
-| HTTPS (GUI, API) | `X25519MLKEM768` (+ `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`) | **on** (OpenSSL 3.5 defaults) | **Done**; can't be forced yet (§3.2) |
-| Other TLS on system OpenSSL (syslog-TLS, email, cloud agent) | same OpenSSL 3.5 groups | **on** when the peer supports it | **Done** (§2.2) |
+| HTTPS (GUI, API) | `X25519MLKEM768` by default; `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, pure ML-KEM when configured | **on** (OpenSSL 3.5 defaults) | **Done**; can be forced with `service https tls-groups` (§2.3) |
+| Other TLS on system OpenSSL (syslog-TLS, email, cloud agent) | same OpenSSL 3.5 groups | **on** when the peer supports it | **Done**; can be forced with `system openssl tls-groups` (§2.3) |
 | IPsec | ML-KEM alone: `dh-group 33/34/35` | off | **Partial**: hybrid planned (§3.1) |
-| WireGuard | none (protocol limit) | — | Pre-shared key only (§3.3) |
-| Certificates (`pki`) | ML-DSA in OpenSSL 3.5, not offered | — | Not planned yet (§3.4) |
-| RadSec (planned) | via TLS groups | — | Follows TLS (§3.5) |
+| WireGuard | none (protocol limit) | — | Pre-shared key only (§3.2) |
+| Certificates (`pki`) | ML-DSA in OpenSSL 3.5, not offered | — | Not planned yet (§3.3) |
+| RadSec (planned) | via TLS groups | — | Follows TLS (§3.4) |
 | FIPS mode | **none**: all post-quantum algorithms refused | — | Blocked on a validated module (§4) |
 
 ## 2. Done
@@ -52,8 +52,10 @@ impersonate during a live connection, and clients largely can't use them yet.
 ### 2.2 TLS (OpenSSL 3.5.7)
 
 - igOS's OpenSSL 3.5 includes ML-KEM and the hybrid TLS groups. Services
-  that don't set their own groups use the OpenSSL defaults, which include
-  `X25519MLKEM768`, `SecP256r1MLKEM768` and `SecP384r1MLKEM1024`.
+  that don't set their own groups use the OpenSSL defaults. The only
+  post-quantum group in that default list is `X25519MLKEM768`, offered
+  first. `SecP256r1MLKEM768`, `SecP384r1MLKEM1024` and pure
+  `MLKEM512/768/1024` are supported but refused unless configured (§2.3).
 - Current Chrome, Edge and Firefox offer `X25519MLKEM768`, so GUI sessions
   are already hybrid.
 - Verified on 10.10.50.165: `openssl s_client -connect 127.0.0.1:443
@@ -62,11 +64,44 @@ impersonate during a live connection, and clients largely can't use them yet.
   the system OpenSSL defaults, and both `devices.perleapps.com` and
   `devices.sandbox.perledev.com` negotiate `X25519MLKEM768` (verified from
   .165, 2026-12-08).
-- **Cannot be forced today:** outside FIPS, `openssl.cnf` sets no group list
-  and nginx sets none, so services offer hybrid first but still accept
-  classical groups. There is no CLI to require post-quantum only (§3.2).
-- **Not every server can do it:** `download.perle.com` (update checks, image
-  downloads) speaks only TLS 1.2, which has no post-quantum groups.
+- Left unset, services offer hybrid first but still accept classical
+  groups. To require post-quantum, see §2.3.
+- **Not every server can do it yet:** `download.perle.com` (update checks,
+  image downloads) speaks only TLS 1.2, which has no post-quantum groups.
+  Being fixed on the server side; igOS gives no warning for it.
+
+### 2.3 TLS group control
+
+Two optional settings, both multi-value, order = preference. Left unset,
+nothing changes (OpenSSL defaults).
+
+- `service https tls-groups <group>`: GUI / API only (nginx
+  `ssl_ecdh_curve`). Unset, nginx follows the system list.
+- `system openssl tls-groups <group>`: system-wide (`Groups` in
+  `/etc/ssl/openssl.cnf`), for every service on the system OpenSSL that
+  doesn't set its own list, including the cloud agent, syslog-TLS and the
+  GUI. On change, `system_option.py` restarts nginx, the cloud agent and
+  rsyslog (`try-restart`; OpenSSL reads `openssl.cnf` only at process start).
+- Values: `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`,
+  `MLKEM512`, `MLKEM768`, `MLKEM1024`, `X25519`, `X448`, `P-256`, `P-384`,
+  `P-521`, `ffdhe2048`…`ffdhe8192`.
+- **Post-quantum only:** set only post-quantum groups. Clients (and, for
+  the system list, servers) that can't do them are refused: browsers older
+  than late 2024, and any outbound peer without ML-KEM. igOS gives no
+  warning; it's the operator's choice. A safer system-wide choice keeps a
+  classical fallback, e.g. `X25519MLKEM768` then `P-256`.
+- Under FIPS, both settings accept only approved groups (NIST curves,
+  FFDHE; `data/fips/approved-algorithms.toml`). With `system openssl
+  tls-groups` unset, FIPS uses the policy default list.
+- Verified on 10.10.50.165 (2026-12-08):
+  - `service https tls-groups SecP256r1MLKEM768`: only that group accepted,
+    `X25519MLKEM768`, `X25519` and `P-256` refused.
+  - `system openssl tls-groups X25519MLKEM768 P-256`: nginx restarted and
+    refused `X25519`/`X448`; the cloud agent restarted and negotiated
+    `X25519MLKEM768` with PerleCLOUD. With just `X25519MLKEM768`, `P-256`
+    was refused too. Deleting the node restored the defaults.
+- Tests: `src/tests/test_tls_groups.py`; smoketests `test_tls_groups`
+  (service https) and `test_openssl_tls_groups` (system option).
 
 ## 3. Planned / open
 
@@ -92,41 +127,25 @@ impersonate during a live connection, and clients largely can't use them yet.
 - **Tests:** template unit tests, smoketest, live tunnel .165 ↔ another
   strongSwan 6 endpoint, including over cellular.
 
-### 3.2 TLS group control (non-FIPS)
-
-- The system-wide TLS group list is set only under FIPS, from the FIPS
-  policy (`system openssl tls groups` in `data/fips/approved-algorithms.toml`,
-  written to `openssl.cnf` by `system_option.py`); there is no CLI for it.
-- To let customers require post-quantum TLS, add the setting per service
-  rather than only globally:
-  - `service https tls-groups` (nginx `ssl_ecdh_curve`): GUI / API only;
-    browsers older than late 2024 would then be refused.
-  - a non-FIPS system-wide list (`openssl.cnf`) for everything else,
-    including the cloud agent.
-- A system-wide post-quantum-only list would break connections to servers
-  that can't do it: today `download.perle.com` (TLS 1.2 only), and
-  potentially customers' syslog, SMTP and RADIUS servers. So per-service
-  settings, or a global list that keeps a classical fallback.
-
-### 3.3 WireGuard
+### 3.2 WireGuard
 
 - The protocol has no post-quantum key exchange. `peer <x> preshared-key`
   mixes a symmetric key into the handshake, which protects recorded traffic
   if the key is distributed securely (out of band). Document as the
   recommendation; nothing to build.
 
-### 3.4 Post-quantum certificates (ML-DSA)
+### 3.3 Post-quantum certificates (ML-DSA)
 
 - OpenSSL 3.5 supports ML-DSA (verified: 3 ML-DSA signature algorithms
   listed). `pki` generates only RSA / DSA / EC keys. Browsers and most
   clients don't accept ML-DSA certificates yet, and SSH has none. Revisit
   when clients do.
 
-### 3.5 RadSec
+### 3.4 RadSec
 
 - RadSec ([igos-radsec-design.md](igos-radsec-design.md)) runs over TLS
   through system OpenSSL, so it gets the hybrid groups automatically when
-  the RADIUS server supports them.
+  the RADIUS server supports them, and follows `system openssl tls-groups`.
 
 ## 4. FIPS mode
 
@@ -134,7 +153,7 @@ impersonate during a live connection, and clients largely can't use them yet.
   (OpenSSL FIPS provider 3.1.2) has no ML-KEM.
   - SSH: key exchange limited to ECDH (NIST curves) and DH groups 14/16/18
     (`data/fips/approved-algorithms.toml`).
-  - TLS: NIST curves and FFDHE only (FIPS policy `system openssl tls groups`,
+  - TLS: NIST curves and FFDHE only (FIPS policy `system openssl tls-groups`,
     written to `openssl.cnf`).
   - IPsec: strongSwan's `ml` plugin disabled; `dh-group 33-35` refused at
     commit.
@@ -170,3 +189,4 @@ cat /proc/sys/crypto/fips_enabled
 |---|---|
 | 2026-12-08 | Tracker created. SSH CLI accepts the post-quantum key exchanges (vyos-1x `7997a3eae`). |
 | 2026-12-08 | Verified: SSH post-quantum-only enforcement works; PerleCLOUD connections are hybrid; `download.perle.com` is TLS 1.2 only; TLS cannot be forced without new CLI. |
+| 2026-12-08 | TLS group control: `service https tls-groups` and `system openssl tls-groups` (§2.3). Corrected: OpenSSL 3.5's default list has only `X25519MLKEM768` as post-quantum. |

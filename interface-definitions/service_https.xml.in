@@ -213,6 +213,7 @@
               <multi/>
             </properties>
           </leafNode>
+          #include <include/tls-groups.xml.i>
           #include <include/interface/vrf.xml.i>
         </children>
       </node>

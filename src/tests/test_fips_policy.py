@@ -59,6 +59,10 @@ GRAMMAR_SOURCES = {
         'interface-definitions/service_https.xml.in', 'cipher-suite'),
     'service https cipher-suite-tls13': (
         'interface-definitions/service_https.xml.in', 'cipher-suite-tls13'),
+    'service https tls-groups': (
+        'interface-definitions/include/tls-groups.xml.i', 'tls-groups'),
+    'system openssl tls-groups': (
+        'interface-definitions/include/tls-groups.xml.i', 'tls-groups'),
     'interfaces wireless security wpa cipher': (
         'interface-definitions/interfaces_wireless.xml.in', 'cipher'),
     'interfaces wireless security wpa group-cipher': (

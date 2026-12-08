@@ -363,7 +363,9 @@ default = ["TLSv1.2"]
 
 # ---------------------------------------------------------------------------
 # System-wide OpenSSL TLS defaults (openssl.cnf ssl_conf -> system_default),
-# rendered by system_option.py under FIPS. EMIT-ONLY (no CLI leaf). Applies to
+# rendered by system_option.py. "system openssl tls-groups" is a CLI leaf (any
+# build; under FIPS only approved groups, and this default when unset); the
+# other system openssl leaves are EMIT-ONLY (FIPS, no CLI leaf). Applies to
 # every OpenSSL application that does not set its own groups/versions (nginx,
 # syslog-TLS, email, OpenVPN TLS, serial IOLAN daemons, ...). The FIPS provider
 # still implements X25519/X448 (not approved for key establishment), and
@@ -371,10 +373,15 @@ default = ["TLSv1.2"]
 # nginx negotiated X25519 before this. Mirrors RHEL's FIPS crypto-policy:
 # NIST P-curves + RFC 7919 FFDHE (SP 800-56A safe-prime groups).
 # ---------------------------------------------------------------------------
-[leaf."system openssl tls groups"]
+[leaf."system openssl tls-groups"]
 approved = ["P-256", "P-384", "P-521", "ffdhe2048", "ffdhe3072", "ffdhe4096",
             "ffdhe6144", "ffdhe8192"]
 default = ["P-256", "P-384", "P-521", "ffdhe2048", "ffdhe3072", "ffdhe4096"]
+
+# nginx (GUI / HTTP API) groups. Unset, nginx follows the system list above.
+[leaf."service https tls-groups"]
+approved = ["P-256", "P-384", "P-521", "ffdhe2048", "ffdhe3072", "ffdhe4096",
+            "ffdhe6144", "ffdhe8192"]
 
 [leaf."system openssl tls min-protocol"]
 approved = ["TLSv1.2", "TLSv1.3"]
