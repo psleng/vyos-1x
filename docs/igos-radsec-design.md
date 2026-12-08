@@ -173,7 +173,11 @@ set system radsec dynamic-authorization listen-address <ip>    # on the VPN
 set system radsec dynamic-authorization port <1-65535>         # default 2083
 ```
 
-- `radsecproxy` also accepts TLS from that server, verified with the same
+- **Optional, off by default.** Without `dynamic-authorization` the router
+  opens no listening port for RadSec at all (outbound connections only);
+  that server simply cannot send CoA / Disconnect. It is set per server, so
+  one server can use it while another doesn't.
+- With it, `radsecproxy` also accepts TLS from that server, verified with the same
   `ca-certificate` and `server-name`, and passes each CoA / Disconnect to
   the local listener of the consumer it belongs to (accel-ppp, hostapd).
 - Listens only on `listen-address` (the VPN side) or in the configured VRF;
