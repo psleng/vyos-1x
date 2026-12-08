@@ -1913,6 +1913,9 @@ in FIPS mode; a discrete certed TPM re-enables it (cite its cert alongside
 hard-coded disable. *Decision: per-SKU hardware choice.*
 
 ### 8.8 RADIUS / TACACS+ and RadSec (§4.1)
+The RadSec design for both builds (CLI, `radsecproxy` layout, phasing) is in
+[igos-radsec-design.md](igos-radsec-design.md).
+
 Classic RADIUS and TACACS+ are MD5-based and non-approvable; the tree has **no
 RadSec** today (all RADIUS is classic UDP via `pam_radius_auth` / accel-ppp).
 Decisions: (a) confirm the FIPS-mode auth posture is **SAML-only for admin login**
