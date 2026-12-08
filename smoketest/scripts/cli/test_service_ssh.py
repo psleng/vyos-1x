@@ -401,6 +401,21 @@ class TestServiceSSH(VyOSUnitTestSHIM.TestCase):
         for line in ssh_lines:
             self.assertIn(line, tmp_sshd_conf)
 
+    def test_ssh_post_quantum_kex(self):
+        # ML-KEM and Streamlined NTRU Prime hybrids (OpenSSH 10.x)
+        kexes = [
+            'mlkem768x25519-sha256',
+            'mlkem768nistp256-sha256',
+            'sntrup761x25519-sha512',
+            'curve25519-sha256',
+        ]
+        for kex in kexes:
+            self.cli_set(base_path + ['key-exchange', kex])
+        self.cli_commit()
+
+        self.assertIn('KexAlgorithms ' + ','.join(kexes), read_file(SSHD_CONF))
+        self.assertTrue(process_named_running(PROCESS_NAME))
+
     def test_ssh_pubkey_accepted_algorithm(self):
         algs = [
             'ssh-ed25519',
