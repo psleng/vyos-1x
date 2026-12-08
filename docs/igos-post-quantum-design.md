@@ -8,13 +8,61 @@ Scope: **key exchange** first (it protects recorded traffic). Post-quantum
 **signatures** (who is who) matter only once a quantum computer can
 impersonate during a live connection, and clients largely can't use them yet.
 
+## Claim
+
+> igOS supports hybrid post-quantum key exchange (ML-KEM, NIST FIPS 203) for
+> SSH, HTTPS/TLS and IPsec IKEv2, protecting traffic against "harvest now,
+> decrypt later" attacks. Post-quantum-only operation can be enforced per
+> service. Not available in FIPS mode.
+
+- Covers **key exchange** (confidentiality of recorded traffic). It does not
+  cover **signatures** (certificates, host keys, firmware signing), so don't
+  say "quantum-safe" or "quantum-proof" without qualification.
+- The protection applies only when the other end also supports it, unless
+  post-quantum-only is enforced (then non-supporting peers are refused).
+- Applies to images that include vyos-1x `744389b22` (TLS groups) and
+  `93fb0a2dc` (IPsec); SSH since `7997a3eae`.
+
+### Where the claim does not hold
+
+**Exposed** means traffic recorded today could be decrypted later by a
+quantum computer. **Not post-quantum** means a future quantum attacker could
+impersonate or forge (a live attack), but recorded traffic is not at risk.
+
+| # | Area | Exposure | Why | Mitigation / plan |
+|---|---|---|---|---|
+| 1 | **FIPS mode** | **Exposed**: every service | The validated module (OpenSSL FIPS provider 3.1.2) has no ML-KEM, so all post-quantum algorithms are refused | Wait for a validated OpenSSL 3.5 module (§4) |
+| 2 | Images without these changes | **Exposed**: TLS can't be forced, no IPsec hybrid | Feature not in the build | Ship a build with the commits above |
+| 3 | SSH with older clients | **Exposed** unless post-quantum-only is forced | Falls back to classic for OpenSSH < 8.5 and clients without ML-KEM or sntrup761 (e.g. older PuTTY) | `service ssh key-exchange` with only the post-quantum methods (§2.1); old clients are then refused |
+| 4 | HTTPS GUI/API with older browsers | **Exposed** unless forced | Classic for browsers without `X25519MLKEM768` (before Chrome/Edge 131, Firefox 132, Safari 26) | `service https tls-groups X25519MLKEM768` (§2.3) |
+| 5 | Outbound TLS to servers without ML-KEM | **Exposed** | The server decides: e.g. `download.perle.com` (TLS 1.2 only, being fixed), customers' syslog, LDAP, HTTP config-load servers | Upgrade the servers; `system openssl tls-groups` post-quantum-only refuses them instead |
+| 6 | **Email** (`system email`, msmtp) | **Exposed** | msmtp uses GnuTLS 3.7.9 (bookworm), which has no ML-KEM; `system openssl tls-groups` doesn't apply | GnuTLS ≥ 3.8.9 or rebuild msmtp against OpenSSL |
+| 7 | **OpenConnect VPN server** (ocserv) | **Exposed** | ocserv uses GnuTLS 3.7.9, no ML-KEM | Same as 6; use IPsec with `post-quantum` meanwhile |
+| 8 | OpenVPN, SSTP (accel-ppp), Wi-Fi EAP (hostapd, wpa_supplicant) | **Exposed** unless both ends have OpenSSL 3.5+ and TLS 1.3 | OpenSSL-based, so hybrid by default when the peer supports it. They pick up `system openssl tls-groups` only when restarted (only nginx, the cloud agent and rsyslog are restarted automatically) | Restart the service or reboot after changing `system openssl tls-groups` |
+| 9 | IPsec without `post-quantum` / `additional-key-exchange` | **Exposed** | Off by default; classic proposals only | Set `ike-group <x> post-quantum prefer` (§2.4) |
+| 10 | IPsec with `prefer` and a peer without RFC 9370 | **Exposed** | Falls back to classic (built-in Windows/iOS/Android clients, older firewalls) | `post-quantum require`; peer upgrade |
+| 11 | IPsec with IKEv1 | **Exposed** | IKEv1 has no additional key exchanges | Migrate to IKEv2 |
+| 12 | **WireGuard** | **Exposed** without `preshared-key` | The protocol has no post-quantum key exchange | `peer <x> preshared-key`, distributed out of band (§3.1) |
+| 13 | RadSec / RADIUS | **Exposed** | RadSec not implemented yet; classic RADIUS has no key exchange at all (MD5 shared secret) | RadSec over TLS (§3.3) |
+| 14 | Unencrypted protocols (GRE, L2TP, VXLAN without IPsec, SNMPv1/v2c, syslog UDP, plain RADIUS) | **Exposed** (readable today) | No encryption at all; not a quantum issue | Run over IPsec with `post-quantum` |
+| 15 | Wi-Fi WPA2-PSK / WPA3-SAE | **Exposed** to offline password guessing | SAE is elliptic-curve based; WPA2-PSK is already vulnerable to offline guessing classically. No post-quantum option in the Wi-Fi standards | Strong passphrases; sensitive traffic over IPsec |
+| 16 | Certificates, SSH host keys, IKE/TLS authentication | **Not post-quantum** | RSA / ECDSA / Ed25519 only; no ML-DSA in `pki` and few clients accept it | Revisit when clients support ML-DSA (§3.2) |
+| 17 | Secure boot, kernel and image signatures (TI HS-SE chain, minisign `perle.minisign.pub`) | **Not post-quantum** | Classical signatures; a future quantum attacker could forge firmware. Matters for long-lived units | Plan ML-DSA / SLH-DSA (FIPS 204/205) firmware signing |
+| 18 | Peers and management outside the unit (PerleCLOUD back end, users' browsers to PerleCLOUD) | Out of scope | Not igOS | PerleCLOUD's own TLS configuration |
+
+Symmetric-only mechanisms are **not** exposed when the keys are strong
+(256-bit keys stay strong against quantum search): WireGuard and Wi-Fi with
+long random keys, SNMPv3 and routing-protocol authentication with strong
+keys, the SIM-based cellular air interface.
+
 ## 1. Status at a glance
 
 | Feature | Post-quantum key exchange | Default (non-FIPS) | Status |
 |---|---|---|---|
 | SSH server | `mlkem768x25519-sha256`, `mlkem768nistp256-sha256`, `sntrup761x25519-sha512` (+`@openssh.com`) | **on**: ML-KEM offered first | **Done**; CLI values added (§2.1) |
 | HTTPS (GUI, API) | `X25519MLKEM768` by default; `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`, pure ML-KEM when configured | **on** (OpenSSL 3.5 defaults) | **Done**; can be forced with `service https tls-groups` (§2.3) |
-| Other TLS on system OpenSSL (syslog-TLS, email, cloud agent) | same OpenSSL 3.5 groups | **on** when the peer supports it | **Done**; can be forced with `system openssl tls-groups` (§2.3) |
+| Other TLS on system OpenSSL (cloud agent, syslog-TLS, OpenVPN, SSTP, Wi-Fi EAP) | same OpenSSL 3.5 groups | **on** when the peer supports it | **Done**; can be forced with `system openssl tls-groups` (§2.3) |
+| TLS on GnuTLS (email/msmtp, OpenConnect/ocserv) | none (GnuTLS 3.7.9) | — | **Exposed** (see the exposures table, rows 6-7) |
 | IPsec | Hybrid: classic + ML-KEM (`post-quantum prefer\|require`, `additional-key-exchange`); ML-KEM alone: `dh-group 33/34/35` | off (needs a matching peer) | **Done** (§2.4) |
 | WireGuard | none (protocol limit) | — | Pre-shared key only (§3.1) |
 | Certificates (`pki`) | ML-DSA in OpenSSL 3.5, not offered | — | Not planned yet (§3.2) |
@@ -216,3 +264,4 @@ cat /proc/sys/crypto/fips_enabled
 | 2026-12-08 | Verified: SSH post-quantum-only enforcement works; PerleCLOUD connections are hybrid; `download.perle.com` is TLS 1.2 only; TLS cannot be forced without new CLI. |
 | 2026-12-08 | TLS group control: `service https tls-groups` and `system openssl tls-groups` (§2.3). Corrected: OpenSSL 3.5's default list has only `X25519MLKEM768` as post-quantum. |
 | 2026-12-08 | IPsec hybrid key exchange: `ike-group post-quantum prefer\|require` and `proposal additional-key-exchange` (§2.4). |
+| 2026-12-08 | Added the claim statement and the exposures table. Corrected: email (msmtp) and OpenConnect (ocserv) use GnuTLS 3.7.9, which has no ML-KEM. |
