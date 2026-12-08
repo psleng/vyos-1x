@@ -36,8 +36,8 @@ impersonate or forge (a live attack), but recorded traffic is not at risk.
 | 3 | SSH with older clients | **Exposed** unless post-quantum-only is forced | Falls back to classic for OpenSSH < 8.5 and clients without ML-KEM or sntrup761 (e.g. older PuTTY) | `service ssh key-exchange` with only the post-quantum methods (§2.1); old clients are then refused |
 | 4 | HTTPS GUI/API with older browsers | **Exposed** unless forced | Classic for browsers without `X25519MLKEM768` (before Chrome/Edge 131, Firefox 132, Safari 26) | `service https tls-groups X25519MLKEM768` (§2.3) |
 | 5 | Outbound TLS to servers without ML-KEM | **Exposed** | The server decides: e.g. `download.perle.com` (TLS 1.2 only, being fixed), customers' syslog, LDAP, HTTP config-load servers | Upgrade the servers; `system openssl tls-groups` post-quantum-only refuses them instead |
-| 6 | **Email** (`system email`, msmtp) | **Exposed** | msmtp uses GnuTLS 3.7.9 (bookworm), which has no ML-KEM; `system openssl tls-groups` doesn't apply | GnuTLS ≥ 3.8.9 or rebuild msmtp against OpenSSL |
-| 7 | **OpenConnect VPN server** (ocserv) | **Exposed** | ocserv uses GnuTLS 3.7.9, no ML-KEM | Same as 6; use IPsec with `post-quantum` meanwhile |
+| 6 | **Email** (`system email`, msmtp 1.8.23) | **Exposed** | msmtp uses GnuTLS 3.7.9 (bookworm), which has no ML-KEM; `system openssl tls-groups` doesn't apply | Rebuild msmtp against OpenSSL 3.5 (msmtp supports both), or a private GnuTLS (§3.4) |
+| 7 | **OpenConnect VPN server** (ocserv 1.1.6) | **Exposed** | ocserv is GnuTLS-only (no OpenSSL option) and GnuTLS 3.7.9 has no ML-KEM. A newer ocserv doesn't help. VPN clients need ML-KEM too | Private GnuTLS with leancrypto (§3.4); use IPsec with `post-quantum prefer` for post-quantum remote access meanwhile |
 | 8 | OpenVPN, SSTP (accel-ppp), Wi-Fi EAP (hostapd, wpa_supplicant) | **Exposed** unless both ends have OpenSSL 3.5+ and TLS 1.3 | OpenSSL-based, so hybrid by default when the peer supports it. They pick up `system openssl tls-groups` only when restarted (only nginx, the cloud agent and rsyslog are restarted automatically) | Restart the service or reboot after changing `system openssl tls-groups` |
 | 9 | IPsec without `post-quantum` / `additional-key-exchange` | **Exposed** | Off by default; classic proposals only | Set `ike-group <x> post-quantum prefer` (§2.4) |
 | 10 | IPsec with `prefer` and a peer without RFC 9370 | **Exposed** | Falls back to classic (built-in Windows/iOS/Android clients, older firewalls) | `post-quantum require`; peer upgrade |
@@ -217,6 +217,30 @@ both ends must be configured. Off by default.
   through system OpenSSL, so it gets the hybrid groups automatically when
   the RADIUS server supports them, and follows `system openssl tls-groups`.
 
+### 3.4 GnuTLS (ocserv, msmtp)
+
+- ocserv (OpenConnect VPN server) works only with GnuTLS; msmtp (email)
+  can use GnuTLS or OpenSSL, and Debian builds it with GnuTLS. Both use the
+  system GnuTLS 3.7.9, which has no ML-KEM.
+- GnuTLS added the hybrid groups (`X25519MLKEM768`, `SecP256r1MLKEM768`)
+  in 3.8.9, and **only when built with `leancrypto`**. Debian trixie's
+  GnuTLS 3.8.9 is not (checked 2026-12-08: no ML-KEM groups in
+  `gnutls-cli --list`), so moving to Debian 13 doesn't fix this.
+- **Options:**
+  - msmtp: rebuild against OpenSSL 3.5; it then gets the system
+    groups and follows `system openssl tls-groups`. Small change.
+  - ocserv: package GnuTLS ≥ 3.8.9 with leancrypto as a private copy
+    (used only by ocserv, and msmtp if not moved to OpenSSL), not a
+    replacement for the system `libgnutls30`, which curl, apt and others use.
+    Then rebuild ocserv against it; possibly add the groups to ocserv's TLS
+    priority string. About a day of packaging plus testing.
+  - Clients matter as much: the OpenConnect client needs GnuTLS with ML-KEM
+    or OpenSSL 3.5; support in Cisco Secure Client (AnyConnect) is
+    unconfirmed. Server-side support alone gives users nothing.
+- **Recommendation:** not now; IPsec with `post-quantum prefer` covers
+  post-quantum remote access. Do the msmtp rebuild if email is in scope;
+  do ocserv when a customer needs it or a distro ships GnuTLS with ML-KEM.
+
 ## 4. FIPS mode
 
 - Every post-quantum algorithm is off under FIPS: the validated module
@@ -265,3 +289,4 @@ cat /proc/sys/crypto/fips_enabled
 | 2026-12-08 | TLS group control: `service https tls-groups` and `system openssl tls-groups` (§2.3). Corrected: OpenSSL 3.5's default list has only `X25519MLKEM768` as post-quantum. |
 | 2026-12-08 | IPsec hybrid key exchange: `ike-group post-quantum prefer\|require` and `proposal additional-key-exchange` (§2.4). |
 | 2026-12-08 | Added the claim statement and the exposures table. Corrected: email (msmtp) and OpenConnect (ocserv) use GnuTLS 3.7.9, which has no ML-KEM. |
+| 2026-12-08 | GnuTLS (§3.4): ML-KEM needs GnuTLS ≥ 3.8.9 built with leancrypto (not Debian's); ocserv is GnuTLS-only; options and recommendation. |
