@@ -104,11 +104,7 @@ def generate_sms(raw: bool, interface: str, number: str, message: str):
     return f"SMS sent to {number} (message id: {result.get('message_id', '?')})"
 
 
-def show_sms(raw: bool, interface: str):
-    """List all SMS messages.
-
-    CLI: show interfaces wwan <wwan0> sms
-    """
+def _get_sms(interface: str) -> list:
     _check_interface(interface)
     if_num = _get_interface_number(interface)
     try:
@@ -118,9 +114,15 @@ def show_sms(raw: bool, interface: str):
         raise vyos.opmode.DataUnavailable(
             f'Cannot retrieve SMS for {interface}: {e}'
         )
-    if raw:
-        return messages
+    return messages
 
+
+def _raw_sms(messages: list) -> list:
+    """Return the complete structured message list."""
+    return messages
+
+
+def _format_sms(messages: list, interface: str) -> str:
     if not messages:
         return f'No SMS messages for {interface}'
 
@@ -133,11 +135,18 @@ def show_sms(raw: bool, interface: str):
     return '\n'.join(lines)
 
 
-def show_sms_message(raw: bool, interface: str, message_id: int):
-    """Show a specific SMS message.
+def show_sms(raw: bool, interface: str):
+    """List all SMS messages.
 
-    CLI: show interfaces wwan <wwan0> sms <id> or sms message <id>
+    CLI: show interfaces wwan <wwan0> sms
     """
+    messages = _get_sms(interface)
+    if raw:
+        return _raw_sms(messages)
+    return _format_sms(messages, interface)
+
+
+def _get_sms_message(interface: str, message_id: int) -> dict:
     _check_interface(interface)
     if_num = _get_interface_number(interface)
     try:
@@ -147,8 +156,22 @@ def show_sms_message(raw: bool, interface: str, message_id: int):
         raise vyos.opmode.DataUnavailable(
             f'Cannot read SMS {message_id} on {interface}: {e}'
         )
+    return msg
+
+
+def _raw_sms_message(msg: dict) -> dict:
+    """Return all structured fields for a single SMS message."""
+    return msg
+
+
+def show_sms_message(raw: bool, interface: str, message_id: int):
+    """Show a specific SMS message.
+
+    CLI: show interfaces wwan <wwan0> sms <id> or sms message <id>
+    """
+    msg = _get_sms_message(interface, message_id)
     if raw:
-        return msg
+        return _raw_sms_message(msg)
     return _format_message_detail(msg)
 
 
