@@ -13,7 +13,7 @@ impersonate during a live connection, and clients largely can't use them yet.
 | Feature | Post-quantum key exchange | Default (non-FIPS) | Status |
 |---|---|---|---|
 | SSH server | `mlkem768x25519-sha256`, `mlkem768nistp256-sha256`, `sntrup761x25519-sha512` (+`@openssh.com`) | **on**: ML-KEM offered first | **Done**; CLI values added (§2.1) |
-| HTTPS (GUI, API) | `X25519MLKEM768` (+ `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`) | **on** (OpenSSL 3.5 defaults) | **Done** (§2.2) |
+| HTTPS (GUI, API) | `X25519MLKEM768` (+ `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`) | **on** (OpenSSL 3.5 defaults) | **Done**; can't be forced yet (§3.2) |
 | Other TLS on system OpenSSL (syslog-TLS, email, cloud agent) | same OpenSSL 3.5 groups | **on** when the peer supports it | **Done** (§2.2) |
 | IPsec | ML-KEM alone: `dh-group 33/34/35` | off | **Partial**: hybrid planned (§3.1) |
 | WireGuard | none (protocol limit) | — | Pre-shared key only (§3.3) |
@@ -37,6 +37,12 @@ impersonate during a live connection, and clients largely can't use them yet.
   plain `sntrup761x25519-sha512` name arrived in 9.9). When setting
   `key-exchange` explicitly, list both sntrup names, or older clients fall
   back to classic curve25519.
+- **Forcing post-quantum only works:** with `key-exchange` set to just
+  `mlkem768x25519-sha256`, `sntrup761x25519-sha512` and
+  `sntrup761x25519-sha512@openssh.com`, a client offering only
+  `curve25519-sha256` is refused ("no matching key exchange method"), while
+  an OpenSSH 9.6 client connects with sntrup761 (verified on .165,
+  2026-12-08). Clients older than OpenSSH 8.5 are then locked out.
 - Host and user keys stay classical (RSA / ECDSA / Ed25519): OpenSSH has no
   post-quantum signatures yet.
 - Verified on 10.10.50.165 (2026-12-08): OpenSSH 10.6 client →
@@ -52,6 +58,15 @@ impersonate during a live connection, and clients largely can't use them yet.
   are already hybrid.
 - Verified on 10.10.50.165: `openssl s_client -connect 127.0.0.1:443
   -tls1_3` → `Negotiated TLS1.3 group: X25519MLKEM768`.
+- **Cloud agent → PerleCLOUD is already hybrid:** the agent (aiohttp) uses
+  the system OpenSSL defaults, and both `devices.perleapps.com` and
+  `devices.sandbox.perledev.com` negotiate `X25519MLKEM768` (verified from
+  .165, 2026-12-08).
+- **Cannot be forced today:** outside FIPS, `openssl.cnf` sets no group list
+  and nginx sets none, so services offer hybrid first but still accept
+  classical groups. There is no CLI to require post-quantum only (§3.2).
+- **Not every server can do it:** `download.perle.com` (update checks, image
+  downloads) speaks only TLS 1.2, which has no post-quantum groups.
 
 ## 3. Planned / open
 
@@ -82,8 +97,16 @@ impersonate during a live connection, and clients largely can't use them yet.
 - The system-wide TLS group list is set only under FIPS, from the FIPS
   policy (`system openssl tls groups` in `data/fips/approved-algorithms.toml`,
   written to `openssl.cnf` by `system_option.py`); there is no CLI for it.
-  A non-FIPS CLI setting would let customers require hybrid groups (e.g.
-  only `X25519MLKEM768`). Optional; low priority.
+- To let customers require post-quantum TLS, add the setting per service
+  rather than only globally:
+  - `service https tls-groups` (nginx `ssl_ecdh_curve`): GUI / API only;
+    browsers older than late 2024 would then be refused.
+  - a non-FIPS system-wide list (`openssl.cnf`) for everything else,
+    including the cloud agent.
+- A system-wide post-quantum-only list would break connections to servers
+  that can't do it: today `download.perle.com` (TLS 1.2 only), and
+  potentially customers' syslog, SMTP and RADIUS servers. So per-service
+  settings, or a global list that keeps a classical fallback.
 
 ### 3.3 WireGuard
 
@@ -146,3 +169,4 @@ cat /proc/sys/crypto/fips_enabled
 | Date | Change |
 |---|---|
 | 2026-12-08 | Tracker created. SSH CLI accepts the post-quantum key exchanges (vyos-1x `7997a3eae`). |
+| 2026-12-08 | Verified: SSH post-quantum-only enforcement works; PerleCLOUD connections are hybrid; `download.perle.com` is TLS 1.2 only; TLS cannot be forced without new CLI. |
