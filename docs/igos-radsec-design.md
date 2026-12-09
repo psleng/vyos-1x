@@ -36,18 +36,30 @@ TACACS+ is out of scope: it has no TLS form in use.
    VPN, so the server can reach the router and no reverse CoA is needed
    (§4.5).
 
-## 2. Consumers today
+## 2. Consumers and status (2026-12-09)
 
-All are classic UDP RADIUS; none speaks RadSec natively.
+None of the RADIUS clients speaks RadSec natively; RadSec goes through the
+local proxy (§3).
 
-| Consumer | CLI | RADIUS client | Under FIPS today |
-|---|---|---|---|
-| Admin login | `system login radius` | `pam_radius_auth` | RadSec only (`radsec-server`, 2026-12-09) |
-| WPA-Enterprise | `interfaces wireless … security wpa radius` | hostapd | rejected |
-| IPsec remote access | `vpn ipsec remote-access radius` (`eap-radius`) | strongSwan charon | rejected |
-| IPoE subscribers | `service ipoe-server authentication radius` | accel-ppp | rejected |
-| PPPoE / L2TP / SSTP / PPTP | `… authentication radius` | accel-ppp | whole feature rejected (no approved PPP auth) |
-| OpenConnect | `vpn openconnect authentication radius` | ocserv (radcli, GnuTLS) | rejected |
+| Consumer | CLI | RADIUS client | Non-FIPS | FIPS |
+|---|---|---|---|---|
+| Admin login | `system login radius` | `pam_radius_auth` | classic `server` or RadSec `radsec-server` (**done**, phase 1) | RadSec only; classic refused (**done**) |
+| WPA-Enterprise | `interfaces wireless … security wpa radius` | hostapd | classic only; RadSec in phase 2 | rejected |
+| IPoE subscribers | `service ipoe-server authentication radius` | accel-ppp | classic only; RadSec in phase 2 | rejected |
+| IPsec remote access | `vpn ipsec remote-access radius` (`eap-radius`) | strongSwan charon | classic only; RadSec in phase 3 | rejected |
+| PPPoE / L2TP / SSTP servers | `… authentication radius` | accel-ppp | classic only; RadSec in phase 4 | whole feature rejected (no approved PPP auth) |
+| OpenConnect | `vpn openconnect authentication radius` | ocserv (radcli, GnuTLS) | classic only | rejected |
+
+- "Rejected" under FIPS is by design: classic RADIUS protects itself with
+  MD5. Allowing one of these under FIPS later means RadSec for it **and**,
+  for hostapd and accel-ppp, a patch so they can compute RADIUS's MD5
+  (OpenSSL refuses MD5 in FIPS mode; §5). Not needed while they stay
+  rejected.
+- The classic paths were not changed by phase 1 (only `system login` was
+  touched, and its classic `server` output is unchanged).
+- Open across the board: RadSec in a VRF, `show radsec`, the FIPS lab's
+  confirmation of the MD5 position (§5), and shipping in an image build
+  (until then only hand-deployed on test units).
 
 ## 3. Architecture: a local `radsecproxy` per consumer
 
@@ -114,7 +126,7 @@ set system radsec server <name> certificate <pki cert>     # this router's clien
 set system radsec server <name> server-name <name>         # expected name in the server certificate (default: address)
 set system radsec server <name> disable
 set system radsec source-address <ip>
-set system radsec vrf <vrf>
+set system radsec vrf <vrf>                                # planned, not implemented
 ```
 
 - Certificates come from `pki`, like OpenVPN and the HTTPS server.
