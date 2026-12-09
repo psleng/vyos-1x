@@ -333,7 +333,52 @@ sudo swanctl --list-sas | grep -E "ECP|MODP|CURVE"
 cat /proc/sys/crypto/fips_enabled
 ```
 
-## 6. Change log
+## 6. Test plan for the next full build
+
+Everything below was verified on 10.10.50.165 with the code **hand-deployed**
+on older images. Re-run it on a full build (vyos-1x ≥ `75d743ffd`,
+flask-react-dev ≥ `6f5aeb7b`, vyos-build with `radsecproxy`) to confirm the
+packaged result. Check off in the table and note the image version.
+
+Image tested: ______________________  Date: __________
+
+### 6.1 Re-verify (worked hand-deployed)
+
+| # | Test | How | Expected | Result |
+|---|---|---|---|---|
+| B1 | Build contents | `dpkg -l radsecproxy`; `ls /opt/vyatta/share/vyatta-cfg/templates/system/openssl /opt/vyatta/share/vyatta-cfg/templates/system/radsec`; `show version` | radsecproxy 1.11.5; both CLI nodes present | |
+| S1 | SSH post-quantum key exchange | OpenSSH ≥ 9.9 client: `ssh -v` → `kex: algorithm` | `mlkem768x25519-sha256` | |
+| S2 | SSH post-quantum only | `service ssh key-exchange` = mlkem768x25519-sha256, sntrup761x25519-sha512, sntrup761x25519-sha512@openssh.com; client with `-oKexAlgorithms=curve25519-sha256` | classic client refused; OpenSSH 9.6 connects with sntrup761 | |
+| T1 | GUI default | `openssl s_client -connect <unit>:443 -tls1_3` | `Negotiated TLS1.3 group: X25519MLKEM768` | |
+| T2 | `service https tls-groups SecP256r1MLKEM768` | probe each group with `-groups` | only SecP256r1MLKEM768 accepted | |
+| T3 | `system openssl tls-groups X25519MLKEM768 P-256` | probe GUI; check `/etc/ssl/openssl.cnf`; cloud agent journal | X25519/X448 refused; nginx restarted; cloud agent reconnects with X25519MLKEM768 | |
+| T4 | Restart on change (§2.3) | OpenVPN server (`interfaces openvpn`, pki certs); set `system openssl tls-groups X25519MLKEM768`; client with `--tls-groups X25519` | `openvpn@` restarted on commit; classic client refused, default client connects; delete restores | |
+| T5 | Stopped services stay stopped | after T4, `systemctl is-active accel-ppp@sstp haproxy stunnel` (not configured) | inactive | |
+| T6 | Delete `system openssl` | | no `ssl_conf`/`Groups` in openssl.cnf; X25519 accepted again | |
+| I1 | IPsec `post-quantum prefer` | strongSwan 6 peer with `ml` plugin (container recipe in §2.4) | `ECP_384/KE1_ML_KEM_768`; traffic passes; IKE and CHILD rekey OK | |
+| I2 | `prefer` + classic-only peer | | falls back to `ECP_384` | |
+| I3 | `require` + classic-only peer | | `NO_PROPOSAL_CHOSEN` | |
+| I4 | `additional-key-exchange 1 dh-group 35` | | `KE1_ML_KEM_1024` | |
+| I5 | Commit checks | IKEv1 with post-quantum; ML-KEM base group with additional-key-exchange | refused | |
+| R1 | RadSec login | `system radsec server` + `system login radius radsec-server`; FreeRADIUS 3.2 RadSec container ([igos-radsec-design.md](igos-radsec-design.md) §11) | RADIUS user logs in; wrong password refused; accounting arrives | |
+| R2 | RadSec certificate checks | wrong `server-name`; untrusted server CA; router cert the server doesn't trust | each refused, reason in `journalctl -u vyos-radsecproxy@login` | |
+| R3 | RadSec failover / all down | dead server first; then stop the RADIUS server | login via second server; local login after ~`timeout` | |
+| R4 | RadSec post-quantum | RadSec server that accepts `X25519MLKEM768` (e.g. FreeRADIUS 3.2 with `ecdh_curve = "X25519MLKEM768:prime256v1"`) | hybrid on the RadSec link | |
+| F1 | FIPS: post-quantum refused | `system option fips`, reboot; set `service ssh key-exchange mlkem768x25519-sha256`, `ike-group post-quantum`, `system openssl tls-groups X25519MLKEM768` | each refused at commit | |
+| F2 | FIPS: RadSec login | as R1 in FIPS mode; RSA-1024 client cert; classic `radius server` | login works (TLS 1.3, ECDH P-256); weak cert and classic RADIUS refused | |
+| W1 | Web CLI through a port forward (flask-react-dev `6f5aeb7b`) | GUI via `https://<addr>:<non-443 port>` (port forward or SSH tunnel); open the web CLI | shell opens and runs commands; foreign Origin still 401 | |
+
+### 6.2 Not yet tested
+
+| # | Test | How | Expected | Result |
+|---|---|---|---|---|
+| N1 | IPsec hybrid over cellular | I1 with the unit's WAN on `wwan0` (MTU 1440), peer reachable over the carrier | tunnel up (IKE fragmentation handles the ~1.2 KB larger handshake); no stalls on rekey | |
+| N2 | SSTP / wired 802.1X / RadSec restarted by tls-groups change | configure each, change `system openssl tls-groups` | `accel-ppp@sstp`, `wpa_supplicant-wired@<if>`, `vyos-radsecproxy@login` restarted; PPPoE client (`ppp@pppoe0`) **not** restarted | |
+| N3 | Browser check | current Chrome/Firefox to the GUI; DevTools → Security | key exchange `X25519MLKEM768` | |
+| N4 | PerleCLOUD with `system openssl tls-groups` post-quantum only | `X25519MLKEM768` only; cloud agent journal | agent connects (both cloud hosts support it); `download.perle.com` fails until the site is fixed | |
+| N5 | Classic RADIUS consumers unchanged | WPA-Enterprise or IPoE with classic `radius server` (non-FIPS) | authentication works as before | |
+
+## 7. Change log
 
 | Date | Change |
 |---|---|
@@ -347,3 +392,4 @@ cat /proc/sys/crypto/fips_enabled
 | 2026-12-08 | Cisco post-quantum status for AnyConnect/Secure Client, ASA, FTD, IOS XE (§3.4): no post-quantum SSL VPN; IKEv2 only, roadmap June 2027. |
 | 2026-12-09 | RadSec phase 1 (`system login`): offers hybrid through the system OpenSSL; depends on the server (lab FreeRADIUS 3.2: classic). |
 | 2026-12-09 | `system openssl tls-groups` now restarts every system-OpenSSL TLS service on commit (OpenVPN, SSTP, 802.1X, RadSec, haproxy, stunnel; was nginx, cloud agent, rsyslog only). |
+| 2026-12-09 | Added §6, test plan for the next full build (re-verify hand-deployed work; untested items). |
