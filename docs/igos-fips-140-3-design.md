@@ -723,7 +723,8 @@ is set — `system login radius`, `service pppoe-server`, `service ipoe-server`,
 (WPA-Enterprise), `vpn ipsec` (EAP-RADIUS) — plus `system login tacacs`, and a
 central fips-enable gate. Paths are data-driven (`reject_under_fips` in the
 policy). This stays a hard reject until/unless RadSec (`radsecproxy`, §8.8) is
-implemented.
+implemented. **2026-12-09:** done for `system login`: only `system login
+radius server` (classic) is rejected; `radsec-server` is allowed (§8.8).
 
 **NOT audited (out of this tree / needs owner):** kernel-space crypto beyond the
 `fips=1` posture, disk/LUKS at-rest (if any), and any crypto inside third-party
@@ -1919,8 +1920,15 @@ hard-coded disable. *Decision: per-SKU hardware choice.*
 The RadSec design for both builds (CLI, `radsecproxy` layout, phasing) is in
 [igos-radsec-design.md](igos-radsec-design.md).
 
-Classic RADIUS and TACACS+ are MD5-based and non-approvable; the tree has **no
-RadSec** today (all RADIUS is classic UDP via `pam_radius_auth` / accel-ppp).
+**Update 2026-12-09:** RadSec is implemented for `system login` and allowed
+under FIPS (`system login radius radsec-server`; classic `server` refused);
+verified on a FIPS unit. Details:
+[igos-radsec-design.md](igos-radsec-design.md) §5, §12. The lab still has to
+confirm the "MD5 inside TLS is a non-security function" position below.
+Other RADIUS consumers remain rejected until their RadSec phase.
+
+Classic RADIUS and TACACS+ are MD5-based and non-approvable; the tree had **no
+RadSec** until 2026-12-09 (all RADIUS was classic UDP via `pam_radius_auth` / accel-ppp).
 Decisions: (a) confirm the FIPS-mode auth posture is **SAML-only for admin login**
 with RADIUS/TACACS+ rejected; (b) whether broadband/subscriber use cases require
 RADIUS under FIPS — if so, implement **RadSec via a local `radsecproxy`** (package

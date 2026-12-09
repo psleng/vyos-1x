@@ -102,7 +102,44 @@ def consumers(conf) -> dict:
     return result
 
 
-def verify_server(name: str, server: dict, pki: dict, source_address=None):
+# FIPS 140-3: keys and signatures the validated module accepts for TLS
+FIPS_EC_CURVES = ('secp256r1', 'secp384r1', 'secp521r1')
+FIPS_MIN_RSA_BITS = 2048
+FIPS_SIGNATURE_HASHES = ('sha224', 'sha256', 'sha384', 'sha512')
+
+
+def fips_certificate_problems(pem: str, with_key: str = None) -> list:
+    """Why a certificate (and optionally its private key) isn't FIPS-usable."""
+    from cryptography.hazmat.primitives.asymmetric import ec
+    from cryptography.hazmat.primitives.asymmetric import rsa
+    from vyos.pki import load_certificate
+    from vyos.pki import load_private_key
+
+    problems = []
+    cert = load_certificate(pem, wrap_tags=True)
+    hash_alg = cert.signature_hash_algorithm
+    if hash_alg is None or hash_alg.name not in FIPS_SIGNATURE_HASHES:
+        name = hash_alg.name if hash_alg else 'none (EdDSA)'
+        problems.append(f'signature hash {name} is not approved (SHA-2 required)')
+
+    keys = [cert.public_key()]
+    if with_key:
+        keys.append(load_private_key(with_key, passphrase=None, wrap_tags=True))
+    for key in keys:
+        if isinstance(key, (rsa.RSAPublicKey, rsa.RSAPrivateKey)):
+            if key.key_size < FIPS_MIN_RSA_BITS:
+                problems.append(f'RSA key of {key.key_size} bits (minimum {FIPS_MIN_RSA_BITS})')
+        elif isinstance(key, (ec.EllipticCurvePublicKey, ec.EllipticCurvePrivateKey)):
+            if key.curve.name not in FIPS_EC_CURVES:
+                problems.append(f'EC curve {key.curve.name} is not approved (P-256, P-384, P-521)')
+        else:
+            kind = type(key).__name__.lstrip('_').replace('PublicKey', '').replace('PrivateKey', '')
+            problems.append(f'{kind} keys are not approved (RSA or ECDSA required)')
+    return list(dict.fromkeys(problems))
+
+
+def verify_server(name: str, server: dict, pki: dict, source_address=None,
+                  fips_mode: bool = False):
     if 'address' not in server:
         raise ConfigError(f'RadSec server "{name}": address is required')
     for key, label, section in (('ca_certificate', 'ca-certificate', 'ca'),
@@ -122,6 +159,18 @@ def verify_server(name: str, server: dict, pki: dict, source_address=None):
     if 'password_protected' in cert.get('private', {}):
         raise ConfigError(
             f'RadSec server "{name}": password-protected private keys are not supported')
+    if fips_mode:
+        checks = [('ca-certificate', server['ca_certificate'],
+                   pki['ca'][server['ca_certificate']]['certificate'], None),
+                  ('certificate', server['certificate'], cert['certificate'],
+                   cert['private']['key'])]
+        for label, pki_name, pem, key in checks:
+            problems = fips_certificate_problems(pem, key)
+            if problems:
+                raise ConfigError(
+                    f'FIPS 140-3: RadSec server "{name}" {label} "{pki_name}": '
+                    + '; '.join(problems))
+
     address = server['address']
     if source_address and is_ip(address) and is_ipv4(address) != is_ipv4(source_address):
         raise ConfigError(
@@ -129,14 +178,16 @@ def verify_server(name: str, server: dict, pki: dict, source_address=None):
             f'{source_address} are of different IP versions')
 
 
-def verify_consumer(label: str, names: list, radsec: dict, pki: dict):
+def verify_consumer(label: str, names: list, radsec: dict, pki: dict,
+                    fips_mode: bool = False):
     """Checks for a consumer that lists radsec-server entries."""
     servers = (radsec or {}).get('server', {})
     for name in names:
         if name not in servers:
             raise ConfigError(
                 f'{label}: RadSec server "{name}" is not defined under "system radsec server"')
-        verify_server(name, servers[name], pki, radsec.get('source_address'))
+        verify_server(name, servers[name], pki, radsec.get('source_address'),
+                      fips_mode)
     if all('disable' in servers[name] for name in names):
         raise ConfigError(f'{label}: all RadSec servers are disabled')
 

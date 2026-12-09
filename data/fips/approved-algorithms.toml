@@ -52,7 +52,11 @@ remove_node = [
 # including at boot). A "*" path element is a tagNode wildcard (any instance).
 #
 #   WireGuard / PPTP: non-approved by construction (Curve25519/ChaCha20; MPPE/RC4).
-#   RADIUS: classic RADIUS authenticates with MD5 and there is no RadSec here.
+#   RADIUS: classic RADIUS (UDP) authenticates with MD5. For system login,
+#           RadSec (system login radius radsec-server, RADIUS over TLS through
+#           radsecproxy) is allowed: the MD5 inside TLS and on loopback is
+#           treated as a non-security function (lab ruling, Security Policy).
+#           Other RADIUS consumers stay rejected until they get RadSec.
 #   TACACS+: MD5, no TLS variant. SAML remains the approved admin login (§4.1).
 #   NTS: Network Time Security needs AES-SIV, which is absent from the FIPS
 #        provider (plain NTP has no crypto and keeps working).
@@ -65,8 +69,8 @@ label = "PPTP VPN"
 path = ["vpn", "pptp"]
 
 [[reject_under_fips]]
-label = "RADIUS (system login)"
-path = ["system", "login", "radius"]
+label = "RADIUS over UDP (system login; use radsec-server)"
+path = ["system", "login", "radius", "server"]
 
 [[reject_under_fips]]
 label = "TACACS+ (system login)"

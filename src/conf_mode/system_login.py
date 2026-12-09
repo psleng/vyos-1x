@@ -282,8 +282,13 @@ def verify(login):
     )
     # PERLE: End - get enhanced-policy config.
     if 'fips' in login:
-        if 'radius' in login:
-            fips.reject_feature('RADIUS (system login)')
+        # Classic RADIUS (MD5 over UDP) has no approved form; RadSec does:
+        # TLS from the validated module, MD5 inside it a non-security function
+        if 'server' in login.get('radius', {}):
+            fips.reject_feature(
+                'RADIUS over UDP (system login)',
+                'Use "system login radius radsec-server" (RADIUS over TLS), '
+                'or disable FIPS.')
         if 'tacacs' in login:
             fips.reject_feature('TACACS+ (system login)')
         # Reject an operator-supplied encrypted-password that uses a
@@ -586,7 +591,8 @@ def verify(login):
                     f'RADIUS {option.replace("_", "-")} does not apply to '
                     '"radsec-server"; use "system radsec source-address"')
         radsec.verify_consumer('system login radius', radsec_servers,
-                               login.get('radsec'), login.get('pki'))
+                               login.get('radsec'), login.get('pki'),
+                               fips_mode='fips' in login)
 
     # At lease one RADIUS server must not be disabled
     if 'radius' in login and not radsec_servers:

@@ -137,9 +137,13 @@ class TestFipsPolicy(TestCase):
         ])
         present = fips.features_present(conf)
         self.assertIn('WireGuard', present)
-        self.assertIn('RADIUS (system login)', present)
+        self.assertIn('RADIUS over UDP (system login; use radsec-server)', present)
         self.assertIn('RADIUS (wireless WPA-Enterprise)', present)
         self.assertNotIn('PPTP VPN', present)
+
+    def test_radsec_login_does_not_block_fips(self):
+        conf = _FakeConf([['system', 'login', 'radius', 'radsec-server', 'rs1']])
+        self.assertEqual(fips.features_present(conf), [])
 
     def test_features_present_empty_when_nothing_configured(self):
         self.assertEqual(fips.features_present(_FakeConf([])), [])

@@ -1,8 +1,8 @@
 # igOS RadSec (RADIUS over TLS) design
 
 Status: **phase 1 implemented** (2026-12-09): `system radsec` and
-`system login radius radsec-server`, non-FIPS; verified on 10.10.50.165
-(§11). Phases 2-4 not started. Design decisions of 2026-12-08 folded in. The FIPS-specific analysis this builds on is in
+`system login radius radsec-server`, in both builds (FIPS since
+2026-12-09, §5); verified on 10.10.50.165 (§11, §12). Phases 2-4 not started. Design decisions of 2026-12-08 folded in. The FIPS-specific analysis this builds on is in
 [igos-fips-140-3-design.md](igos-fips-140-3-design.md) §4.1 "RadSec
 feasibility" and §8.8.
 
@@ -42,7 +42,7 @@ All are classic UDP RADIUS; none speaks RadSec natively.
 
 | Consumer | CLI | RADIUS client | Under FIPS today |
 |---|---|---|---|
-| Admin login | `system login radius` | `pam_radius_auth` | rejected |
+| Admin login | `system login radius` | `pam_radius_auth` | RadSec only (`radsec-server`, 2026-12-09) |
 | WPA-Enterprise | `interfaces wireless … security wpa radius` | hostapd | rejected |
 | IPsec remote access | `vpn ipsec remote-access radius` (`eap-radius`) | strongSwan charon | rejected |
 | IPoE subscribers | `service ipoe-server authentication radius` | accel-ppp | rejected |
@@ -262,11 +262,21 @@ The non-FIPS design above is unchanged; FIPS only adds rules.
 
 - **TLS:** `radsecproxy` uses the system OpenSSL, so under FIPS it gets the
   validated module and only approved TLS versions and suites (`openssl.cnf`).
-  Certificate keys must be FIPS-acceptable (RSA ≥ 2048, ECDSA P-256/P-384).
+  Certificates are checked at commit (`vyos.radsec.fips_certificate_problems`):
+  the router's certificate and key and the CA must be RSA ≥ 2048 or ECDSA
+  P-256/P-384/P-521, signed with SHA-2; otherwise the commit is refused
+  with the reason (e.g. "RSA key of 1024 bits (minimum 2048)").
 - **MD5 inside RadSec:** RADIUS still uses MD5 inside the tunnel and on the
-  loopback hop. Treating that as a non-security function needs a **lab
-  ruling**, recorded in the Security Policy. Until then the FIPS side cannot
-  ship.
+  loopback hop. igOS treats that as a **non-security function**: the
+  protection comes from TLS in the validated module, and the loopback hop
+  never leaves the unit. This position must be confirmed by the lab and
+  stated in the Security Policy (open decision §9.1); the code allows RadSec
+  under FIPS on that basis (decision 2026-12-09).
+- **MD5 never comes from the FIPS module:** `pam_radius_auth` has its own
+  `md5.c` and links no crypto library; `radsecproxy` 1.11.5 takes RADIUS MD5
+  and HMAC-MD5 from nettle (`radmsg.c`, `radsecproxy.c`) and uses OpenSSL
+  only for TLS (plus HMAC-SHA256 for DTLS cookies). Checked in the 1.11.5
+  source and with `ldd` on the unit.
 - **MD5 availability:** under FIPS, OpenSSL cannot compute MD5. That only
   matters for clients that get MD5 from OpenSSL. In the non-FIPS build all of
   them work as-is.
@@ -278,13 +288,13 @@ The non-FIPS design above is unchanged; FIPS only adds rules.
   | strongSwan EAP-RADIUS | needs its `md5` and `hmac` plugins loaded, with HMAC-SHA2 still served by the FIPS `openssl` plugin |
   | ocserv | stays rejected (GnuTLS, outside the boundary) |
 
-- **Phase 1 decision:** until the lab ruling, FIPS still rejects all RADIUS
-  login, including `radsec-server` (`fips.reject_feature('RADIUS (system
-  login)')`). The rules below apply once the ruling is in.
-- **Enforcement in `verify()`:** under FIPS a consumer's RADIUS is accepted
-  only if it uses `radsec-server` and no `server`. The existing
-  `fips_reject_radius` checks become "reject unless RadSec". PPP servers,
-  OpenConnect and TACACS+ stay rejected.
+- **Enforcement (implemented for `system login`, 2026-12-09):** under FIPS,
+  `system login radius server` (classic UDP) is refused with "Use system
+  login radius radsec-server"; `radsec-server` is accepted. The fips-enable
+  gate (`reject_under_fips`) flags only `system login radius server`, so
+  FIPS can be turned on with RadSec login configured. Other consumers keep
+  their whole-feature reject until their phase; PPP servers, OpenConnect
+  and TACACS+ stay rejected.
 - **EAP:** for WPA-Enterprise and IPsec EAP-RADIUS the RADIUS server chooses
   the EAP method, and the router can't enforce it. The Security Policy must
   require TLS-based EAP (EAP-TLS, PEAP, EAP-TTLS).
@@ -306,7 +316,7 @@ The non-FIPS design above is unchanged; FIPS only adds rules.
 
 | Phase | Scope | Non-FIPS | FIPS |
 |---|---|---|---|
-| 1 | `radsecproxy` + `system radsec` + `system login` | **done** (2026-12-09) | after the lab ruling |
+| 1 | `radsecproxy` + `system radsec` + `system login` | **done** (2026-12-09) | **done** (2026-12-09); lab confirmation of the MD5 position pending |
 | 2 | WPA-Enterprise, IPoE, CoA / Disconnect (§4.5) | works | after the hostapd / accel-ppp MD5 patch |
 | 3 | IPsec EAP-RADIUS | works | after the strongSwan plugin change, with plugin order verified |
 | 4 | PPPoE / L2TP / SSTP | works | stays rejected |
@@ -378,6 +388,23 @@ its own lab CA, reached through an SSH reverse tunnel:
   list), so the link was classic: hybrid needs a server that accepts it.
 - Tests: `src/tests/test_radsec.py` (unit), smoketest
   `test_system_radsec.py` (passes on the unit).
-- Open for phase 1: `vrf`; `show radsec`; FIPS (lab ruling). vyos-1x now
+- Open for phase 1: `vrf`; `show radsec`; lab confirmation of the FIPS
+  MD5 position (§5). vyos-1x now
   `Depends` on `radsecproxy (>= 1.11)`; customers get phase 1 with the next
   image build.
+
+## 12. FIPS verification (2026-12-09)
+
+10.10.50.165 switched to FIPS mode (`system option fips`, reboot), then back:
+
+| Check | Result |
+|---|---|
+| FIPS active | `/proc/sys/crypto/fips_enabled` = 1; OpenSSL FIPS provider 3.1.2; `openssl dgst -md5` fails |
+| RadSec login (`rsuser`) | accepted in 4 s; wrong password rejected; accounting delivered |
+| TLS of the RadSec link | TLS 1.3, `TLS_AES_256_GCM_SHA384`, ECDH P-256; X25519 refused (not approved) |
+| `radsecproxy` crypto | FIPS module (`fips.so`) mapped in the process; RADIUS MD5 from nettle |
+| Client certificate RSA-1024 | commit refused: "RSA key of 1024 bits (minimum 2048)" |
+| Classic `system login radius server` | commit refused, pointing to `radsec-server` |
+
+Unit tests: `test_radsec` (FIPS certificate checks: RSA-1024 and Ed25519
+refused), `test_fips_policy` (RadSec login doesn't block enabling FIPS).

@@ -46,17 +46,27 @@ def _make_pki(directory):
         '-keyout', 'r.key', '-out', 'r.csr', '-subj', '/CN=router')
     run('x509', '-req', '-in', 'r.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key',
         '-CAcreateserial', '-out', 'r.crt', '-days', '2')
+    # not usable under FIPS: RSA-1024 client key, Ed25519 client key
+    run('req', '-newkey', 'rsa:1024', '-nodes', '-keyout', 'weak.key', '-out',
+        'weak.csr', '-subj', '/CN=weak')
+    run('x509', '-req', '-in', 'weak.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key',
+        '-CAcreateserial', '-out', 'weak.crt', '-days', '2')
+    run('req', '-newkey', 'ed25519', '-nodes', '-keyout', 'ed.key', '-out',
+        'ed.csr', '-subj', '/CN=ed')
+    run('x509', '-req', '-in', 'ed.csr', '-CA', 'ca.crt', '-CAkey', 'ca.key',
+        '-CAcreateserial', '-out', 'ed.crt', '-days', '2')
 
     def read(name):
         with open(os.path.join(directory, name)) as f:
             return f.read()
 
+    def entry(name):
+        return {'certificate': _pki_body(read(f'{name}.crt')),
+                'private': {'key': _pki_body(read(f'{name}.key'))}}
+
     return {
         'ca': {'lab-ca': {'certificate': _pki_body(read('ca.crt'))}},
-        'certificate': {'router': {
-            'certificate': _pki_body(read('r.crt')),
-            'private': {'key': _pki_body(read('r.key'))},
-        }},
+        'certificate': {'router': entry('r'), 'weak': entry('weak'), 'ed': entry('ed')},
     }
 
 
@@ -158,6 +168,15 @@ class TestRadsec(unittest.TestCase):
         self.assertEqual(settings['timeout'], 12)
         self.assertEqual(settings['port'], 18120)
         self.assertEqual(settings['secret'], radsec.local_secret('login'))
+
+    def test_fips_certificate_checks(self):
+        radsec.verify_server('rs1', self.server(), self.pki, fips_mode=True)
+        for cert, message in (('weak', 'RSA key of 1024 bits'),
+                              ('ed', 'Ed25519 keys')):
+            server = self.server(certificate=cert)
+            radsec.verify_server('rs1', server, self.pki)
+            with self.assertRaisesRegex(ConfigError, f'(?s)FIPS 140-3: .*{message}'):
+                radsec.verify_server('rs1', server, self.pki, fips_mode=True)
 
     def test_verify_consumer(self):
         conf = {'server': {'rs1': self.server(disable={})}}

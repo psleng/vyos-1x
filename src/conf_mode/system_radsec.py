@@ -22,6 +22,7 @@ from sys import exit
 
 from vyos import ConfigError
 from vyos import airbag
+from vyos import fips
 from vyos import radsec as radsec_util
 from vyos.config import Config
 from vyos.configdep import call_dependents
@@ -40,6 +41,8 @@ def get_config(config=None):
                                   with_recursive_defaults=True,
                                   with_pki=True)
     radsec['consumers'] = radsec_util.consumers(conf)
+    if fips.fips_enabled(conf):
+        radsec['fips'] = {}
     for instance in radsec['consumers']:
         set_dependents(instance, conf)
     return radsec
@@ -56,7 +59,8 @@ def verify(radsec):
 
     for name, server in servers.items():
         radsec_util.verify_server(name, server, radsec.get('pki', {}),
-                                  radsec.get('source_address'))
+                                  radsec.get('source_address'),
+                                  fips_mode='fips' in radsec)
 
 
 def generate(radsec):
