@@ -29,7 +29,7 @@ Severity uses the same scale as the GUI findings document.
 
 | ID | Pillar | Hole | Severity | Status |
 |---|---|---|---|---|
-| Z1 | Identity | Every unit can ship with the same `igos` / `igos` login; the installer defaults to it and only warns; no forced change at first login | **Critical** | Open (§2.1) |
+| Z1 | Identity | Units whose NVMEM "sticker" password isn't programmed fall back to the shared `igos` / `igos` login; the installer accepts `igos` with a warning; no forced change at first login | **Critical** for unprogrammed units, otherwise Low | Open (§2.1) |
 | Z2 | Networks | No firewall in the factory configuration; once interfaces are set up, the GUI (443, 80) and SSH (when enabled) answer on every interface, including WAN and cellular | **High** | Open (§2.2) |
 | Z3 | Networks | Services nobody configured listen on every interface: `rpcbind` (111 TCP/UDP), `snmptrapd` socket (162/UDP), `bfdd` (3784, 4784, 7784/UDP) | **High** | Open (§2.3) |
 | Z4 | Identity | SSH allows passwords with no second factor by default; no brute-force protection by default | Medium | Open (§2.4) |
@@ -47,25 +47,30 @@ Severity uses the same scale as the GUI findings document.
 
 ## 2. Holes in detail
 
-### 2.1 Z1: shared default password (Identity, Critical)
+### 2.1 Z1: shared default password (Identity, Critical if unprogrammed)
 
-- `python/vyos/utils/auth.py` `DEFAULT_PASSWORD = 'igos'`. The installer
-  (`src/op_mode/image_installer.py`, `MSG_INPUT_PASSWORD`) asks for a
-  password, and when `igos` is given only prints "Default password used.
-  Consider changing". The factory `config.boot.default.igos` (vyos-build
-  `scripts/package-build-iGOS/vyos-1x/`) has user `igos` with a locked
-  password, set at install.
-- Lab units, including .165, run with `igos` / `igos`; `chage -l igos`:
-  password never expires.
-- Zero trust: a credential known to everyone is no credential. It is also
-  regulated: the UK PSTI regulations (in force April 2024) ban universal
-  default passwords on connectable products, and the EU Cyber Resilience Act
-  requires secure-by-default configuration.
+- **Per-device password exists:** while the default account `igos` still
+  has the factory placeholder (`encrypted-password '!'`), `system_login.py`
+  applies the board's NVMEM "sticker" password (`get_nvmem_password()`,
+  `python/vyos/system/hardware.py`, the `password` cell of the identity
+  EEPROM) to `/etc/shadow`, without writing it into the config. So a unit
+  programmed at manufacture has a unique password printed on its label.
+- **Fallback is shared:** when the cell is blank (all `0xFF`/`0x00`),
+  unreadable, or the board is x86, it uses `DEFAULT_PASSWORD = 'igos'`
+  (`python/vyos/utils/auth.py`). The installer (`image_installer.py`) also
+  accepts `igos` with only a warning ("Default password used. Consider
+  changing").
+- Lab units, including .165, run `igos` / `igos` (password set at install);
+  `chage -l igos`: password never expires.
+- Zero trust: a credential known to everyone is no credential. Regulated
+  too: UK PSTI (in force April 2024) bans universal default passwords; the
+  EU Cyber Resilience Act requires secure-by-default configuration.
 - **Fix options:**
-  - Per-unit random password set at manufacture (nexus-build), printed on
-    the label; or
-  - force a password change at first login (SSH, console and GUI) and refuse
-    `igos` as the new password; the installer should refuse it too.
+  - Make NVMEM password programming a mandatory manufacturing step
+    (nexus-build / production test), and check for it: refuse or warn
+    loudly at boot when the cell is blank on a production build.
+  - The installer should refuse `igos` as the password.
+  - Optionally force a password change at first login.
 
 ### 2.2 Z2: no firewall by default (Networks, High)
 
@@ -300,3 +305,4 @@ ls -l /run/api-local.sock /config/igos/igos-cloud-proxy/
 | Date | Change |
 |---|---|
 | 2026-12-08 | Document started: holes Z1–Z15 from code review and 10.10.50.165. |
+| 2026-12-09 | Z1 corrected: per-device NVMEM sticker password exists; shared `igos` only when the cell isn't programmed (or x86, or chosen at install). |

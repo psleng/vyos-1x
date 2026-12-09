@@ -1,7 +1,8 @@
 # igOS RadSec (RADIUS over TLS) design
 
-Status: **design, not implemented** (2026-12-08; decisions of 2026-12-08
-folded in). The FIPS-specific analysis this builds on is in
+Status: **phase 1 implemented** (2026-12-09): `system radsec` and
+`system login radius radsec-server`, non-FIPS; verified on 10.10.50.165
+(§11). Phases 2-4 not started. Design decisions of 2026-12-08 folded in. The FIPS-specific analysis this builds on is in
 [igos-fips-140-3-design.md](igos-fips-140-3-design.md) §4.1 "RadSec
 feasibility" and §8.8.
 
@@ -48,20 +49,35 @@ All are classic UDP RADIUS; none speaks RadSec natively.
 | PPPoE / L2TP / SSTP / PPTP | `… authentication radius` | accel-ppp | whole feature rejected (no approved PPP auth) |
 | OpenConnect | `vpn openconnect authentication radius` | ocserv (radcli, GnuTLS) | rejected |
 
-## 3. Architecture: one local `radsecproxy`
+## 3. Architecture: a local `radsecproxy` per consumer
 
 ```
-pam_radius_auth ─┐                        TLS 1.2/1.3, mutual certificates
-hostapd ─────────┤  UDP, 127.0.0.1    ┌──────────────┐   TCP 2083   ┌───────────────┐
-charon ──────────┼──────────────────▶ │ radsecproxy  │ ───────────▶ │ RADIUS server │
-accel-ppp ───────┘  per-consumer port │ (one daemon) │              │ (RadSec)      │
-                    and secret        └──────────────┘              └───────────────┘
+pam_radius_auth ── UDP 127.0.0.1:18120 ──▶ radsecproxy (login)     ─┐  TLS 1.2/1.3,
+hostapd ────────── UDP 127.0.0.1:<port> ─▶ radsecproxy (wireless)  ─┤  mutual certificates,
+charon ─────────── UDP 127.0.0.1:<port> ─▶ radsecproxy (ipsec)     ─┼─ TCP 2083 ─▶ RADIUS server(s)
+accel-ppp ──────── UDP 127.0.0.1:<port> ─▶ radsecproxy (ipoe)      ─┘              (RadSec)
+                   (phase 1: login only)
 ```
 
 - Each consumer keeps speaking plain RADIUS, but only to `127.0.0.1`, on its
-  own listener port with its own generated shared secret.
-- `radsecproxy` forwards each listener to the server group the consumer
-  names, over TLS.
+  own port, with a generated shared secret.
+- **One `radsecproxy` instance per consumer** (systemd
+  `vyos-radsecproxy@<consumer>`), not one shared daemon as first planned:
+  `radsecproxy` identifies clients only by source address and routes only by
+  user name (realm), so with every consumer on 127.0.0.1 a single daemon
+  could not send each consumer to its own servers. An instance is a few MB
+  of memory.
+- Each instance forwards to the RadSec servers its consumer lists, in order
+  (fail-over).
+- **Instance hardening:** `DynamicUser=yes` (the package's `radsecproxy`
+  user isn't created in our image, and isn't needed), no capabilities,
+  read-only system. The config (which holds the local secret), certificates
+  and key stay root-only in `/run/radsecproxy/<consumer>/` and reach the
+  service as systemd credentials (`LoadCredential`), readable only by its
+  dynamic user.
+- **Restart:** server names are resolved when the instance starts and it
+  exits if that fails; the unit restarts every 10 s without limit, so a unit
+  that boots before DNS or the WAN is up recovers on its own.
 - **Why a proxy, not native RadSec in each client:** none of the clients
   supports it in our builds (hostapd 2.11's "preliminary RADIUS/TLS" is not
   in our binary). One proxy means one TLS stack, one certificate setup, one
@@ -105,8 +121,31 @@ set system radsec vrf <vrf>
 - The server's certificate is always verified against `ca-certificate` and
   `server-name`. There is no "skip verification" option.
 - DTLS (RFC 7360) is left out at first; TLS is what servers support widely.
-- `radsecproxy` sends Message-Authenticator on every request and requires it
-  on replies (`RequireMessageAuthenticator`).
+- Blast-RADIUS (CVE-2024-3596) doesn't apply on the TLS hop, since TLS
+  authenticates every reply; `radsecproxy` ignores `RequireMessageAuthenticator`
+  for TLS servers, so it isn't set.
+- **As implemented (phase 1):**
+
+  ```
+  set system radsec server <name> address <ipv4|ipv6|fqdn>
+  set system radsec server <name> port <1-65535>          # default 2083
+  set system radsec server <name> ca-certificate <pki ca>
+  set system radsec server <name> certificate <pki certificate>
+  set system radsec server <name> server-name <name>      # default: address
+  set system radsec server <name> disable
+  set system radsec source-address <ipv4|ipv6>
+  set system radsec timeout <1-50>                        # default 5
+  ```
+
+  - `timeout`: how long a consumer waits for an answer from its local proxy
+    (failover between RadSec servers happens within it). Also how long a
+    local login waits before falling back to local accounts when every
+    RadSec server is down (`security-mode optional`).
+  - `vrf` is **not** implemented yet: `radsecproxy` can't bind to a VRF
+    itself, and `ip vrf exec` doesn't work for the unprivileged dynamic user.
+    Open item.
+  - SNI is sent for servers given by name; `StatusServer auto` detects
+    whether the server answers Status-Server.
 
 ### 4.2 Consumers
 
@@ -122,6 +161,9 @@ set service ipoe-server authentication radius radsec-server <name>
 - When a consumer has `radsec-server` entries, its conf-mode script points it
   at its local listener (`127.0.0.1:<port>`, generated secret) instead of
   `server <ip> key …`.
+- `system login radius`: `source-address` and `vrf` are refused with
+  `radsec-server` (they'd apply to the loopback hop); use
+  `system radsec source-address`.
 - `verify()` refuses a consumer that has both `server` and `radsec-server`.
   Failover across transports would be confusing and, under FIPS, unsafe.
 - Several `radsec-server` entries give failover in order. `radsecproxy`
@@ -131,13 +173,24 @@ set service ipoe-server authentication radius radsec-server <name>
 
 ### 4.3 Generated files
 
-- `/run/radsecproxy/radsecproxy.conf`: one `client` block per consumer
-  listener on loopback; one `server` block per RadSec server; one `realm`
-  per consumer routing to its servers.
-- Local secrets are random, generated at commit, kept in `/run` (mode 0600),
-  and never shown in the config.
-- `radsecproxy` runs as its own user and is restarted when its config changes.
-  Listeners bind to `127.0.0.1` only.
+- `/run/radsecproxy/<consumer>/radsecproxy.conf`: `ListenUDP` on
+  `127.0.0.1:<port>` and `<port>+1` (pam_radius_auth sends accounting to the
+  next port), one `client` (127.0.0.1, local secret), one `tls` and `server`
+  block per enabled RadSec server, and `realm *` listing the servers in order
+  for authentication and accounting.
+- `/run/radsecproxy/<consumer>/{ca,cert,key}-<server>.pem`: CA chain, client
+  certificate chain and key from `pki` (0600, directory 0700).
+- `/run/radsecproxy/<consumer>.secret`: local secret, random, created on
+  first use (so new after every boot), never in the config.
+- Ports: `login` 18120/18121 (`vyos.radsec.LOCAL_PORTS`).
+- Code: `python/vyos/radsec.py` (shared), `src/conf_mode/system_radsec.py`
+  (server checks; re-runs consumers), each consumer's conf script (renders
+  and starts its own instance), `data/templates/radsecproxy/radsecproxy.conf.j2`,
+  `src/systemd/vyos-radsecproxy@.service`.
+- Dependencies: `pki` → `system radsec` → consumers, so a certificate
+  renewal or server change restarts the affected instances. pki refuses to
+  delete a CA or certificate a RadSec server uses; `system radsec` refuses to
+  delete a server a consumer uses.
 
 ### 4.4 RADIUS/1.1 (future)
 
@@ -225,6 +278,9 @@ The non-FIPS design above is unchanged; FIPS only adds rules.
   | strongSwan EAP-RADIUS | needs its `md5` and `hmac` plugins loaded, with HMAC-SHA2 still served by the FIPS `openssl` plugin |
   | ocserv | stays rejected (GnuTLS, outside the boundary) |
 
+- **Phase 1 decision:** until the lab ruling, FIPS still rejects all RADIUS
+  login, including `radsec-server` (`fips.reject_feature('RADIUS (system
+  login)')`). The rules below apply once the ruling is in.
 - **Enforcement in `verify()`:** under FIPS a consumer's RADIUS is accepted
   only if it uses `radsec-server` and no `server`. The existing
   `fips_reject_radius` checks become "reject unless RadSec". PPP servers,
@@ -235,8 +291,12 @@ The non-FIPS design above is unchanged; FIPS only adds rules.
 
 ## 6. Operations
 
-- `show radsec` (op mode): each RadSec server with connection state, TLS
-  version, certificate expiry and last error.
+- **Today:** `journalctl -u vyos-radsecproxy@login` (or `show log` of the
+  unit) shows connections, TLS version and cipher, and failures with the
+  reason, e.g. `certificate name check failed`, `certificate verify
+  failed`, `connection to server lab lost`.
+- `show radsec` (op mode, not built yet): each RadSec server with connection
+  state, TLS version, certificate expiry and last error.
 - Log TLS failures with the reason (certificate not trusted, name mismatch,
   expired, connection refused). These are the usual deployment problems.
 - An alert when a RadSec server's certificate, or this router's client
@@ -246,7 +306,7 @@ The non-FIPS design above is unchanged; FIPS only adds rules.
 
 | Phase | Scope | Non-FIPS | FIPS |
 |---|---|---|---|
-| 1 | `radsecproxy` + `system radsec` + `system login` | works | works after the lab ruling |
+| 1 | `radsecproxy` + `system radsec` + `system login` | **done** (2026-12-09) | after the lab ruling |
 | 2 | WPA-Enterprise, IPoE, CoA / Disconnect (§4.5) | works | after the hostapd / accel-ppp MD5 patch |
 | 3 | IPsec EAP-RADIUS | works | after the strongSwan plugin change, with plugin order verified |
 | 4 | PPPoE / L2TP / SSTP | works | stays rejected |
@@ -291,3 +351,33 @@ The only usable route today would be a FreeRADIUS built with the option as
 the local proxy, much heavier than `radsecproxy`, little-run code, and only
 useful against another FreeRADIUS. RadSec now and RADIUS/1.1 later is the
 plan; the proxy design means only the proxy changes.
+
+## 11. Phase 1 verification (2026-12-09)
+
+On 10.10.50.165 (image 999.202612081944 with `radsecproxy` 1.11.5, phase 1
+hand-deployed), against FreeRADIUS 3.2.11 with a RadSec (`tls`) listener and
+its own lab CA, reached through an SSH reverse tunnel:
+
+| Test | Result |
+|---|---|
+| SSH login as a RADIUS-only user | accepted; TLS 1.3 to the server; accounting start/stop delivered over TLS |
+| Wrong password | rejected |
+| `server-name` not in the server certificate | refused: `certificate name check failed` |
+| Server certificate from an untrusted CA | refused: `certificate verify failed` |
+| Router certificate from a CA the server doesn't trust | server refuses (`unknown CA`) |
+| Two servers, first unreachable | login through the second in 2-4 s |
+| Every RadSec server down | RADIUS login fails; local `igos` login still works after the timeout (9 s with the 5 s default) |
+| Router certificate renewed in `pki` | proxy restarted with the new certificate, logins continue |
+| Change only `system radsec` | login instance re-rendered and restarted |
+| Commit checks | refused: `server` and `radsec-server` together; `vrf` with `radsec-server`; unknown or in-use server; missing certificate; IP-version mismatch with `source-address`; deleting a pki CA in use |
+| Remove everything | instance stopped, `/run/radsecproxy` emptied, RADIUS removed from PAM |
+
+- Post-quantum: `radsecproxy` uses the system OpenSSL defaults, so it offers
+  `X25519MLKEM768` first and follows `system openssl tls-groups`. The lab
+  FreeRADIUS 3.2 listener refused the hybrid group (it sets its own group
+  list), so the link was classic: hybrid needs a server that accepts it.
+- Tests: `src/tests/test_radsec.py` (unit), smoketest
+  `test_system_radsec.py` (passes on the unit).
+- Open for phase 1: `vrf`; `show radsec`; FIPS (lab ruling). vyos-1x now
+  `Depends` on `radsecproxy (>= 1.11)`; customers get phase 1 with the next
+  image build.

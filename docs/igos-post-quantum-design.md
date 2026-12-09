@@ -43,7 +43,7 @@ impersonate or forge (a live attack), but recorded traffic is not at risk.
 | 10 | IPsec with `prefer` and a peer without RFC 9370 | **Exposed** | Falls back to classic (built-in Windows/iOS/Android clients, older firewalls) | `post-quantum require`; peer upgrade |
 | 11 | IPsec with IKEv1 | **Exposed** | IKEv1 has no additional key exchanges | Migrate to IKEv2 |
 | 12 | **WireGuard** | **Exposed** without `preshared-key` | The protocol has no post-quantum key exchange | `peer <x> preshared-key`, distributed out of band (§3.1) |
-| 13 | RadSec / RADIUS | **Exposed** | RadSec not implemented yet; classic RADIUS has no key exchange at all (MD5 shared secret) | RadSec over TLS (§3.3) |
+| 13 | RadSec / RADIUS | **Exposed** with classic RADIUS, or with a RadSec server that doesn't accept ML-KEM | RadSec for `system login` is implemented (phase 1); the proxy offers `X25519MLKEM768` first (system OpenSSL), but the server decides: the FreeRADIUS 3.2 lab server negotiated classic. Classic RADIUS has no key exchange at all (MD5 shared secret) | RadSec with an ML-KEM-capable server; other consumers in later phases ([igos-radsec-design.md](igos-radsec-design.md)) |
 | 14 | Unencrypted protocols (GRE, L2TP, VXLAN without IPsec, SNMPv1/v2c, syslog UDP, plain RADIUS) | **Exposed** (readable today) | No encryption at all; not a quantum issue | Run over IPsec with `post-quantum` |
 | 15 | Wi-Fi WPA2-PSK / WPA3-SAE | **Exposed** to offline password guessing | SAE is elliptic-curve based; WPA2-PSK is already vulnerable to offline guessing classically. No post-quantum option in the Wi-Fi standards | Strong passphrases; sensitive traffic over IPsec |
 | 16 | Certificates, SSH host keys, IKE/TLS authentication | **Not post-quantum** | RSA / ECDSA / Ed25519 only; no ML-DSA in `pki` and few clients accept it | Revisit when clients support ML-DSA (§3.2) |
@@ -67,7 +67,7 @@ keys, the SIM-based cellular air interface.
 | IPsec | Hybrid: classic + ML-KEM (`post-quantum prefer\|require`, `additional-key-exchange`); ML-KEM alone: `dh-group 33/34/35` | off (needs a matching peer) | **Done** (§2.4) |
 | WireGuard | none (protocol limit) | — | Pre-shared key only (§3.1) |
 | Certificates (`pki`) | ML-DSA in OpenSSL 3.5, not offered | — | Not planned yet (§3.2) |
-| RadSec (planned) | via TLS groups | — | Follows TLS (§3.3) |
+| RadSec (`system login`, phase 1) | via TLS groups (system OpenSSL) | **on** when the server accepts it | **Done** for login; other consumers planned (§3.3) |
 | FIPS mode | **none**: all post-quantum algorithms refused | — | Blocked on a validated module (§4) |
 
 ## 2. Done
@@ -337,3 +337,4 @@ cat /proc/sys/crypto/fips_enabled
 | 2026-12-08 | GnuTLS (§3.4): ML-KEM needs GnuTLS ≥ 3.8.9 built with leancrypto (not Debian's); ocserv is GnuTLS-only; options and recommendation. |
 | 2026-12-08 | OpenVPN verified hybrid by default (§2.5); recommended over ocserv for post-quantum remote access. |
 | 2026-12-08 | Cisco post-quantum status for AnyConnect/Secure Client, ASA, FTD, IOS XE (§3.4): no post-quantum SSL VPN; IKEv2 only, roadmap June 2027. |
+| 2026-12-09 | RadSec phase 1 (`system login`): offers hybrid through the system OpenSSL; depends on the server (lab FreeRADIUS 3.2: classic). |

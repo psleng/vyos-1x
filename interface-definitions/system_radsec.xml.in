@@ -1,0 +1,97 @@
+<?xml version="1.0"?>
+<interfaceDefinition>
+  <node name="system">
+    <children>
+      <node name="radsec" owner="${vyos_conf_scripts_dir}/system_radsec.py">
+        <properties>
+          <help>RadSec (RADIUS over TLS) servers</help>
+          <priority>399</priority>
+        </properties>
+        <children>
+          <tagNode name="server">
+            <properties>
+              <help>RadSec server</help>
+              <valueHelp>
+                <format>txt</format>
+                <description>RadSec server name</description>
+              </valueHelp>
+              <constraint>
+                <regex>[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}</regex>
+              </constraint>
+              <constraintErrorMessage>Name may only contain letters, digits, '.', '_' and '-' (max 64 characters)</constraintErrorMessage>
+            </properties>
+            <children>
+              <leafNode name="address">
+                <properties>
+                  <help>RadSec server address</help>
+                  <valueHelp>
+                    <format>ipv4</format>
+                    <description>IPv4 address</description>
+                  </valueHelp>
+                  <valueHelp>
+                    <format>ipv6</format>
+                    <description>IPv6 address</description>
+                  </valueHelp>
+                  <valueHelp>
+                    <format>hostname</format>
+                    <description>Fully qualified domain name</description>
+                  </valueHelp>
+                  <constraint>
+                    <validator name="ip-address"/>
+                    <validator name="fqdn"/>
+                  </constraint>
+                </properties>
+              </leafNode>
+              #include <include/pki/ca-certificate.xml.i>
+              <leafNode name="certificate">
+                <properties>
+                  <help>Client certificate of this router in PKI configuration</help>
+                  <completionHelp>
+                    <path>pki certificate</path>
+                  </completionHelp>
+                  <valueHelp>
+                    <format>txt</format>
+                    <description>Name of certificate in PKI configuration</description>
+                  </valueHelp>
+                </properties>
+              </leafNode>
+              #include <include/generic-disable-node.xml.i>
+              #include <include/port-number.xml.i>
+              <leafNode name="port">
+                <defaultValue>2083</defaultValue>
+              </leafNode>
+              <leafNode name="server-name">
+                <properties>
+                  <help>Name expected in the server certificate (default: address)</help>
+                  <valueHelp>
+                    <format>txt</format>
+                    <description>DNS name or IP address in the server certificate subjectAltName or CN</description>
+                  </valueHelp>
+                  <constraint>
+                    <validator name="ip-address"/>
+                    <validator name="fqdn"/>
+                  </constraint>
+                </properties>
+              </leafNode>
+            </children>
+          </tagNode>
+          #include <include/source-address-ipv4-ipv6.xml.i>
+          <leafNode name="timeout">
+            <properties>
+              <help>How long a RADIUS client waits for an answer through RadSec</help>
+              <valueHelp>
+                <format>u32:1-50</format>
+                <description>Timeout in seconds (failover between RadSec servers happens within it)</description>
+              </valueHelp>
+              <constraint>
+                <validator name="numeric" argument="--range 1-50"/>
+              </constraint>
+              <constraintErrorMessage>Timeout must be between 1 and 50 seconds</constraintErrorMessage>
+            </properties>
+            <defaultValue>5</defaultValue>
+          </leafNode>
+        </children>
+      </node>
+    </children>
+  </node>
+</interfaceDefinition>
