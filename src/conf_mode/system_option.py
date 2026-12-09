@@ -195,6 +195,21 @@ def _get_total_hugepages_and_memory(config):
     return total_pages, total_bytes
 
 
+# Services that do TLS through the system OpenSSL without their own group
+# list, so "system openssl tls-groups" applies to them (systemctl patterns)
+OPENSSL_TLS_SERVICES = [
+    'nginx.service',                  # GUI, HTTP API
+    'igos-cloud-proxy.service',       # PerleCLOUD agent
+    'rsyslog.service',                # syslog over TLS
+    'openvpn@*.service',              # OpenVPN interfaces
+    'accel-ppp@sstp.service',         # SSTP server
+    'wpa_supplicant@*.service',       # Wi-Fi client EAP-TLS
+    'wpa_supplicant-wired@*.service', # wired 802.1X (EAPoL)
+    'vyos-radsecproxy@*.service',     # RadSec
+    'haproxy.service',                # load-balancing haproxy
+    'stunnel.service',
+]
+
 def get_config(config=None):
     if config:
         conf = config
@@ -252,6 +267,10 @@ def get_config(config=None):
         options['openssl_tls_groups'] = tls_groups
     if is_node_changed(conf, ['system', 'openssl']) and boot_configuration_complete():
         options['openssl_changed'] = {}
+        # SSTP clients run as ppp@<ifname>, like PPPoE clients (no TLS, must
+        # not be restarted), so they are named individually
+        if conf.exists(['interfaces', 'sstpc']):
+            options['openssl_sstpc'] = conf.list_nodes(['interfaces', 'sstpc'])
 
     return options
 
@@ -703,10 +722,11 @@ def apply(options):
 
     # Long-running OpenSSL users read openssl.cnf only when they start (an
     # nginx reload is not enough), so restart them; try-restart leaves stopped
-    # services stopped.
+    # services stopped. This briefly drops their sessions (VPN tunnels, 802.1X).
     if 'openssl_changed' in options:
-        for service in ('nginx.service', 'igos-cloud-proxy.service', 'rsyslog.service'):
-            run(f'systemctl try-restart {service}')
+        units = OPENSSL_TLS_SERVICES + [
+            f'ppp@{ifname}.service' for ifname in options.get('openssl_sstpc', [])]
+        run('systemctl try-restart ' + ' '.join(f"'{unit}'" for unit in units))
 
     # Keyboard layout - there will be always the default key inside the dict
     # but we check for key existence anyway

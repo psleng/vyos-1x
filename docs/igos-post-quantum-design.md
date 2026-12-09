@@ -38,7 +38,7 @@ impersonate or forge (a live attack), but recorded traffic is not at risk.
 | 5 | Outbound TLS to servers without ML-KEM | **Exposed** | The server decides: e.g. `download.perle.com` (TLS 1.2 only, being fixed), customers' syslog, LDAP, HTTP config-load servers | Upgrade the servers; `system openssl tls-groups` post-quantum-only refuses them instead |
 | 6 | **Email** (`system email`, msmtp 1.8.23) | **Exposed** | msmtp uses GnuTLS 3.7.9 (bookworm), which has no ML-KEM; `system openssl tls-groups` doesn't apply | Rebuild msmtp against OpenSSL 3.5 (msmtp supports both), or a private GnuTLS (§3.4) |
 | 7 | **OpenConnect VPN server** (ocserv 1.1.6) | **Exposed** | ocserv is GnuTLS-only (no OpenSSL option) and GnuTLS 3.7.9 has no ML-KEM. A newer ocserv doesn't help. VPN clients need ML-KEM too | Use OpenVPN (§2.5) or IPsec with `post-quantum prefer` for post-quantum remote access; private GnuTLS with leancrypto if ocserv is needed (§3.4) |
-| 8 | OpenVPN, SSTP (accel-ppp), Wi-Fi EAP (hostapd, wpa_supplicant) with an older peer | **Exposed** unless both ends have OpenSSL 3.5+ and TLS 1.3 (OpenVPN verified hybrid, §2.5) | OpenSSL-based, so hybrid by default when the peer supports it. They pick up `system openssl tls-groups` only when restarted (only nginx, the cloud agent and rsyslog are restarted automatically) | Restart the service or reboot after changing `system openssl tls-groups` |
+| 8 | OpenVPN, SSTP (accel-ppp), Wi-Fi EAP (hostapd, wpa_supplicant) with an older peer | **Exposed** unless both ends have OpenSSL 3.5+ and TLS 1.3 (OpenVPN verified hybrid, §2.5) | OpenSSL-based, so hybrid by default when the peer supports it; older peers fall back to classic | `system openssl tls-groups` with post-quantum groups only (these services are restarted on commit, §2.3); older peers are then refused |
 | 9 | IPsec without `post-quantum` / `additional-key-exchange` | **Exposed** | Off by default; classic proposals only | Set `ike-group <x> post-quantum prefer` (§2.4) |
 | 10 | IPsec with `prefer` and a peer without RFC 9370 | **Exposed** | Falls back to classic (built-in Windows/iOS/Android clients, older firewalls) | `post-quantum require`; peer upgrade |
 | 11 | IPsec with IKEv1 | **Exposed** | IKEv1 has no additional key exchanges | Migrate to IKEv2 |
@@ -129,8 +129,16 @@ nothing changes (OpenSSL defaults).
 - `system openssl tls-groups <group>`: system-wide (`Groups` in
   `/etc/ssl/openssl.cnf`), for every service on the system OpenSSL that
   doesn't set its own list, including the cloud agent, syslog-TLS and the
-  GUI. On change, `system_option.py` restarts nginx, the cloud agent and
-  rsyslog (`try-restart`; OpenSSL reads `openssl.cnf` only at process start).
+  GUI. OpenSSL reads `openssl.cnf` only at process start, so on change
+  `system_option.py` restarts every service that does TLS through it
+  (`OPENSSL_TLS_SERVICES`): nginx, the cloud agent, rsyslog, OpenVPN
+  interfaces, the SSTP server, SSTP clients, Wi-Fi client and wired 802.1X
+  `wpa_supplicant`, RadSec proxies, haproxy and stunnel. `try-restart`:
+  stopped services stay stopped. Restarting briefly drops their sessions
+  (VPN tunnels, 802.1X); PPPoE clients are not touched.
+  - Verified on 10.10.50.165 (2026-12-09): an OpenVPN server restarted on
+    commit; with `X25519MLKEM768` only, a default client connected and a
+    classic `X25519` client was refused; deleting the setting restored it.
 - Values: `X25519MLKEM768`, `SecP256r1MLKEM768`, `SecP384r1MLKEM1024`,
   `MLKEM512`, `MLKEM768`, `MLKEM1024`, `X25519`, `X448`, `P-256`, `P-384`,
   `P-521`, `ffdhe2048`…`ffdhe8192`.
@@ -338,3 +346,4 @@ cat /proc/sys/crypto/fips_enabled
 | 2026-12-08 | OpenVPN verified hybrid by default (§2.5); recommended over ocserv for post-quantum remote access. |
 | 2026-12-08 | Cisco post-quantum status for AnyConnect/Secure Client, ASA, FTD, IOS XE (§3.4): no post-quantum SSL VPN; IKEv2 only, roadmap June 2027. |
 | 2026-12-09 | RadSec phase 1 (`system login`): offers hybrid through the system OpenSSL; depends on the server (lab FreeRADIUS 3.2: classic). |
+| 2026-12-09 | `system openssl tls-groups` now restarts every system-OpenSSL TLS service on commit (OpenVPN, SSTP, 802.1X, RadSec, haproxy, stunnel; was nginx, cloud agent, rsyslog only). |
