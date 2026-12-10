@@ -16,9 +16,11 @@ survive rescans, and every restart must refresh udev so the UID is applied.
 
 import sys
 import types
+from pathlib import Path
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock
+from unittest.mock import Mock
 from unittest.mock import patch
 
 try:
@@ -170,3 +172,78 @@ class TestRestartRefreshesUdev(IsolatedAsyncioTestCase):
             ('udevadm', 'trigger', '--action=change', '--subsystem-match=usb'))
         start = commands.index(('sudo', 'systemctl', 'start', 'ModemManager'))
         self.assertLess(trigger, start)
+
+
+class TestLinkGuard(IsolatedAsyncioTestCase):
+    """A SIM-less unit lost its default route: the always-configured FRR
+    default via wwanN became active whenever something raised the link."""
+
+    def setUp(self):
+        from tempfile import TemporaryDirectory
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.sysfs = Path(tmp.name)
+        (self.sysfs/'wwan0').mkdir()
+        for target, name, value in ((state_machine, 'SYSFS_NET', str(self.sysfs)),
+                                    (state_machine.subprocess, 'run', Mock())):
+            patcher = patch.object(target, name, value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.run = state_machine.subprocess.run
+
+    def fsm(self, link_up=True, owned=False, mode='always-on'):
+        (self.sysfs/'wwan0'/'flags').write_text('0x1091\n' if link_up else '0x1090\n')
+        fsm = ModemStateMachine.__new__(ModemStateMachine)
+        fsm.interface_number = 0
+        fsm.connection_mode = mode
+        fsm._bearer_link_owned = owned
+        return fsm
+
+    def lowered(self):
+        return [call.args[0] for call in self.run.call_args_list] == [
+            ['ip', 'link', 'set', 'dev', 'wwan0', 'down']]
+
+    def test_link_up_without_bearer_is_set_down(self):
+        self.fsm()._enforce_link_guard('test')
+        self.assertTrue(self.lowered())
+
+    def test_link_owned_by_bearer_is_left_up(self):
+        self.fsm(owned=True)._enforce_link_guard('test')
+        self.run.assert_not_called()
+
+    def test_dial_on_demand_keeps_link_for_redial(self):
+        self.fsm(mode='dial-on-demand')._enforce_link_guard('test')
+        self.run.assert_not_called()
+
+    def test_link_already_down_is_left_alone(self):
+        self.fsm(link_up=False)._enforce_link_guard('test')
+        self.run.assert_not_called()
+
+    def test_bearer_down_releases_and_lowers_link(self):
+        fsm = self.fsm(owned=True)
+        for name, value in (('bearer_disconnect_count', 0), ('registration_loss_count', 0),
+                            ('reconnect_attempt_count', 0), ('_bearer_down_since', None)):
+            setattr(fsm, name, value)
+        fsm._emit_alert = Mock()
+        fsm._record_bearer_down('bearer_disconnect')
+        self.assertFalse(fsm._bearer_link_owned)
+        self.assertTrue(self.lowered())
+
+    async def test_fsm_does_not_raise_link_without_bearer(self):
+        fsm = self.fsm(link_up=False)
+        fsm.interface_management_enabled = True
+        with patch.object(state_machine.asyncio, 'create_subprocess_exec', AsyncMock()) as spawn:
+            await fsm._ensure_interface_up()
+        spawn.assert_not_called()
+
+    def test_netlink_link_event_is_parsed(self):
+        import struct
+
+        def newlink(name, flags):
+            attr = struct.pack('=HH', 4 + len(name) + 1, 3) + name.encode() + b'\0'
+            attr += b'\0' * (-len(attr) % 4)
+            body = struct.pack('=BxHiII', 0, 0, 3, flags, 0) + attr
+            return struct.pack('=IHHII', 16 + len(body), 16, 0, 0, 0) + body
+
+        data = newlink('eth0', 0x1003) + newlink('wwan0', 0x1091)
+        self.assertEqual(list(ModemStateMachine._link_events(data)), [('eth0', 0x1003), ('wwan0', 0x1091)])
