@@ -936,6 +936,11 @@ class ModemStateMachine:
         # restart scan and corrupt self.proxy.  This is the race that produced
         # the "Can not transition from CONFIGURING on modem_found" cascade.
         self._bus_generation = 0
+        # MM-restart recovery attempts since the modem was last matched.  Kept
+        # on the FSM, not in scan_for_modem(): every MM restart re-binds the
+        # bus and starts a fresh scan, so a per-scan counter never reached its
+        # cap and restarted MM forever.
+        self._mm_restart_attempts = 0
         # Handle to the in-flight failover/SIM-switch coroutine task (set by
         # _failover_to_alternate_sim while a switch chain runs).  Tracked so
         # update_bus_connection can explicitly CANCEL a mid-flight switch when
@@ -1911,8 +1916,9 @@ class ModemStateMachine:
         mm_restart_interval_s = 60.0     # spacing between MM restarts
         mm_restart_reenum_s = 30         # wait this long for the modem to re-appear
         mm_restart_timeout = mm_restart_reenum_s + 25.0  # overall bound on the call
-        mm_restart_attempts = 0
         next_mm_restart_at = scan_start + mm_restart_after_s
+        # Modem paths already reported as lacking a modem<N> UID in this scan.
+        unmatched_reported = set()
 
         # Capture the bus generation at entry.  If the FSM is re-bound to a
         # fresh ModemManager (update_bus_connection) while this loop is running,
@@ -1942,6 +1948,10 @@ class ModemStateMachine:
             # wedge case) rather than a D-Bus/MM error — only the former
             # escalates to a reset.
             scan_ok = False
+            # True when MM exposes a modem that lacks a modem<N> UID and is
+            # FAILED for a SIM reason: present but SIM-less, which is a valid
+            # state, so it must never be power-cycled.
+            sim_failed_unmatched = False
 
             try:
                 msg = Message(
@@ -1997,9 +2007,31 @@ class ModemStateMachine:
                             logger.debug(f"Comparing device '{physdev_uid}' with target '{target_modem_id}'",
                                         extra={'interface_number': self.interface_number})
 
+                            if not re.fullmatch(r'modem\d+', str(physdev_uid)):
+                                modem_props = managed_objects.get(path, {}).get(
+                                    MODEM_INTERFACE, {})
+                                mm_state, failed_reason = (
+                                    getattr(v, 'value', v) for v in (
+                                        modem_props.get('State'),
+                                        modem_props.get('StateFailedReason')))
+                                if mm_state == -1 and failed_reason in (2, 3):
+                                    sim_failed_unmatched = True
+                                if path not in unmatched_reported:
+                                    unmatched_reported.add(path)
+                                    logger.warning(
+                                        "ModemManager exposes a modem without a "
+                                        "modem<N> UID (Device=%s, state=%s, "
+                                        "failed_reason=%s); udev "
+                                        "ID_MM_PHYSDEV_UID was missing when it "
+                                        "was probed",
+                                        physdev_uid, mm_state, failed_reason,
+                                        extra={'interface_number': self.interface_number,
+                                               'modem_path': path})
+
                             if physdev_uid == target_modem_id:
                                 # MODEM FOUND! Get additional info for logging
                                 device = physdev_uid
+                                self._mm_restart_attempts = 0
 
                                 self.proxy = proxy
                                 self.modem_path = path
@@ -2066,15 +2098,15 @@ class ModemStateMachine:
             # through to the gated hardware reset below.
             if (scan_ok
                     and not getattr(self, '_admin_disabled', False)
-                    and mm_restart_attempts < mm_restart_max
+                    and self._mm_restart_attempts < mm_restart_max
                     and time.monotonic() >= next_mm_restart_at):
-                mm_restart_attempts += 1
+                self._mm_restart_attempts += 1
                 next_mm_restart_at = time.monotonic() + mm_restart_interval_s
                 logger.warning(
                     "ModemManager exposes no modem after %.0fs — restarting "
                     "ModemManager only (attempt %d/%d) before any hardware reset",
                     time.monotonic() - scan_start,
-                    mm_restart_attempts, mm_restart_max,
+                    self._mm_restart_attempts, mm_restart_max,
                     extra={'interface_number': self.interface_number,
                            'scan_count': scan_count})
                 # Raise the scan-stall watchdog for the bounded restart window
@@ -2125,9 +2157,25 @@ class ModemStateMachine:
             # (_reset_failover_counters).  The board GPIO PERST is the reset
             # that actually un-wedges a modem whose command stack is hung, so we
             # prefer it and do NOT let a routine scan restart ModemManager
-            # (allow_nuclear=False).
+            # (allow_nuclear=False).  A modem that MM does expose (without our
+            # UID) but reports FAILED for a missing/bad SIM is never reset: no
+            # SIM is a valid state, and a power cycle cannot supply one.
             if (scan_ok
                     and not getattr(self, '_admin_disabled', False)
+                    and sim_failed_unmatched
+                    and time.monotonic() >= next_escalation_at):
+                # Re-check no more than once per cooldown window, like a
+                # blocked reset below, so this is logged once per window.
+                next_escalation_at = (time.monotonic()
+                                      + self.reset_cooldown_seconds)
+                logger.warning(
+                    "Not escalating to a hardware reset: the unmatched modem is "
+                    "FAILED with no usable SIM, which a reset cannot fix",
+                    extra={'interface_number': self.interface_number,
+                           'scan_count': scan_count})
+            elif (scan_ok
+                    and not getattr(self, '_admin_disabled', False)
+                    and not sim_failed_unmatched
                     and time.monotonic() >= next_escalation_at):
                 if self._is_reset_allowed():
                     logger.warning(

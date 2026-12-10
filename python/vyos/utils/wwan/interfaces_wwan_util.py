@@ -784,20 +784,7 @@ async def modem_reset_quiesced(interface_number: int, *,
 
         # 4. Re-trigger USB udev rules (so MM gets the physical-slot UID, as at
         #    boot) then start ModemManager to probe the now-ready modem.
-        try:
-            trig = await asyncio.create_subprocess_exec(
-                "udevadm", "trigger", "--action=change",
-                "--subsystem-match=usb",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE)
-            await asyncio.wait_for(trig.communicate(), timeout=15)
-            settle = await asyncio.create_subprocess_exec(
-                "udevadm", "settle", "--timeout=10",
-                stdout=asyncio.subprocess.PIPE,
-                stderr=asyncio.subprocess.PIPE)
-            await asyncio.wait_for(settle.communicate(), timeout=15)
-        except Exception as e:  # noqa: BLE001 -- best effort
-            logger.warning(f"udev re-trigger before MM start failed: {e}")
+        await _retrigger_usb_udev()
 
         try:
             proc = await asyncio.create_subprocess_exec(
@@ -824,6 +811,30 @@ async def modem_reset_quiesced(interface_number: int, *,
         return ok
     finally:
         end_managed_mm_downtime()
+
+
+async def _retrigger_usb_udev() -> None:
+    """Re-stamp ID_MM_PHYSDEV_UID on USB devices before ModemManager starts.
+
+    MM reads the UID once, when it first probes a device, and never re-reads
+    it.  Any MM start that can follow a re-enumeration (modem reset, firmware
+    flash, download-mode exit) must refresh the udev db first, or MM exposes
+    the modem under its sysfs path instead of ``modem<N>``.
+    """
+    try:
+        trig = await asyncio.create_subprocess_exec(
+            "udevadm", "trigger", "--action=change",
+            "--subsystem-match=usb",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE)
+        await asyncio.wait_for(trig.communicate(), timeout=15)
+        settle = await asyncio.create_subprocess_exec(
+            "udevadm", "settle", "--timeout=10",
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE)
+        await asyncio.wait_for(settle.communicate(), timeout=15)
+    except Exception as e:  # noqa: BLE001 -- best effort
+        logger.warning(f"udev re-trigger before MM start failed: {e}")
 
 
 async def modem_reset_nuclear(interface_number: int) -> bool:
@@ -865,6 +876,7 @@ async def modem_reset_nuclear(interface_number: int) -> bool:
         await asyncio.sleep(5)
 
         # Step 3: Start ModemManager
+        await _retrigger_usb_udev()
         logger.info("Starting ModemManager service...")
         start_cmd = ["sudo", "systemctl", "start", "ModemManager"]
         result = await asyncio.create_subprocess_exec(
@@ -939,6 +951,10 @@ async def restart_modemmanager_only(interface_number: int, *,
 
         # Brief pause so MM fully releases the QMI/AT ports before it re-probes.
         await asyncio.sleep(3)
+
+        # Without the UID the fresh MM names the modem by sysfs path, the FSM
+        # never matches modem<N>, and every restart rebuilds the same orphan.
+        await _retrigger_usb_udev()
 
         start = await asyncio.create_subprocess_exec(
             "sudo", "systemctl", "start", "ModemManager",
