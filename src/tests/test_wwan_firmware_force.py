@@ -32,8 +32,11 @@ class TestForceReinstall(unittest.TestCase):
                   tabulate=tabulate,
                   urlsplit=lambda source: SimpleNamespace(scheme=""),
                   tarfile=SimpleNamespace(TarError=RuntimeError), zipfile=SimpleNamespace(BadZipFile=RuntimeError),
-                  vyos=SimpleNamespace(opmode=SimpleNamespace(DataUnavailable=RuntimeError, IncorrectValue=_IncorrectValue)))
-        exec(compile(ast.Module(body=[next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == '_resolve_igos_version'), method], type_ignores=[]), '<handler>', 'exec'), ns)
+                  vyos=SimpleNamespace(opmode=SimpleNamespace(Error=RuntimeError, DataUnavailable=RuntimeError,
+                                                              IncorrectValue=_IncorrectValue)))
+        helper_names = {'_resolve_igos_version', '_get_firmware_data', '_raw_firmware', '_format_firmware'}
+        helpers = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in helper_names]
+        exec(compile(ast.Module(body=[*helpers, method], type_ignores=[]), '<handler>', 'exec'), ns)
         # The terminal check is covered by TestNoTerminalPrompts; route to the mock.
         ns['_confirm'] = lambda question, default=False: ns['ask_yes_no'](question, default=default)
         return ns
@@ -49,7 +52,7 @@ class TestForceReinstall(unittest.TestCase):
             with self.subTest(quiet=quiet, raw=raw):
                 ns = self.handler('show_firmware')
                 compatible = ns['_get_compatible_firmware'].return_value
-                compatible['modem'] = {'model': 'FN920C04-WW', 'hardware_revision': '1.10',
+                compatible['modem'] = {'manufacturer': 'Telit', 'model': 'FN920C04-WW', 'hardware_revision': '1.10',
                                        'firmware_revision': 'M0V.060001'}
                 compatible['releases']['1.0'].update(archive_sha256='digest', release_date='2026-11-01')
                 cache = Mock()
@@ -58,19 +61,22 @@ class TestForceReinstall(unittest.TestCase):
                 ns['archive_cache_name'] = lambda release: 'archive.tar'
                 result = ns['show_firmware'](raw, 'wwan0', quiet=quiet)
                 if raw:
-                    self.assertEqual(result['running_version'], 'M0V.060001')
+                    self.assertNotIn('firmware_revision', result)
+                    self.assertNotIn('running_version', result)
+                    self.assertTrue(result['versions'][0]['running'])
                     self.assertEqual(result['versions'][0]['version'], '1.0')
                     self.assertEqual(result['versions'][0]['telit_version'], 'M0V.060001')
                 else:
-                    output = '\n'.join(str(call.args[0]) for call in ns['print'].call_args_list)
-                    if not quiet:
-                        self.assertIn('M0V.060001', output)
                     if quiet:
+                        output = '\n'.join(str(call.args[0]) for call in ns['print'].call_args_list)
                         self.assertEqual(output, '1.0')
+                        self.assertIsNone(result)
                     else:
-                        self.assertIn('1.0', output)
-                        self.assertIn('Telit Version', output)
-                        self.assertIn('2026-11-01', output)
+                        ns['print'].assert_not_called()
+                        self.assertIn('M0V.060001', result)
+                        self.assertIn('1.0', result)
+                        self.assertIn('Telit Version', result)
+                        self.assertIn('2026-11-01', result)
 
     def test_delete_uses_igos_version_and_prints_telit_revision(self):
         ns = self.handler('delete_firmware')
