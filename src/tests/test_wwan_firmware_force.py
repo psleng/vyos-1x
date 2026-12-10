@@ -121,6 +121,29 @@ class TestForceReinstall(unittest.TestCase):
         ns['prepare_release'].assert_not_called()
         ns['ask_yes_no'].assert_not_called()
 
+    def unmapped_handler(self, answer):
+        ns = self.handler('set_firmware')
+        ns['_running_version'] = Mock(return_value=None)
+        ns['_get_compatible_firmware'].return_value['modem'] = {'firmware_revision': 'M0V.060000'}
+        ns['ask_yes_no'] = Mock(return_value=answer)
+        return ns
+
+    def test_unmapped_running_firmware_with_now_is_refused(self):
+        # A replayed old catalog that omits the running release must not downgrade silently.
+        ns = self.unmapped_handler(True)
+        with self.assertRaisesRegex(_IncorrectValue, 'unmapped firmware M0V.060000.*retry without now'):
+            ns['set_firmware']('latest', 'wwan0', no_prompt=True)
+        ns['prepare_release'].assert_not_called()
+        ns['ask_yes_no'].assert_not_called()
+
+    def test_unmapped_running_firmware_asks_on_terminal(self):
+        for answer in (False, True):
+            with self.subTest(answer=answer):
+                ns = self.unmapped_handler(answer)
+                ns['set_firmware']('1.0', 'wwan0')
+                ns['ask_yes_no'].assert_called_once_with('Download and install firmware M0V.060001?', default=False)
+                self.assertEqual(ns['prepare_release'].call_count, int(answer))
+
     def test_archive_force_keeps_authentication_and_confirmation(self):
         for force in (False, True):
             ns = self.handler('update_archive')

@@ -422,7 +422,9 @@ image checker (`vyos-system-update-check.py`).
    - target > running → upgrade
    - target < running → **downgrade warning + default-No confirmation before downloading**;
      `now` refuses the downgrade and directs the operator to retry without `now`
-   - running not in catalog → "running: unknown", ordering indeterminate (warn)
+   - running not in catalog → "running: unknown", ordering indeterminate: treated like a
+     downgrade (warning + default-No confirmation; `now` and the API refuse). An old
+     catalog that omits the running release must not downgrade silently.
 4. **Free-space check**, then obtain the **one** archive (the only large download):
    - catalog path: download by `url` → verify `archive_sha256` vs the signed catalog.
    - ad-hoc path: download/open the archive → verify `<archive>.sig` against the baked
@@ -659,7 +661,8 @@ Would you like to install this unsigned firmware archive? [y/N]
 Both questions default to No and require an explicit yes even with `now`.
 The CLI exposes neither `force` nor `force-unsigned`. Catalog downgrades require
 confirmation before downloading; `now` refuses them and directs the operator
-to retry without `now`.
+to retry without `now`. The same applies when the running firmware is not in the
+catalog, since the target may be older.
 
 ### Customer-facing firmware identity
 

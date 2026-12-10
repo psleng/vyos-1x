@@ -824,7 +824,19 @@ def set_firmware(version: str, interface: str, no_prompt: bool = False) -> None:
                 if not _confirm('Would you like to force install the same version?', default=False):
                     return
             if running is None:
-                print('Running firmware is not in the catalog; version ordering is unknown.')
+                # Without the running release in the catalog the target may be
+                # older; a replayed old catalog would otherwise downgrade
+                # silently. Same rule as a known downgrade.
+                native = compatible['modem']['firmware_revision']
+                print(f'WARNING: running firmware {native} is not in the catalog; {version} may be older.')
+                if no_prompt:
+                    raise vyos.opmode.IncorrectValue(
+                        f'Not installing firmware {version} over unmapped firmware {native} without confirmation; '
+                        'retry without now'
+                    )
+                if not _confirm(f'Download and install firmware {version}?', default=False):
+                    print('Firmware update cancelled.')
+                    return
             elif version_key(label) < version_key(running):
                 running = compatible['releases'][running]['telit_version']
                 # Require confirmation before downloading an older release.
