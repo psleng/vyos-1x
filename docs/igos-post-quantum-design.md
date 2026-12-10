@@ -340,26 +340,26 @@ on older images. Re-run it on a full build (vyos-1x ≥ `75d743ffd`,
 flask-react-dev ≥ `6f5aeb7b`, vyos-build with `radsecproxy`) to confirm the
 packaged result. Check off in the table and note the image version.
 
-Image tested: ______________________  Date: __________
+Image tested: 999.202612100336 (vyos-1x `37b1aa0d7`, OpenSSL 3.5.7, OpenSSH 10.6p2)  Date: 2026-12-10
 
 ### 6.1 Re-verify (worked hand-deployed)
 
 | # | Test | How | Expected | Result |
 |---|---|---|---|---|
-| B1 | Build contents | `dpkg -l radsecproxy`; `ls /opt/vyatta/share/vyatta-cfg/templates/system/openssl /opt/vyatta/share/vyatta-cfg/templates/system/radsec`; `show version` | radsecproxy 1.11.5; both CLI nodes present | |
-| S1 | SSH post-quantum key exchange | OpenSSH ≥ 9.9 client: `ssh -v` → `kex: algorithm` | `mlkem768x25519-sha256` | |
-| S2 | SSH post-quantum only | `service ssh key-exchange` = mlkem768x25519-sha256, sntrup761x25519-sha512, sntrup761x25519-sha512@openssh.com; client with `-oKexAlgorithms=curve25519-sha256` | classic client refused; OpenSSH 9.6 connects with sntrup761 | |
-| T1 | GUI default | `openssl s_client -connect <unit>:443 -tls1_3` | `Negotiated TLS1.3 group: X25519MLKEM768` | |
-| T2 | `service https tls-groups SecP256r1MLKEM768` | probe each group with `-groups` | only SecP256r1MLKEM768 accepted | |
-| T3 | `system openssl tls-groups X25519MLKEM768 P-256` | probe GUI; check `/etc/ssl/openssl.cnf`; cloud agent journal | X25519/X448 refused; nginx restarted; cloud agent reconnects with X25519MLKEM768 | |
+| B1 | Build contents | `dpkg -l radsecproxy`; `ls /opt/vyatta/share/vyatta-cfg/templates/system/openssl /opt/vyatta/share/vyatta-cfg/templates/system/radsec`; `show version` | radsecproxy 1.11.5; both CLI nodes present | Pass: radsecproxy 1.11.5; `system openssl` and `system radsec` nodes present |
+| S1 | SSH post-quantum key exchange | OpenSSH ≥ 9.9 client: `ssh -v` → `kex: algorithm` | `mlkem768x25519-sha256` | Pass: `mlkem768x25519-sha256` (unit's OpenSSH 10.6 client) |
+| S2 | SSH post-quantum only | `service ssh key-exchange` = mlkem768x25519-sha256, sntrup761x25519-sha512, sntrup761x25519-sha512@openssh.com; client with `-oKexAlgorithms=curve25519-sha256` | classic client refused; OpenSSH 9.6 connects with sntrup761 | Pass: curve25519-only client refused; OpenSSH 9.6 got `sntrup761x25519-sha512@openssh.com`; 10.6 got ML-KEM |
+| T1 | GUI default | `openssl s_client -connect <unit>:443 -tls1_3` | `Negotiated TLS1.3 group: X25519MLKEM768` | Pass: `X25519MLKEM768` |
+| T2 | `service https tls-groups SecP256r1MLKEM768` | probe each group with `-groups` | only SecP256r1MLKEM768 accepted | Pass: only `SecP256r1MLKEM768` accepted; after delete X25519MLKEM768 and classic groups again |
+| T3 | `system openssl tls-groups X25519MLKEM768 P-256` | probe GUI; check `/etc/ssl/openssl.cnf`; cloud agent journal | X25519/X448 refused; nginx restarted; cloud agent reconnects with X25519MLKEM768 | Pass: `Groups = X25519MLKEM768:P-256`; X25519/X448 refused; nginx and cloud agent restarted, agent reconnected (group not logged) |
 | T4 | Restart on change (§2.3) | OpenVPN server (`interfaces openvpn`, pki certs); set `system openssl tls-groups X25519MLKEM768`; client with `--tls-groups X25519` | `openvpn@` restarted on commit; classic client refused, default client connects; delete restores | |
-| T5 | Stopped services stay stopped | after T4, `systemctl is-active accel-ppp@sstp haproxy stunnel` (not configured) | inactive | |
-| T6 | Delete `system openssl` | | no `ssl_conf`/`Groups` in openssl.cnf; X25519 accepted again | |
+| T5 | Stopped services stay stopped | after T4, `systemctl is-active accel-ppp@sstp haproxy stunnel` (not configured) | inactive | Pass: all inactive |
+| T6 | Delete `system openssl` | | no `ssl_conf`/`Groups` in openssl.cnf; X25519 accepted again | Pass: no `ssl_conf`/`Groups`; X25519 and X448 accepted |
 | I1 | IPsec `post-quantum prefer` | strongSwan 6 peer with `ml` plugin (container recipe in §2.4) | `ECP_384/KE1_ML_KEM_768`; traffic passes; IKE and CHILD rekey OK | |
 | I2 | `prefer` + classic-only peer | | falls back to `ECP_384` | |
 | I3 | `require` + classic-only peer | | `NO_PROPOSAL_CHOSEN` | |
 | I4 | `additional-key-exchange 1 dh-group 35` | | `KE1_ML_KEM_1024` | |
-| I5 | Commit checks | IKEv1 with post-quantum; ML-KEM base group with additional-key-exchange | refused | |
+| I5 | Commit checks | IKEv1 with post-quantum; ML-KEM base group with additional-key-exchange | refused | Pass: both refused with clear messages; control (IKEv2 + `prefer`) renders `aes256-sha384-ecp384-ke1_mlkem768,aes256-sha384-ecp384` |
 | R1 | RadSec login | `system radsec server` + `system login radius radsec-server`; FreeRADIUS 3.2 RadSec container ([igos-radsec-design.md](igos-radsec-design.md) §11) | RADIUS user logs in; wrong password refused; accounting arrives | |
 | R2 | RadSec certificate checks | wrong `server-name`; untrusted server CA; router cert the server doesn't trust | each refused, reason in `journalctl -u vyos-radsecproxy@login` | |
 | R3 | RadSec failover / all down | dead server first; then stop the RADIUS server | login via second server; local login after ~`timeout` | |
@@ -393,3 +393,4 @@ Image tested: ______________________  Date: __________
 | 2026-12-09 | RadSec phase 1 (`system login`): offers hybrid through the system OpenSSL; depends on the server (lab FreeRADIUS 3.2: classic). |
 | 2026-12-09 | `system openssl tls-groups` now restarts every system-OpenSSL TLS service on commit (OpenVPN, SSTP, 802.1X, RadSec, haproxy, stunnel; was nginx, cloud agent, rsyslog only). |
 | 2026-12-09 | Added §6, test plan for the next full build (re-verify hand-deployed work; untested items). |
+| 2026-12-10 | §6 on image 999.202612100336: B1, S1, S2, T1, T2, T3, T5, T6, I5 pass. |
