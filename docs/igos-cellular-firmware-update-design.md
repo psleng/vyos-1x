@@ -441,9 +441,13 @@ image checker (`vyos-system-update-check.py`).
    not MM):
    - uxfp: `uxfp --file <payload> --show-diag-ports`, intersect with the modem's
      `ttyUSB` set → `uxfp --file <payload> --port /dev/ttyUSBn`.
-   - tfl: `modprobe qcserial` if needed, `tfl <payload> --dry-run --debug` validate,
-     pick the highest-numbered `ttyUSB` in the group → `tfl <payload> --port
-     /dev/ttyUSBn --force`.
+   - tfl: `modprobe qcserial` if needed, `tfl <payload> --dry-run --debug` validate
+     **once**, pick the highest-numbered `ttyUSB` in the group → `tfl <payload> --port
+     /dev/ttyUSBn --force`. The dry run can switch the modem into download mode
+     (05c6:9008); a second dry run against that device leaves the loader
+     mid-session and the flash then fails its Sahara handshake. Before flashing,
+     re-resolve the modem without validating and wait until its USB enumeration
+     has been stable for a few seconds.
    Anchor selection on the stable USB path/serial, not the volatile `ttyUSBN` name
    (numbers can shift across the mode switch / re-enumeration during flashing).
 7. Show firmware + current-modem details, confirm (unless `now`/`--no-prompt`).
@@ -451,7 +455,11 @@ image checker (`vyos-system-update-check.py`).
    `tfl <payload> --port <diag> --force`.
 9. On success: **leave manager stopped**, prompt **reboot**, then **clean up** the
    archive + work dir (unless retention is enabled). On cancel or pre-flash error:
-   **restart** the manager and remove the temp download.
+   **restart** the manager and remove the temp download. If the flasher started and
+   failed, leave the manager stopped and tell the user to reboot (the modem may be
+   in download mode) and retry. A work dir left by an interrupted run (only
+   `download.archive` and `payload/`) is removed by the next run of that release;
+   anything else in its place is refused.
 
 `delete firmware wwan <wwanN> <igos_version>` → remove that version's cached
 archive. Retained archives can also be deleted after retention is disabled.
