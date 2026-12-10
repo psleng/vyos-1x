@@ -144,6 +144,8 @@ set system radsec vrf <vrf>                                # planned, not implem
   set system radsec server <name> ca-certificate <pki ca>
   set system radsec server <name> certificate <pki certificate>
   set system radsec server <name> server-name <name>      # default: address
+  set system radsec server <name> status-server <auto|on|off>  # default auto
+  set system radsec server <name> idle-timeout <10-86400> # default: keep the connection open
   set system radsec server <name> disable
   set system radsec source-address <ipv4|ipv6>
   set system radsec timeout <1-50>                        # default 5
@@ -156,8 +158,32 @@ set system radsec vrf <vrf>                                # planned, not implem
   - `vrf` is **not** implemented yet: `radsecproxy` can't bind to a VRF
     itself, and `ip vrf exec` doesn't work for the unprivileged dynamic user.
     Open item.
-  - SNI is sent for servers given by name; `StatusServer auto` detects
-    whether the server answers Status-Server.
+  - SNI is sent for servers given by name.
+  - **Keeping the connection open.** The RadSec server decides how long an
+    idle connection stays open: FreeRADIUS's stock `tls` site closes it after
+    30 seconds (`limit { idle_timeout = 30 }`), logging `Reached idle timeout
+    on socket auth+acct from client ...`. `radsecproxy` then reconnects on the
+    next request, so each login after a quiet period pays a TLS handshake (more
+    noticeable over cellular), and a request sent just as the server closes can
+    be lost. Two ways to keep it open:
+    - `status-server on`: `radsecproxy` sends Status-Server every 25 seconds
+      (fixed), which keeps the connection open while the server's idle timeout
+      is over 25 seconds (or 0), and tracks the server's health continuously,
+      so a dead server is noticed before a login needs it. The server must
+      answer Status-Server (FreeRADIUS does by default); health tracking then
+      relies on those answers alone.
+    - On the server: raise FreeRADIUS's `idle_timeout` in the `tls` listener,
+      or set it to `0` (never).
+  - `status-server auto` (default, as before): Status-Server only after a lost
+    request, if the server supports it; the connection is left idle and the
+    server may close it. `off`: never.
+  - `idle-timeout`: the router closes the connection itself after this long
+    without requests (Status-Server doesn't count), e.g. on metered cellular
+    when a reconnect costs less than keepalives. It cannot stop the server
+    closing sooner.
+  - TCP keepalive is always on (`TCPKeepalive on`): a connection that died
+    silently, e.g. a cellular NAT timeout, is detected within 30 seconds
+    instead of on the next login.
 
 ### 4.2 Consumers
 

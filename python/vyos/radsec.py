@@ -231,6 +231,8 @@ def instance_files(instance: str, names: list, radsec: dict, pki: dict) -> dict:
             'address': server['address'],
             'port': int(server.get('port', 2083)),
             'server_name': server.get('server_name'),
+            'status_server': server.get('status_server', 'auto'),
+            'idle_timeout': int(server['idle_timeout']) if 'idle_timeout' in server else None,
             'ca_file': credential_path(instance, ca_file),
             'cert_file': credential_path(instance, cert_file),
             'key_file': credential_path(instance, key_file),

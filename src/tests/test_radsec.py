@@ -125,6 +125,24 @@ class TestRadsec(unittest.TestCase):
         self.assertIn('BEGIN PRIVATE KEY', files['key-rs1.pem'])
         self.assertIn('BEGIN CERTIFICATE', files['ca-rs1.pem'])
 
+    def server_block(self, text, name):
+        return text.split(f'server {name} {{')[1].split('}')[0]
+
+    def test_keepalive_options(self):
+        conf = {'server': {
+            'plain': self.server(),
+            'kept': self.server(status_server='on', idle_timeout='300'),
+        }}
+        text = radsec.instance_files('login', ['plain', 'kept'], conf, self.pki)['radsecproxy.conf']
+        plain = self.server_block(text, 'plain')
+        kept = self.server_block(text, 'kept')
+        # default stays as before; TCP keepalive always on
+        self.assertIn('StatusServer auto\n', plain)
+        self.assertIn('TCPKeepalive on\n', plain)
+        self.assertNotIn('IdleTimeout', plain)
+        self.assertIn('StatusServer on\n', kept)
+        self.assertIn('IdleTimeout 300\n', kept)
+
     def test_local_secret_stable_and_private(self):
         first = radsec.local_secret('login')
         self.assertEqual(first, radsec.local_secret('login'))

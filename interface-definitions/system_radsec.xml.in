@@ -73,6 +73,43 @@
                   </constraint>
                 </properties>
               </leafNode>
+              <leafNode name="status-server">
+                <properties>
+                  <help>Status-Server keepalive and health checks to this server</help>
+                  <completionHelp>
+                    <list>auto on off</list>
+                  </completionHelp>
+                  <valueHelp>
+                    <format>auto</format>
+                    <description>Only after a lost request, if the server supports Status-Server</description>
+                  </valueHelp>
+                  <valueHelp>
+                    <format>on</format>
+                    <description>Every 25 seconds: keeps the connection open and tracks health (server must answer Status-Server; its idle timeout must be over 25 seconds)</description>
+                  </valueHelp>
+                  <valueHelp>
+                    <format>off</format>
+                    <description>Never</description>
+                  </valueHelp>
+                  <constraint>
+                    <regex>(auto|on|off)</regex>
+                  </constraint>
+                </properties>
+                <defaultValue>auto</defaultValue>
+              </leafNode>
+              <leafNode name="idle-timeout">
+                <properties>
+                  <help>Close the connection after this long without requests (default: keep it open)</help>
+                  <valueHelp>
+                    <format>u32:10-86400</format>
+                    <description>Seconds without requests; Status-Server traffic does not count</description>
+                  </valueHelp>
+                  <constraint>
+                    <validator name="numeric" argument="--range 10-86400"/>
+                  </constraint>
+                  <constraintErrorMessage>Idle timeout must be between 10 and 86400 seconds</constraintErrorMessage>
+                </properties>
+              </leafNode>
             </children>
           </tagNode>
           #include <include/source-address-ipv4-ipv6.xml.i>

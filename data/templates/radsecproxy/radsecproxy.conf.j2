@@ -33,7 +33,12 @@ server {{ server.name }} {
 {%     if server.server_name is vyos_defined %}
     ServerName {{ server.server_name }}
 {%     endif %}
-    StatusServer auto
+    StatusServer {{ server.status_server }}
+    # detects a connection that died silently (e.g. cellular NAT timeout)
+    TCPKeepalive on
+{%     if server.idle_timeout %}
+    IdleTimeout {{ server.idle_timeout }}
+{%     endif %}
 }
 
 {% endfor %}

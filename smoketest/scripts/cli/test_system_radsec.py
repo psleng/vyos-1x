@@ -102,6 +102,9 @@ class TestSystemRadsec(VyOSUnitTestSHIM.TestCase):
         self.assertIn('ServerName radius.example.com', tmp)
         realm = tmp.split('realm * {')[1]
         self.assertLess(realm.index('Server rs1'), realm.index('Server rs2'))
+        self.assertIn('StatusServer auto', tmp)
+        self.assertIn('TCPKeepalive on', tmp)
+        self.assertNotIn('IdleTimeout', tmp)
 
         pam = cmd(f'sudo cat {pam_conf}')
         self.assertRegex(pam, r'\n127\.0\.0\.1:18120 [0-9a-f]{48}\s+7\n')
@@ -116,6 +119,14 @@ class TestSystemRadsec(VyOSUnitTestSHIM.TestCase):
         self.cli_set(base_path + ['server', 'rs2', 'port', '2085'])
         self.cli_commit()
         self.assertIn('Port 2085', cmd(f'sudo cat {instance_conf}'))
+
+        # keepalive: Status-Server every 25 s, optional idle close
+        self.cli_set(base_path + ['server', 'rs2', 'status-server', 'on'])
+        self.cli_set(base_path + ['server', 'rs2', 'idle-timeout', '300'])
+        self.cli_commit()
+        rs2 = cmd(f'sudo cat {instance_conf}').split('server rs2 {')[1].split('}')[0]
+        self.assertIn('StatusServer on', rs2)
+        self.assertIn('IdleTimeout 300', rs2)
 
     def test_verify(self):
         self.cli_set(base_path + ['server', 'rs1', 'address', '192.0.2.10'])
