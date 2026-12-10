@@ -21,6 +21,7 @@ leave a pointer here.
 | F5 | Catalog freshness: refuse an older signed catalog (replay) with an `issued` high-water mark | Updates / security | vyos-1x, vyos-build (catalog tools) | Proposed |
 | F6 | Sign the ISO image catalog, and check the version `add system image latest` actually installs | Updates / security | vyos-1x, ISO catalog publishing | Proposed |
 | F7 | Re-issue the firmware root CRL on a schedule (live CRL expires 2027-01-06 15:33 UTC) | Updates / operations | firmware signing key repository, publishing | **Due before 2027-01-06** |
+| F8 | Size `/tmp` and `/var/tmp` by RAM, keep large temporary data off RAM, and protect the cellular stack under memory pressure | System / reliability | vyos-build, vyos-1x | Proposed |
 
 ---
 
@@ -489,6 +490,84 @@ standalone archive installs from a URL fail the same way.
 
 ---
 
+## 9. F8 — Memory-safe temporary filesystems
+
+**Request.** A large temporary file must not be able to starve the unit.
+Size the RAM-backed temporary filesystems for the machine they run on,
+keep large temporary data on flash, and protect the cellular stack if
+memory runs short anyway.
+
+### 9.1 What exists today
+
+- live-boot's `9990-fstab.sh` adds `tmpfs /tmp` and `tmpfs /var/tmp` to
+  `/etc/fstab` at boot with no `size=`, so each defaults to **50% of RAM**.
+  Together they can take all of RAM, and the units have no swap.
+- The script only adds the lines when fstab doesn't already have them.
+- Any shell user can write to both. `add system image` is not affected: it
+  downloads to `/var/cache/vyos/image-downloads` on flash.
+- On a 1.8 GB unit (10.10.50.165) the system uses about 900 MB at rest.
+
+### 9.2 Gap
+
+Observed 2026-12-10 on 10.10.50.165: loading a 280 MB compressed container
+image with `podman load` filled `/var/tmp` with 849 MB of temporary layer
+copies. Available memory fell to 175 MB and the load average rose to 24.
+tmpfs pages cannot be reclaimed without swap, so the unit starved:
+`qmi_wwan ... nonzero urb status received: -EPIPE` USB stalls on the modem,
+then ModemManager crashed twice (SEGV, ABRT) and the cellular link cycled.
+Freeing `/var/tmp` recovered the unit.
+
+### 9.3 Proposed approach
+
+1. **Size by RAM (vyos-build).** Ship `/etc/fstab` lines with percentage
+   sizes, which the kernel resolves on each machine at mount time:
+   `tmpfs /tmp tmpfs nosuid,nodev,size=10% 0 0` and
+   `tmpfs /var/tmp tmpfs nosuid,nodev,size=15% 0 0` (25% of RAM together).
+   live-boot then leaves them alone.
+
+   | RAM | `/tmp` | `/var/tmp` | Total |
+   |---|---|---|---|
+   | 1 GB | ~100 MB | ~150 MB | ~250 MB |
+   | 2 GB | ~190 MB | ~280 MB | ~470 MB |
+   | 4 GB | ~400 MB | ~600 MB | ~1 GB |
+   | 8 GB | ~800 MB | ~1.2 GB | ~2 GB |
+
+   Alternative: a boot-time oneshot that measures the resting system and
+   remounts with `size = (RAM - baseline) x 50%`, split between the two,
+   with a 64 MB floor each. More precise, more moving parts.
+2. **Large temporary data on flash (vyos-1x).** Point podman's temporary
+   directory (`image_copy_tmp_dir` in `containers.conf`) at the persistence
+   partition. Consider moving `/var/tmp` to flash altogether; by convention
+   it holds larger temporary files that survive reboots. `/tmp` stays in RAM
+   with the cap above.
+3. **Protect the cellular stack (vyos-1x).** `MemoryMin=` and a negative
+   `OOMScoreAdjust=` for ModemManager and igos-wwan-manager, so other
+   processes give way first.
+4. **Early warning.** Alert when a tmpfs passes ~80% of its size, through
+   the alerting design (`docs/igos-alerting-design.md`).
+
+### 9.4 Tests
+
+- `fallocate`/`dd` a file larger than the `/tmp` cap: the write fails with
+  "No space left on device"; available memory stays above the baseline;
+  ModemManager and the cellular link are unaffected.
+- `podman load` of a 280 MB image on a 2 GB unit with cellular up: completes
+  (temporary data on flash); no `-EPIPE`, no ModemManager restart.
+- Fresh boot on 1 GB, 2 GB and 4 GB units: `findmnt /tmp /var/tmp` shows
+  the expected sizes.
+- Memory pressure (a process allocating until refused): ModemManager and
+  igos-wwan-manager survive.
+
+### 9.5 Open questions
+
+- Percentages vs. a measured-baseline formula.
+- `/var/tmp` on flash: eMMC wear from occasional large writes vs. RAM
+  safety.
+- Whether any component relies on `/var/tmp` being RAM (speed, or cleared
+  at boot).
+
+---
+
 ## Revision notes
 
 - 2026-11-18: Document created; F1 (OpenVPN certificate-to-user binding)
@@ -502,3 +581,6 @@ standalone archive installs from a URL fail the same way.
   (catalog freshness / replay protection), F6 (signed ISO image catalog and
   `latest` version check) and F7 (scheduled CRL re-issue, due before
   2027-01-06) added, from the review of the modem firmware update feature.
+- 2026-12-10: F8 (memory-safe temporary filesystems) added, after a large
+  `podman load` filled the RAM-backed `/var/tmp` on 10.10.50.165, starved the
+  unit and crashed ModemManager.

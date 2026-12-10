@@ -340,7 +340,14 @@ on older images. Re-run it on a full build (vyos-1x ≥ `75d743ffd`,
 flask-react-dev ≥ `6f5aeb7b`, vyos-build with `radsecproxy`) to confirm the
 packaged result. Check off in the table and note the image version.
 
-Image tested: 999.202612100336 (vyos-1x `37b1aa0d7`, OpenSSL 3.5.7, OpenSSH 10.6p2)  Date: 2026-12-10
+Image tested: 999.202612100336 (vyos-1x `37b1aa0d7`, OpenSSL 3.5.7, OpenSSH 10.6p2) on 10.10.50.165, with 10.10.99.250:2293 (same image) as the IPsec and OpenVPN peer  Date: 2026-12-10
+
+Findings from this run:
+
+- FIPS switches the SSH host key type: Ed25519 only outside FIPS, RSA and ECDSA only in FIPS (template). Every client that saved the other type gets "host key changed" or "no matching host key type" after each switch. Document for operators.
+- R2 untrusted router certificate: with TLS 1.3 the router logs the RadSec connection as up; the refusal (`unknown CA`) is only visible on the server.
+- A commit refused by a FIPS check can leave its other parts committed (here `pki certificate` with an RSA-1024 key).
+- Loading a 280 MB container image on a 2 GB unit filled `/var/tmp` (tmpfs), and the overloaded unit logged qmi_wwan `-EPIPE` USB stalls and two ModemManager crashes (SEGV, ABRT). Don't run large containers on units with cellular in use.
 
 ### 6.1 Re-verify (worked hand-deployed)
 
@@ -352,21 +359,21 @@ Image tested: 999.202612100336 (vyos-1x `37b1aa0d7`, OpenSSL 3.5.7, OpenSSH 10.6
 | T1 | GUI default | `openssl s_client -connect <unit>:443 -tls1_3` | `Negotiated TLS1.3 group: X25519MLKEM768` | Pass: `X25519MLKEM768` |
 | T2 | `service https tls-groups SecP256r1MLKEM768` | probe each group with `-groups` | only SecP256r1MLKEM768 accepted | Pass: only `SecP256r1MLKEM768` accepted; after delete X25519MLKEM768 and classic groups again |
 | T3 | `system openssl tls-groups X25519MLKEM768 P-256` | probe GUI; check `/etc/ssl/openssl.cnf`; cloud agent journal | X25519/X448 refused; nginx restarted; cloud agent reconnects with X25519MLKEM768 | Pass: `Groups = X25519MLKEM768:P-256`; X25519/X448 refused; nginx and cloud agent restarted, agent reconnected (group not logged) |
-| T4 | Restart on change (§2.3) | OpenVPN server (`interfaces openvpn`, pki certs); set `system openssl tls-groups X25519MLKEM768`; client with `--tls-groups X25519` | `openvpn@` restarted on commit; classic client refused, default client connects; delete restores | |
+| T4 | Restart on change (§2.3) | OpenVPN server (`interfaces openvpn`, pki certs); set `system openssl tls-groups X25519MLKEM768`; client with `--tls-groups X25519` | `openvpn@` restarted on commit; classic client refused, default client connects; delete restores | Pass (server .165, client 2293): default link hybrid `X25519MLKEM768`; commit restarted `openvpn@vtun10`; classic client refused, default client connects; delete restarted it, classic connects |
 | T5 | Stopped services stay stopped | after T4, `systemctl is-active accel-ppp@sstp haproxy stunnel` (not configured) | inactive | Pass: all inactive |
 | T6 | Delete `system openssl` | | no `ssl_conf`/`Groups` in openssl.cnf; X25519 accepted again | Pass: no `ssl_conf`/`Groups`; X25519 and X448 accepted |
-| I1 | IPsec `post-quantum prefer` | strongSwan 6 peer with `ml` plugin (container recipe in §2.4) | `ECP_384/KE1_ML_KEM_768`; traffic passes; IKE and CHILD rekey OK | |
-| I2 | `prefer` + classic-only peer | | falls back to `ECP_384` | |
-| I3 | `require` + classic-only peer | | `NO_PROPOSAL_CHOSEN` | |
-| I4 | `additional-key-exchange 1 dh-group 35` | | `KE1_ML_KEM_1024` | |
+| I1 | IPsec `post-quantum prefer` | strongSwan 6 peer with `ml` plugin (container recipe in §2.4) | `ECP_384/KE1_ML_KEM_768`; traffic passes; IKE and CHILD rekey OK | Pass (2293 initiator via NAT, .165 responder): `ECP_384/KE1_ML_KEM_768`, NAT-T; traffic passed; IKE rekey stayed hybrid, CHILD rekey with ECP_384 PFS |
+| I2 | `prefer` + classic-only peer | | falls back to `ECP_384` | Pass: `ECP_384` |
+| I3 | `require` + classic-only peer | | `NO_PROPOSAL_CHOSEN` | Pass: `NO_PROPOSAL_CHOSEN` |
+| I4 | `additional-key-exchange 1 dh-group 35` | | `KE1_ML_KEM_1024` | Pass: `KE1_ML_KEM_1024` |
 | I5 | Commit checks | IKEv1 with post-quantum; ML-KEM base group with additional-key-exchange | refused | Pass: both refused with clear messages; control (IKEv2 + `prefer`) renders `aes256-sha384-ecp384-ke1_mlkem768,aes256-sha384-ecp384` |
-| R1 | RadSec login | `system radsec server` + `system login radius radsec-server`; FreeRADIUS 3.2 RadSec container ([igos-radsec-design.md](igos-radsec-design.md) §11) | RADIUS user logs in; wrong password refused; accounting arrives | |
-| R2 | RadSec certificate checks | wrong `server-name`; untrusted server CA; router cert the server doesn't trust | each refused, reason in `journalctl -u vyos-radsecproxy@login` | |
-| R3 | RadSec failover / all down | dead server first; then stop the RADIUS server | login via second server; local login after ~`timeout` | |
-| R4 | RadSec post-quantum | RadSec server that accepts `X25519MLKEM768` (e.g. FreeRADIUS 3.2 with `ecdh_curve = "X25519MLKEM768:prime256v1"`) | hybrid on the RadSec link | |
-| F1 | FIPS: post-quantum refused | `system option fips`, reboot; set `service ssh key-exchange mlkem768x25519-sha256`, `ike-group post-quantum`, `system openssl tls-groups X25519MLKEM768` | each refused at commit | |
-| F2 | FIPS: RadSec login | as R1 in FIPS mode; RSA-1024 client cert; classic `radius server` | login works (TLS 1.3, ECDH P-256); weak cert and classic RADIUS refused | |
-| W1 | Web CLI through a port forward (flask-react-dev `6f5aeb7b`) | GUI via `https://<addr>:<non-443 port>` (port forward or SSH tunnel); open the web CLI | shell opens and runs commands; foreign Origin still 401 | |
+| R1 | RadSec login | `system radsec server` + `system login radius radsec-server`; FreeRADIUS 3.2 RadSec container ([igos-radsec-design.md](igos-radsec-design.md) §11) | RADIUS user logs in; wrong password refused; accounting arrives | Pass (.165 client, FreeRADIUS 3.2.11 via SSH reverse tunnel): login in 4-5 s; wrong password rejected; accounting Start/Stop delivered |
+| R2 | RadSec certificate checks | wrong `server-name`; untrusted server CA; router cert the server doesn't trust | each refused, reason in `journalctl -u vyos-radsecproxy@login` | Pass: wrong name `certificate name check failed`; untrusted CA `certificate verify failed`; untrusted router cert refused by the server (`unknown CA`), but the router log shows `TLS connection ... up` (TLS 1.3), reason only on the server |
+| R3 | RadSec failover / all down | dead server first; then stop the RADIUS server | login via second server; local login after ~`timeout` | Pass: dead server first, login via the second in 2-4 s; all down: RADIUS refused, local `igos` in 9.7 s. First login after the server returns can fail while radsecproxy reconnects |
+| R4 | RadSec post-quantum | RadSec server that accepts `X25519MLKEM768` (e.g. FreeRADIUS 3.2 with `ecdh_curve = "X25519MLKEM768:prime256v1"`) | hybrid on the RadSec link | Pass: `X25519MLKEM768` with stock FreeRADIUS 3.2.11 (OpenSSL 3.5.5), no `ecdh_curve` needed |
+| F1 | FIPS: post-quantum refused | `system option fips`, reboot; set `service ssh key-exchange mlkem768x25519-sha256`, `ike-group post-quantum`, `system openssl tls-groups X25519MLKEM768` | each refused at commit | Pass: all three refused at commit with the approved-values message |
+| F2 | FIPS: RadSec login | as R1 in FIPS mode; RSA-1024 client cert; classic `radius server` | login works (TLS 1.3, ECDH P-256); weak cert and classic RADIUS refused | Pass: login works, RadSec group P-256, `fips.so` in radsecproxy; RSA-1024 and classic `radius server` refused. Note: the refused RSA-1024 commit still committed the `pki certificate` part |
+| W1 | Web CLI through a port forward (flask-react-dev `6f5aeb7b`) | GUI via `https://<addr>:<non-443 port>` (port forward or SSH tunnel); open the web CLI | shell opens and runs commands; foreign Origin still 401 | Pass (SSH forward localhost:8443 to :443): login 200; shell connect 204; WebSocket opened and ran a command; foreign Origin 401 (WebSocket and authz) |
 
 ### 6.2 Not yet tested
 
@@ -393,4 +400,4 @@ Image tested: 999.202612100336 (vyos-1x `37b1aa0d7`, OpenSSL 3.5.7, OpenSSH 10.6
 | 2026-12-09 | RadSec phase 1 (`system login`): offers hybrid through the system OpenSSL; depends on the server (lab FreeRADIUS 3.2: classic). |
 | 2026-12-09 | `system openssl tls-groups` now restarts every system-OpenSSL TLS service on commit (OpenVPN, SSTP, 802.1X, RadSec, haproxy, stunnel; was nginx, cloud agent, rsyslog only). |
 | 2026-12-09 | Added §6, test plan for the next full build (re-verify hand-deployed work; untested items). |
-| 2026-12-10 | §6 on image 999.202612100336: B1, S1, S2, T1, T2, T3, T5, T6, I5 pass. |
+| 2026-12-10 | §6 on image 999.202612100336: all 21 re-verify items pass (B1, S1-S2, T1-T6, I1-I5, R1-R4, F1-F2, W1); four findings noted under the image line. |
