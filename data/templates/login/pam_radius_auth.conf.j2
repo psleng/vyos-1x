@@ -13,7 +13,11 @@
 {%             endif %}
 {%         endfor %}
 {%     endif %}
-{%     if radius.server is vyos_defined %}
+{%     if radius.radsec_server is vyos_defined %}
+# RadSec: local proxy instance (vyos-radsecproxy@login), TLS to: {{ radius.radsec_server | join(', ') }}
+# server[:port]        shared_secret             timeout
+{{ radsec_client.address }}:{{ radsec_client.port }} {{ "%-25s" | format(radsec_client.secret) }} {{ radsec_client.timeout }}
+{%     elif radius.server is vyos_defined %}
 # server[:port]        shared_secret             timeout    source_ip
 {# .items() returns a tuple of two elements: key and value. 1 relates to the 2nd element i.e. the value and .priority relates to the key from the internal dict #}
 {%         for server, options in radius.server.items() | sort(attribute='1.priority') if not 'disable' in options %}

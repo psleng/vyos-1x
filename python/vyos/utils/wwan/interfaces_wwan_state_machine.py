@@ -24,6 +24,7 @@ import datetime
 import ipaddress
 import socket
 import struct
+import subprocess
 import logging
 from enum import Enum
 from collections import deque
@@ -126,6 +127,7 @@ APN_STATE_DIR = "/run/wwan/apn"
 # the cap from the persisted /config usage counter instead (which is the
 # durable source of truth for data usage across reboots).
 HOLD_STATE_DIR = "/run/wwan"
+SYSFS_NET = "/sys/class/net"
 
 # ── Central defaults ────────────────────────────────────────────────────────
 # Single source of truth for configuration defaults.  Every code path that
@@ -936,6 +938,18 @@ class ModemStateMachine:
         # restart scan and corrupt self.proxy.  This is the race that produced
         # the "Can not transition from CONFIGURING on modem_found" cascade.
         self._bus_generation = 0
+        # MM-restart recovery attempts since the modem was last matched.  Kept
+        # on the FSM, not in scan_for_modem(): every MM restart re-binds the
+        # bus and starts a fresh scan, so a per-scan counter never reached its
+        # cap and restarted MM forever.
+        self._mm_restart_attempts = 0
+        # True from just before the FSM raises wwanN for a bearer that has IP
+        # configuration until that bearer goes down (_record_bearer_down).
+        # Without it the link guard holds wwanN down: the FRR default route
+        # via wwanN is always configured and becomes active as soon as the
+        # link is up, SIM or not (qmi_wwan reports carrier while admin-up).
+        self._bearer_link_owned = False
+        self._link_guard_task = None
         # Handle to the in-flight failover/SIM-switch coroutine task (set by
         # _failover_to_alternate_sim while a switch chain runs).  Tracked so
         # update_bus_connection can explicitly CANCEL a mid-flight switch when
@@ -1009,6 +1023,9 @@ class ModemStateMachine:
                 or self._transient_watchdog_task.done()):
             self._transient_watchdog_task = self._safe_create_task(
                 self._transient_state_watchdog())
+        if self._link_guard_task is None or self._link_guard_task.done():
+            self._link_guard_task = self._safe_create_task(
+                self._link_guard_watch(), name='wwan_link_guard')
 
     def _safe_create_task(self, coro, name=None):
         """Create an asyncio task with exception logging to prevent silent failures.
@@ -1911,8 +1928,9 @@ class ModemStateMachine:
         mm_restart_interval_s = 60.0     # spacing between MM restarts
         mm_restart_reenum_s = 30         # wait this long for the modem to re-appear
         mm_restart_timeout = mm_restart_reenum_s + 25.0  # overall bound on the call
-        mm_restart_attempts = 0
         next_mm_restart_at = scan_start + mm_restart_after_s
+        # Modem paths already reported as lacking a modem<N> UID in this scan.
+        unmatched_reported = set()
 
         # Capture the bus generation at entry.  If the FSM is re-bound to a
         # fresh ModemManager (update_bus_connection) while this loop is running,
@@ -1942,6 +1960,10 @@ class ModemStateMachine:
             # wedge case) rather than a D-Bus/MM error — only the former
             # escalates to a reset.
             scan_ok = False
+            # True when MM exposes a modem that lacks a modem<N> UID and is
+            # FAILED for a SIM reason: present but SIM-less, which is a valid
+            # state, so it must never be power-cycled.
+            sim_failed_unmatched = False
 
             try:
                 msg = Message(
@@ -1997,9 +2019,31 @@ class ModemStateMachine:
                             logger.debug(f"Comparing device '{physdev_uid}' with target '{target_modem_id}'",
                                         extra={'interface_number': self.interface_number})
 
+                            if not re.fullmatch(r'modem\d+', str(physdev_uid)):
+                                modem_props = managed_objects.get(path, {}).get(
+                                    MODEM_INTERFACE, {})
+                                mm_state, failed_reason = (
+                                    getattr(v, 'value', v) for v in (
+                                        modem_props.get('State'),
+                                        modem_props.get('StateFailedReason')))
+                                if mm_state == -1 and failed_reason in (2, 3):
+                                    sim_failed_unmatched = True
+                                if path not in unmatched_reported:
+                                    unmatched_reported.add(path)
+                                    logger.warning(
+                                        "ModemManager exposes a modem without a "
+                                        "modem<N> UID (Device=%s, state=%s, "
+                                        "failed_reason=%s); udev "
+                                        "ID_MM_PHYSDEV_UID was missing when it "
+                                        "was probed",
+                                        physdev_uid, mm_state, failed_reason,
+                                        extra={'interface_number': self.interface_number,
+                                               'modem_path': path})
+
                             if physdev_uid == target_modem_id:
                                 # MODEM FOUND! Get additional info for logging
                                 device = physdev_uid
+                                self._mm_restart_attempts = 0
 
                                 self.proxy = proxy
                                 self.modem_path = path
@@ -2066,15 +2110,15 @@ class ModemStateMachine:
             # through to the gated hardware reset below.
             if (scan_ok
                     and not getattr(self, '_admin_disabled', False)
-                    and mm_restart_attempts < mm_restart_max
+                    and self._mm_restart_attempts < mm_restart_max
                     and time.monotonic() >= next_mm_restart_at):
-                mm_restart_attempts += 1
+                self._mm_restart_attempts += 1
                 next_mm_restart_at = time.monotonic() + mm_restart_interval_s
                 logger.warning(
                     "ModemManager exposes no modem after %.0fs — restarting "
                     "ModemManager only (attempt %d/%d) before any hardware reset",
                     time.monotonic() - scan_start,
-                    mm_restart_attempts, mm_restart_max,
+                    self._mm_restart_attempts, mm_restart_max,
                     extra={'interface_number': self.interface_number,
                            'scan_count': scan_count})
                 # Raise the scan-stall watchdog for the bounded restart window
@@ -2125,9 +2169,25 @@ class ModemStateMachine:
             # (_reset_failover_counters).  The board GPIO PERST is the reset
             # that actually un-wedges a modem whose command stack is hung, so we
             # prefer it and do NOT let a routine scan restart ModemManager
-            # (allow_nuclear=False).
+            # (allow_nuclear=False).  A modem that MM does expose (without our
+            # UID) but reports FAILED for a missing/bad SIM is never reset: no
+            # SIM is a valid state, and a power cycle cannot supply one.
             if (scan_ok
                     and not getattr(self, '_admin_disabled', False)
+                    and sim_failed_unmatched
+                    and time.monotonic() >= next_escalation_at):
+                # Re-check no more than once per cooldown window, like a
+                # blocked reset below, so this is logged once per window.
+                next_escalation_at = (time.monotonic()
+                                      + self.reset_cooldown_seconds)
+                logger.warning(
+                    "Not escalating to a hardware reset: the unmatched modem is "
+                    "FAILED with no usable SIM, which a reset cannot fix",
+                    extra={'interface_number': self.interface_number,
+                           'scan_count': scan_count})
+            elif (scan_ok
+                    and not getattr(self, '_admin_disabled', False)
+                    and not sim_failed_unmatched
                     and time.monotonic() >= next_escalation_at):
                 if self._is_reset_allowed():
                     logger.warning(
@@ -6695,6 +6755,11 @@ class ModemStateMachine:
 
         if self._bearer_down_since is None:
             self._bearer_down_since = now
+
+        # The bearer no longer owns wwanN: hold the link down (unless a
+        # dial-on-demand idle keeps it up for redial triggers)
+        self._bearer_link_owned = False
+        self._enforce_link_guard(f'bearer down: {reason}')
 
         # The current session is over — invalidate the usage baseline so it is
         # not reused for a different session/slot.
@@ -16361,7 +16426,7 @@ class ModemStateMachine:
              '_sim_missing_watch_task', '_bearer_disconnect_timer',
              '_lease_sweep_task',
              '_bridging_netlink_task', '_bridging_reconciliation_task',
-             '_bridging_ndp_task'),
+             '_bridging_ndp_task', '_link_guard_task'),
             reason='fsm_shutdown')
         self._failed_retry_operation_started_at = 0.0
 
@@ -17684,6 +17749,12 @@ class ModemStateMachine:
         """Ensure Linux network interface is UP"""
         if not self.interface_management_enabled:
             return
+        if self._link_guard_applies():
+            # No bearer owns the link yet; _apply_bearer_ip_configuration
+            # raises it once the bearer has addresses.
+            logger.debug("Not raising wwan%d: no connected data bearer", self.interface_number,
+                        extra={'interface_number': self.interface_number})
+            return
 
         try:
             # Use predictable mapping: interface_number 0 -> wwan0, 1 -> wwan1, etc.
@@ -18488,6 +18559,119 @@ class ModemStateMachine:
             reason, '_initiate_sim_failover',
             switch_reason=reason,
             event_type='registration_flap_failover')
+
+    def _link_guard_applies(self) -> bool:
+        """True while wwanN must be held down: no bearer owns the link.
+
+        dial-on-demand is exempt: it keeps the link UP with a stale address
+        while idle so locally-originated traffic still has a route that can
+        trigger a redial.
+        """
+        return (not getattr(self, '_bearer_link_owned', False)
+                and getattr(self, 'connection_mode', 'always-on') != 'dial-on-demand'
+                and not getattr(self, '_shutting_down', False))
+
+    def _enforce_link_guard(self, reason: str) -> None:
+        """Set wwanN DOWN if it is up with no connected data bearer.
+
+        Synchronous on purpose: no await between checking ownership and
+        lowering the link, so a concurrent bearer bring-up (which claims
+        ownership before raising the link) can never be undone by a stale
+        decision.  Applies whatever raised the link: a commit, a manual
+        `ip link set up`, or another component.
+        """
+        if not self._link_guard_applies():
+            return
+        interface_name = f"wwan{self.interface_number}"
+        try:
+            flags = int(open(f'{SYSFS_NET}/{interface_name}/flags').read().strip(), 16)
+        except (OSError, ValueError):
+            return
+        if not flags & 0x1:  # IFF_UP
+            return
+        logger.warning(
+            "%s is up with no connected data bearer (%s); setting it DOWN so "
+            "its default route stays inactive",
+            interface_name, reason,
+            extra={'interface_number': self.interface_number, 'reason': reason})
+        try:
+            subprocess.run(['ip', 'link', 'set', 'dev', interface_name, 'down'],
+                           capture_output=True, timeout=5, check=True)
+        except (OSError, subprocess.SubprocessError) as e:
+            logger.error(f"Link guard could not set {interface_name} DOWN: {e}",
+                        extra={'interface_number': self.interface_number})
+
+    @staticmethod
+    def _link_events(data: bytes):
+        """Yield (ifname, flags) for each RTM_NEWLINK message in a netlink read."""
+        RTM_NEWLINK = 16
+        IFLA_IFNAME = 3
+        NLMSG_HDRLEN = 16
+        IFINFOMSG_LEN = 16
+        offset = 0
+        while offset + NLMSG_HDRLEN <= len(data):
+            nlmsg_len, nlmsg_type, _, _, _ = struct.unpack_from('=IHHII', data, offset)
+            if nlmsg_len < NLMSG_HDRLEN or offset + nlmsg_len > len(data):
+                return
+            if nlmsg_type == RTM_NEWLINK and nlmsg_len >= NLMSG_HDRLEN + IFINFOMSG_LEN:
+                flags = struct.unpack_from('=I', data, offset + NLMSG_HDRLEN + 8)[0]
+                attr_offset = offset + NLMSG_HDRLEN + IFINFOMSG_LEN
+                while attr_offset + 4 <= offset + nlmsg_len:
+                    rta_len, rta_type = struct.unpack_from('=HH', data, attr_offset)
+                    if rta_len < 4:
+                        break
+                    if rta_type == IFLA_IFNAME:
+                        name = data[attr_offset + 4:attr_offset + rta_len].rstrip(b'\x00')
+                        yield name.decode('ascii', errors='replace'), flags
+                        break
+                    attr_offset += (rta_len + 3) & ~3
+            offset += (nlmsg_len + 3) & ~3
+
+    async def _link_guard_watch(self):
+        """Watch wwanN link changes and hold the link down without a bearer."""
+        NETLINK_ROUTE = 0
+        RTMGRP_LINK = 1
+        interface_name = f"wwan{self.interface_number}"
+
+        sock = None
+        try:
+            sock = socket.socket(socket.AF_NETLINK, socket.SOCK_DGRAM, NETLINK_ROUTE)
+            sock.bind((0, RTMGRP_LINK))
+            sock.setblocking(False)
+            loop = asyncio.get_event_loop()
+            # A link raised before the watch started produces no event
+            self._enforce_link_guard('found up at start')
+
+            while True:
+                future = loop.create_future()
+
+                def _on_readable():
+                    if not future.done():
+                        future.set_result(None)
+
+                loop.add_reader(sock.fileno(), _on_readable)
+                try:
+                    await future
+                finally:
+                    loop.remove_reader(sock.fileno())
+
+                try:
+                    data = sock.recv(65535)
+                except BlockingIOError:
+                    continue
+
+                for name, flags in self._link_events(data):
+                    if name == interface_name and flags & 0x1:
+                        self._enforce_link_guard('link raised')
+
+        except asyncio.CancelledError:
+            pass
+        except Exception as e:
+            logger.error("WWAN link guard watch error: %s", e,
+                        extra={'interface_number': self.interface_number})
+        finally:
+            if sock is not None:
+                sock.close()
 
     async def _set_interface_down(self):
         """Set the network interface DOWN"""
@@ -20649,7 +20833,9 @@ class ModemStateMachine:
 
             # Ensure interface is UP before applying IP configuration.
             # Routes cannot be installed on a DOWN interface
-            # ("Nexthop has invalid gateway").
+            # ("Nexthop has invalid gateway").  Claim the link first so the
+            # link guard does not lower it again.
+            self._bearer_link_owned = True
             result = await asyncio.create_subprocess_exec(
                 'ip', 'link', 'set', 'dev', interface_name, 'up',
                 stdout=asyncio.subprocess.PIPE,

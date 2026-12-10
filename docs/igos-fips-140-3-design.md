@@ -340,7 +340,10 @@ configd-inspect/test clean):**
     so the override disables `ml` too; strongSwan 5.9 has no such plugin and
     ignores the entry. ML-KEM is not in the validated provider (3.1.2), and the
     `dh-group 33-35` / `pfs dh-group33-35` values it backs are absent from the
-    approved allow-lists, so they are also rejected at commit. The on-target
+    approved allow-lists, so they are also rejected at commit. The hybrid
+    options `ike-group <x> post-quantum` and `proposal <n>
+    additional-key-exchange` are rejected under FIPS too (`reject_under_fips`,
+    so they also block turning FIPS on). The on-target
     "only the `openssl` plugin" check below was done on 5.9 and must be repeated on
     strongSwan 6 (`sudo swanctl --stats` lists loaded plugins; `ipsec statusall`
     needs the `stroke` plugin, which 6.0 no longer enables by default).
@@ -528,7 +531,7 @@ traced yet. Treat ⚠audit as "must be looked at", not "confirmed non-compliant"
 | **VRRP auth** ([`high-availability`](../interface-definitions/high-availability.xml.in)) | `authentication type` = `plaintext-password \| ah` (AH = HMAC-MD5) | **LANDED** — whole-feature reject | Both forms non-approved (plaintext / AH-HMAC-MD5), keepalived native crypto (no OpenSSL backstop), and VRRPv3 drops authentication entirely — no approved alternative. Under FIPS, [high-availability.py](../src/conf_mode/high-availability.py) `verify()` rejects a VRRP group's `authentication` via `fips.reject_feature`. |
 | **TLS version floor** | shared [`tls-version-min.xml.i`](../interface-definitions/include/tls-version-min.xml.i) allows **1.0/1.1**/1.2/1.3 (openvpn tls, openconnect) | **LANDED** | Under FIPS, `verify()` rejects an explicit `tls-version-min` of `1.0`/`1.1` on both consumers via `reject_unapproved` ([interfaces_openvpn.py](../src/conf_mode/interfaces_openvpn.py), [vpn_openconnect.py](../src/conf_mode/vpn_openconnect.py)); shared policy leaf `tls-version-min` (approved `1.2`/`1.3`) + grammar-drift test. OpenVPN is OpenSSL-backed (provider also blocks <1.2 at runtime); **openconnect is GnuTLS (no provider backstop)** so the config gate is the real enforcement there — its grammar already defaults to `1.2`, so unset is safe and this is reject-only. |
 | **TLS consumers** (sstp, sstpc, syslog, email, container, zabbix, salt) | none expose a cipher-list CLI leaf (unlike SSH/HTTPS/haproxy) | **RE-AUDITED 2026-11-09** — OpenSSL consumers now covered by system-wide groups; **GnuTLS/Go consumers remain out of boundary** | The earlier "provider auto-enforces, no code" verdict was **incomplete**: the FIPS provider rejects non-approved *ciphers* but still implements **X25519/X448**, so every OpenSSL service using default groups negotiated X25519 (verified: nginx GUI). Fixed system-wide — see "TLS key-exchange groups" below. Re-audit by TLS stack (binaries checked with `ldd` on target): **OpenSSL → covered by system_default** (no VyOS template overrides groups): nginx, openvpn, haproxy, hostapd/wpa_supplicant (EAP-TLS), kea-dhcp-ddns, snmpd, rsyslog (`lmnsd_ossl`), salt + Flask + **igos `cloud-proxy`** (Python `ssl`), zabbix_agent2 (Go + OpenSSL via cgo), serial IOLAN `iol_*` daemons; stunnel is covered explicitly (it hard-codes its own curves). **Not OpenSSL — outside the validated module regardless of groups:** **ocserv** (GnuTLS; gated only by the TLS-version floor), **`system email` / msmtp** (GnuTLS — *new finding*), **podman** registry TLS (Go `crypto/tls`), chronyd NTS (GnuTLS — already rejected). sstp/sstpc are whole-feature rejected. **Resolved 2026-11-09:** `system email` → **whole-feature reject** under FIPS; container **registry pulls removed** (see "Container images" row); ocserv still open (GnuTLS, TLS-version floor only); `cloud-proxy` **in progress — fix on branch, not merged** (see its row). |
-| **TLS key-exchange groups (system-wide)** | [`openssl.cnf.j2`](../data/templates/openssl/openssl.cnf.j2) `ssl_conf → system_default` | **LANDED** | The FIPS provider (3.1.2) still implements **X25519/X448**, which are not approved for key establishment (SP 800-56A: NIST P-curves + safe-prime FFDHE), and OpenSSL's default group list leads with X25519 — verified on target that nginx negotiated **X25519** with a default client and accepted X448. Under FIPS the template now emits `Groups = P-256:P-384:P-521:ffdhe2048:ffdhe3072:ffdhe4096`, `TLS.MinProtocol = TLSv1.2`, `DTLS.MinProtocol = DTLSv1.2` and (added with the syslog fix) a TLS 1.2 `CipherString = @SECLEVEL=2:kECDHE:kDHE:!aNULL:!eNULL:!kRSA:!aDSS:!SHA1:!AESCCM8:!CAMELLIA:!ARIA:!SEED` — the FIPS provider does **not** strip static-RSA key transport (PKCS#1 v1.5, disallowed by SP 800-131A Rev2 after 2023; no forward secrecy), HMAC-SHA1 CBC, DSS, anonymous or CCM8 suites, and OpenSSL DEFAULT offered them (verified on target) (the `TLS.`/`DTLS.` prefixes keep DTLS contexts valid), values from emit-only policy leaves `system openssl tls groups` / `… tls min-protocol` / `… dtls min-protocol`, rendered by [system_option.py](../src/conf_mode/system_option.py). Mirrors RHEL's FIPS crypto-policy group set. Verified on target: nginx now rejects X25519/X448 (TLS 1.2 and 1.3), a default client negotiates **P-256**, FFDHE works, TLS 1.1 refused, DTLS handshake unaffected, GUI + Flask→API TLS unaffected. Services that hard-code their own groups bypass `system_default` and need explicit settings (stunnel — done). |
+| **TLS key-exchange groups (system-wide)** | [`openssl.cnf.j2`](../data/templates/openssl/openssl.cnf.j2) `ssl_conf → system_default` | **LANDED** | The FIPS provider (3.1.2) still implements **X25519/X448**, which are not approved for key establishment (SP 800-56A: NIST P-curves + safe-prime FFDHE), and OpenSSL's default group list leads with X25519 — verified on target that nginx negotiated **X25519** with a default client and accepted X448. Under FIPS the template now emits `Groups = P-256:P-384:P-521:ffdhe2048:ffdhe3072:ffdhe4096`, `TLS.MinProtocol = TLSv1.2`, `DTLS.MinProtocol = DTLSv1.2` and (added with the syslog fix) a TLS 1.2 `CipherString = @SECLEVEL=2:kECDHE:kDHE:!aNULL:!eNULL:!kRSA:!aDSS:!SHA1:!AESCCM8:!CAMELLIA:!ARIA:!SEED` — the FIPS provider does **not** strip static-RSA key transport (PKCS#1 v1.5, disallowed by SP 800-131A Rev2 after 2023; no forward secrecy), HMAC-SHA1 CBC, DSS, anonymous or CCM8 suites, and OpenSSL DEFAULT offered them (verified on target) (the `TLS.`/`DTLS.` prefixes keep DTLS contexts valid), groups from CLI `system openssl tls-groups` (FIPS-approved values only; unset → policy default), protocol floors from emit-only policy leaves `system openssl tls min-protocol` / `… dtls min-protocol`, rendered by [system_option.py](../src/conf_mode/system_option.py). Mirrors RHEL's FIPS crypto-policy group set. Verified on target: nginx now rejects X25519/X448 (TLS 1.2 and 1.3), a default client negotiates **P-256**, FFDHE works, TLS 1.1 refused, DTLS handshake unaffected, GUI + Flask→API TLS unaffected. Services that hard-code their own groups bypass `system_default` and need explicit settings (stunnel — done). |
 | **System email** | [`system email`](../interface-definitions/system_email.xml.in) → msmtp | **LANDED** — whole-feature reject | `ldd` on target: msmtp is built against **GnuTLS**, not the validated OpenSSL module, so SMTP TLS/auth can't be performed in an approved manner and `openssl.cnf` can't govern it. `reject_under_fips` entry + `remove_node`, and `fips.reject_feature` in [system_email.py](../src/conf_mode/system_email.py) `verify()`. |
 | **Container images** | `add`/`update`/`generate container image`; podman | **LANDED** — registry pulls removed, containers still run | Registry pulls use podman's **Go `crypto/tls`** (outside the module). Conf-mode never pulls (a missing image is warned and skipped), so the pull points are op-mode: under FIPS [container.py](../src/op_mode/container.py) `add_image` accepts only **local transports** (`docker-archive:`, `oci-archive:`, `oci:`, `dir:`, `containers-storage:` — e.g. `add container image docker-archive:/config/images/x.tar`) and rejects registry references; `update container image` (moved from inline XML to `update_image()`) is rejected; `generate container image` builds with `--pull=never` (local base images only). Safety net: [containers.conf.j2](../data/templates/container/containers.conf.j2) pins `pull_policy = "never"` under FIPS so `podman run` can never fetch implicitly. Running containers are unaffected (their workloads are outside the appliance's module claim). |
 | **Syslog TLS** | [`system syslog remote <x> tls`](../interface-definitions/system_syslog.xml.in) → rsyslog `lmnsd_ossl` (OpenSSL) | **LANDED** | Live-tested on target (throwaway rsyslog → permissive non-FIPS server). **x509 modes** use OpenSSL DEFAULT, which offered static-RSA key transport + HMAC-SHA1 CBC suites (and X25519 before the groups fix) → fixed system-wide by the `CipherString` + `Groups` in `system_default`; re-tested: offers only ECDHE/DHE + AES-GCM/CCM/CBC-SHA2, P-curves/FFDHE, messages delivered. **`auth-mode anon`** — *the grammar default* — makes rsyslog **override** the cipher list with **anonymous `ADH-*`/`AECDH-*`**, `DHE-DSS-*` and CCM8 suites (no peer authentication; FIPS provider allows them as the primitives are approved) → under FIPS [system_syslog.py](../src/conf_mode/system_syslog.py) rejects `anon` (explicit or defaulted) with a remedy to use certvalid/name/fingerprint + ca-certificate. **Fingerprint mode:** rsyslog accepts SHA-1 *and* SHA-256 fingerprints (verified: correct SHA256 delivers, wrong SHA256 rejected) → under FIPS every `permitted-peer` must be `SHA256:`; grammar help updated. |
@@ -720,7 +723,8 @@ is set — `system login radius`, `service pppoe-server`, `service ipoe-server`,
 (WPA-Enterprise), `vpn ipsec` (EAP-RADIUS) — plus `system login tacacs`, and a
 central fips-enable gate. Paths are data-driven (`reject_under_fips` in the
 policy). This stays a hard reject until/unless RadSec (`radsecproxy`, §8.8) is
-implemented.
+implemented. **2026-12-09:** done for `system login`: only `system login
+radius server` (classic) is rejected; `radsec-server` is allowed (§8.8).
 
 **NOT audited (out of this tree / needs owner):** kernel-space crypto beyond the
 `fips=1` posture, disk/LUKS at-rest (if any), and any crypto inside third-party
@@ -1024,7 +1028,7 @@ do; Microsoft NPS is believed not to — it would need a `radsecproxy` in front)
 
 | Package | Source today | Change |
 |---|---|---|
-| `radsecproxy` | stock Debian (1.9.2 in bookworm) | add to `vyos-1x` Depends; no build |
+| `radsecproxy` | Debian 1.11.5 rebuilt for bookworm (bookworm's 1.9.2 lacks `ServerName`, SNI, certificate reload; see [igos-radsec-design.md](igos-radsec-design.md) §3.1) | vyos-build rebuild; add to `vyos-1x` Depends |
 | hostapd | vyos-build `scripts/package-build/hostap` (upstream git `525bbfca3`; target `2.11-1020-g525bbfca3`) | patch (option C) via the `series` list `build.sh` writes; optionally enable upstream's "preliminary RADIUS/TLS" (2.11) — not found in the current binary |
 | accel-ppp-ng | vyos-build `linux-kernel/build-accel-ppp-ng.sh` | patch (option C) — only if IPoE RADIUS under FIPS is wanted |
 | strongSwan | vyos-build (`5.9.11-2+vyos0`; `6.0.7-1+vyos0` with the strongSwan 6 update) | none — `fips_plugins.conf.j2` change in vyos-1x |
@@ -1913,8 +1917,18 @@ in FIPS mode; a discrete certed TPM re-enables it (cite its cert alongside
 hard-coded disable. *Decision: per-SKU hardware choice.*
 
 ### 8.8 RADIUS / TACACS+ and RadSec (§4.1)
-Classic RADIUS and TACACS+ are MD5-based and non-approvable; the tree has **no
-RadSec** today (all RADIUS is classic UDP via `pam_radius_auth` / accel-ppp).
+The RadSec design for both builds (CLI, `radsecproxy` layout, phasing) is in
+[igos-radsec-design.md](igos-radsec-design.md).
+
+**Update 2026-12-09:** RadSec is implemented for `system login` and allowed
+under FIPS (`system login radius radsec-server`; classic `server` refused);
+verified on a FIPS unit. Details:
+[igos-radsec-design.md](igos-radsec-design.md) §5, §12. The lab still has to
+confirm the "MD5 inside TLS is a non-security function" position below.
+Other RADIUS consumers remain rejected until their RadSec phase.
+
+Classic RADIUS and TACACS+ are MD5-based and non-approvable; the tree had **no
+RadSec** until 2026-12-09 (all RADIUS was classic UDP via `pam_radius_auth` / accel-ppp).
 Decisions: (a) confirm the FIPS-mode auth posture is **SAML-only for admin login**
 with RADIUS/TACACS+ rejected; (b) whether broadband/subscriber use cases require
 RADIUS under FIPS — if so, implement **RadSec via a local `radsecproxy`** (package
@@ -2021,9 +2035,9 @@ feasibility"):
     added to `packages` (**DONE**); add to other FIPS-capable flavors as needed.
   - **`scripts/package-build-iGOS/openssl-3.5/`** — **unchanged** (base library;
     no `enable-fips`, no `fips.so`).
-  - **`radsecproxy`** (conditional, §4.1/§8.8) — stock Debian package (1.9.2), so
-    no package build; add to the image / `vyos-1x` Depends if RADIUS is required
-    under FIPS. The OpenSSL-linked RADIUS clients additionally need an MD5 source:
+  - **`radsecproxy`** (§4.1/§8.8) — Debian 1.11.5 rebuilt for bookworm (decided
+    2026-12-08, [igos-radsec-design.md](igos-radsec-design.md) §3.1); add to
+    `vyos-1x` Depends. RadSec is wanted in both builds, not only under FIPS. The OpenSSL-linked RADIUS clients additionally need an MD5 source:
     a **hostap** patch in `scripts/package-build/hostap` and, for IPoE, an
     **accel-ppp-ng** patch (§4.1 "RadSec feasibility").
   - **Kernel config (Phase 4, §8.3)** — `CONFIG_CRYPTO_FIPS=y`

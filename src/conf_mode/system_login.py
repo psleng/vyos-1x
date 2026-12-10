@@ -57,6 +57,7 @@ from vyos.configdiff import get_config_diff
 from vyos.system.hardware import get_nvmem_password
 from vyos import ConfigError
 from vyos import fips
+from vyos import radsec
 from vyos import airbag
 
 airbag.enable()
@@ -220,6 +221,11 @@ def get_config(config=None):
     # same for RADIUS
     if login.from_defaults(['radius']):
         del login['radius']
+    # RADIUS over RadSec: the shared server definitions
+    if dict_search('radius.radsec_server', login):
+        login['radsec'] = conf.get_config_dict(
+            ['system', 'radsec'], key_mangling=('-', '_'), get_first_key=True,
+            no_tag_node_value_mangle=True, with_recursive_defaults=True)
     # enhanced policy
     if login.from_defaults(['enhanced_policy']):
         del login['enhanced_policy']
@@ -276,8 +282,13 @@ def verify(login):
     )
     # PERLE: End - get enhanced-policy config.
     if 'fips' in login:
-        if 'radius' in login:
-            fips.reject_feature('RADIUS (system login)')
+        # Classic RADIUS (MD5 over UDP) has no approved form; RadSec does:
+        # TLS from the validated module, MD5 inside it a non-security function
+        if 'server' in login.get('radius', {}):
+            fips.reject_feature(
+                'RADIUS over UDP (system login)',
+                'Use "system login radius radsec-server" (RADIUS over TLS), '
+                'or disable FIPS.')
         if 'tacacs' in login:
             fips.reject_feature('TACACS+ (system login)')
         # Reject an operator-supplied encrypted-password that uses a
@@ -568,8 +579,23 @@ def verify(login):
             'Only one of RADIUS, TACACS+ or SAML can be used at the same time!'
         )
 
+    # RADIUS over RadSec: through the local proxy instance only
+    radsec_servers = dict_search('radius.radsec_server', login)
+    if radsec_servers:
+        if 'server' in login['radius']:
+            raise ConfigError(
+                'RADIUS "server" and "radsec-server" cannot be used together')
+        for option in ('source_address', 'vrf'):
+            if option in login['radius']:
+                raise ConfigError(
+                    f'RADIUS {option.replace("_", "-")} does not apply to '
+                    '"radsec-server"; use "system radsec source-address"')
+        radsec.verify_consumer('system login radius', radsec_servers,
+                               login.get('radsec'), login.get('pki'),
+                               fips_mode='fips' in login)
+
     # At lease one RADIUS server must not be disabled
-    if 'radius' in login:
+    if 'radius' in login and not radsec_servers:
         if 'server' not in login['radius']:
             raise ConfigError('No RADIUS server defined!')
         sum_timeout: int = 0
@@ -756,6 +782,13 @@ def generate(login):
                     pass
 
     ### RADIUS based user authentication
+    login['radsec_changed'] = False
+    if dict_search('radius.radsec_server', login):
+        login['radsec_client'] = radsec.client_settings('login', login['radsec'])
+        login['radsec_changed'] = radsec.write_instance(
+            'login', login['radius']['radsec_server'], login['radsec'],
+            login.get('pki', {}))
+
     if 'radius' in login:
         render(
             radius_config_file,
@@ -1113,6 +1146,12 @@ def apply(login):
 
             except Exception as e:
                 raise ConfigError(f'Deleting user "{user}" raised exception: {e}')
+
+    # RadSec proxy for RADIUS login: up before PAM starts using it
+    if dict_search('radius.radsec_server', login):
+        radsec.start_instance('login', login['radsec_changed'])
+    else:
+        radsec.remove_instance('login')
 
     # Enable/disable RADIUS in PAM configuration
     cmd('pam-auth-update --disable radius-mandatory radius-optional')

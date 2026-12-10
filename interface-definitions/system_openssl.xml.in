@@ -1,0 +1,16 @@
+<?xml version="1.0"?>
+<interfaceDefinition>
+  <node name="system">
+    <children>
+      <node name="openssl" owner="${vyos_conf_scripts_dir}/system_option.py">
+        <properties>
+          <help>System-wide OpenSSL defaults (services that don't set their own)</help>
+          <priority>9999</priority>
+        </properties>
+        <children>
+          #include <include/tls-groups.xml.i>
+        </children>
+      </node>
+    </children>
+  </node>
+</interfaceDefinition>

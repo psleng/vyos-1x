@@ -61,6 +61,11 @@ server {
 {% if cipher_suite_tls13 is vyos_defined %}
     ssl_conf_command Ciphersuites {{ cipher_suite_tls13 | join(':') }};
 {% endif %}
+{% if tls_groups is vyos_defined %}
+    # Key exchange groups ("service https tls-groups"); unset, the system list
+    # ("system openssl tls-groups") or OpenSSL's defaults apply
+    ssl_ecdh_curve {{ tls_groups | join(':') }};
+{% endif %}
 
 {% if flask_conf_exist %}
     include /etc/nginx/flask.conf;

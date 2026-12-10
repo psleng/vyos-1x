@@ -15,12 +15,16 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import fcntl
+import os
 import re
 import shutil
+import signal
 import subprocess
 import sys
+import syslog
 import tarfile
 import tempfile
+import threading
 import time
 import zipfile
 from contextlib import contextmanager
@@ -63,8 +67,13 @@ SYSFS_NET = Path('/sys/class/net')
 SYSFS_USB = Path('/sys/bus/usb/devices')
 USB_WAIT_TIMEOUT = 30.0
 USB_POLL_INTERVAL = 0.25
+USB_SETTLE_SECONDS = 3.0
 DEFAULT_CACHE_ARCHIVES = 2
 DEFAULT_CACHE_SIZE_MIB = 512
+FLASH_FAILED_RECOVERY = (
+    'Firmware installation failed after the flasher started; cellular service is down.\n'
+    'The modem may be in download mode. Reboot the router to recover it, then retry the update.'
+)
 
 
 def _get_archive_cache(retention_only=False):
@@ -219,6 +228,36 @@ def _get_modem_serial_ports(usb_device: Path) -> list[Path]:
     return [port for port in ports if port.exists()]
 
 
+def _wait_for_settled_usb_device(
+    identity: dict[str, str], settle: float = USB_SETTLE_SECONDS, timeout: float = USB_WAIT_TIMEOUT
+) -> Path:
+    """Wait until the captured modem has kept the same USB enumeration for ``settle`` seconds.
+
+    A modem switching to download mode can re-enumerate more than once; a
+    flasher that connects mid re-enumeration fails its handshake.
+    """
+    deadline = time.monotonic() + timeout
+    previous = None
+    stable_since = 0.0
+    while True:
+        device = _resolve_usb_device(identity, timeout=max(0.0, deadline - time.monotonic()))
+        try:
+            devnum = (device / 'devnum').read_text().strip()
+        except OSError:
+            devnum = None
+        snapshot = (device, devnum, tuple(_get_modem_serial_ports(device)))
+        now = time.monotonic()
+        if snapshot != previous:
+            previous, stable_since = snapshot, now
+        elif now - stable_since >= settle:
+            return device
+        if now >= deadline:
+            raise vyos.opmode.DataUnavailable(
+                f'Modem USB device {identity["path"]} kept re-enumerating; firmware was not flashed'
+            )
+        time.sleep(USB_POLL_INTERVAL)
+
+
 def _get_uxfp_diagnostic_port(firmware_path: Path, usb_device: Path) -> Path:
     """Return the UXFP reported diagnostic port for one physical modem."""
     modem_ports = set(_get_modem_serial_ports(usb_device))
@@ -244,13 +283,17 @@ def _get_uxfp_diagnostic_port(firmware_path: Path, usb_device: Path) -> Path:
     return matching_ports[0]
 
 
-def _get_tfl_diagnostic_port(firmware_path: Path, usb_device: Path) -> Path:
-    """Validate the TFL package against an explicitly selected modem port."""
+def _get_tfl_port(usb_device: Path) -> Path:
+    """Return the TFL port of one physical modem: its highest-numbered tty."""
     modem_ports = _get_modem_serial_ports(usb_device)
     if not modem_ports:
         raise vyos.opmode.DataUnavailable(f'No serial ports were found below {usb_device}')
+    return max(modem_ports, key=lambda port: int(re.search(r'\d+$', port.name).group()))
 
-    diagnostic_port = max(modem_ports, key=lambda port: int(re.search(r'\d+$', port.name).group()))
+
+def _get_tfl_diagnostic_port(firmware_path: Path, usb_device: Path) -> Path:
+    """Validate the TFL package against an explicitly selected modem port."""
+    diagnostic_port = _get_tfl_port(usb_device)
 
     # TFL requires --force whenever --port is explicit, including dry runs.
     # Publisher trust and modem model/revision were checked before this point.
@@ -413,11 +456,15 @@ def _get_compatible_firmware(
             'hardware_revision': selected['hardware_revision'],
             'modem': modem_identity,
         }
-    raise vyos.opmode.DataUnavailable(
+    error = vyos.opmode.DataUnavailable(
         f'No available firmware JSON map matches '
         f'{modem_identity["manufacturer"]} {model} '
         f'hardware revision {hardware_revision}'
     )
+    # A permanent result, not a failed check. Kept a plain DataUnavailable:
+    # the API reports op-mode errors by exact class name.
+    error.no_catalog_match = True
+    raise error
 
 
 def _ensure_qcserial_kernel_module_loaded() -> None:
@@ -439,37 +486,98 @@ def _ensure_qcserial_kernel_module_loaded() -> None:
     raise vyos.opmode.DataUnavailable('qcserial kernel module did not load')
 
 
-def _run_uxfp_installer(command: list[str], on_started=None) -> tuple[int, str]:
-    """Run UXFP and display output beginning with the flashing workflow."""
-    process = subprocess.Popen(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+def _say(text: str) -> None:
+    """Print without failing once the terminal has gone (dropped SSH session)."""
+    try:
+        print(text, flush=True)
+    except OSError:
+        pass
+
+
+def _confirm(question: str, default: bool = False) -> bool:
+    """Ask a yes/no question, refusing when nobody can answer it.
+
+    Without a terminal (HTTP API, ``ssh host 'command'``) stdin is at EOF or
+    never answers, and ask_yes_no() would loop forever while the firmware lock
+    is held.
+    """
+    if not sys.stdin or not sys.stdin.isatty():
+        raise vyos.opmode.IncorrectValue(
+            f'Cannot ask "{question}" without an interactive terminal; nothing was changed'
+        )
+    return ask_yes_no(question, default=default)
+
+
+@contextmanager
+def _flash_signals_deferred():
+    """Keep a running flash alive through hangup, stop and Ctrl-C.
+
+    Interrupting here would delete the payload under the flasher and release
+    the firmware lock while the modem is mid-flash.  Signal handlers can only
+    be changed on the main thread; the HTTP API runs op-mode calls elsewhere
+    and has no terminal to lose.
+    """
+    if threading.current_thread() is not threading.main_thread():
+        yield
+        return
+
+    def defer(signum, frame):
+        # os.write: print() here could re-enter a buffered write in progress.
+        try:
+            os.write(1, b'\nFirmware flash in progress; it cannot be interrupted. Waiting for it to finish...\n')
+        except OSError:
+            pass
+
+    signals = (signal.SIGHUP, signal.SIGTERM, signal.SIGINT)
+    previous = {signum: signal.signal(signum, defer) for signum in signals}
+    try:
+        yield
+    finally:
+        for signum, handler in previous.items():
+            signal.signal(signum, handler)
+
+
+def _run_flasher(command: list[str], on_started=None, show_from: bytes | None = None) -> tuple[int, str]:
+    """Run a flasher to completion and relay its output.
+
+    It gets its own session so the terminal's hangup and Ctrl-C never reach
+    it, and its output is drained to the end even after our terminal is gone,
+    so it never blocks on, or dies writing to, a closed pipe.  Output before
+    ``show_from`` is not shown.  Returns the exit code and any output that did
+    not reach the terminal.
+    """
+    process = subprocess.Popen(
+        command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True
+    )
     if on_started is not None:
         on_started()
+    syslog.syslog(syslog.LOG_WARNING, f'WWAN firmware flash started: {" ".join(command)}')
+
     output = bytearray()
-    display_output = False
-    marker = b'[+] checking connected devices...'
-
-    if process.stdout is None:
-        raise vyos.opmode.InternalError('Unable to read UXFP output')
-
-    while chunk := process.stdout.read(4096):
-        previous_length = len(output)
+    shown = show_from is None
+    echo = True
+    while chunk := process.stdout.read1(4096):
+        start = len(output)
         output.extend(chunk)
-        if not display_output:
-            marker_position = output.find(marker)
-            if marker_position >= 0:
-                display_output = True
-                visible_output = output[marker_position:]
-            else:
+        if not shown:
+            position = output.find(show_from)
+            if position < 0:
                 continue
-        else:
-            visible_output = output[previous_length:]
-
-        sys.stdout.write(visible_output.decode(errors='replace'))
-        sys.stdout.flush()
+            shown, start = True, position
+        if echo:
+            try:
+                sys.stdout.write(output[start:].decode(errors='replace'))
+                sys.stdout.flush()
+            except OSError:
+                echo = False
 
     return_code = process.wait()
-    error_output = '' if display_output else output.decode(errors='replace')
-    return return_code, error_output
+    syslog.syslog(
+        syslog.LOG_WARNING if return_code == 0 else syslog.LOG_ERR,
+        f'WWAN firmware flash finished with exit code {return_code}: {" ".join(command)}',
+    )
+    unseen = '' if shown and echo else output.decode(errors='replace')
+    return return_code, unseen
 
 
 def _run_firmware_installer(
@@ -490,22 +598,20 @@ def _run_firmware_installer(
         raise vyos.opmode.IncorrectValue(f'Unsupported WWAN firmware type: {firmware_type}')
 
     try:
-        if firmware_type == 'uxfp':
-            return_code, output = _run_uxfp_installer(command, on_started=on_started)
-        else:
-            process = subprocess.Popen(command, stderr=subprocess.PIPE)
-            if on_started is not None:
-                on_started()
-            _, error_output = process.communicate()
-            return_code = process.returncode
-            output = error_output.decode(errors='replace') if error_output else ''
+        with _flash_signals_deferred():
+            if firmware_type == 'uxfp':
+                return_code, output = _run_flasher(
+                    command, on_started=on_started, show_from=b'[+] checking connected devices...'
+                )
+            else:
+                return_code, output = _run_flasher(command, on_started=on_started)
     except OSError as error:
         raise vyos.opmode.InternalError(f'Unable to run WWAN firmware installer: {error}') from error
 
     if return_code:
         raise vyos.opmode.InternalError(output or (f'WWAN firmware installation failed with exit code {return_code}'))
 
-    print('WWAN firmware installation completed successfully.')
+    _say('WWAN firmware installation completed successfully.')
 
 
 @contextmanager
@@ -523,13 +629,19 @@ def _prepare_firmware_payload(payload: Path, installer: str):
         yield contents[0].parent
 
 
-def _select_diagnostic_port(installer, payload, identity):
-    """Resolve the current ports of the captured physical modem."""
-    device = _resolve_usb_device(identity)
+def _select_diagnostic_port(installer, payload, identity, validate=True):
+    """Resolve the current ports of the captured physical modem.
+
+    The TFL dry run runs only when ``validate`` is set.  It can switch the
+    modem into download mode; a second dry run against that device leaves the
+    loader mid-session and the real flash then fails its Sahara handshake.
+    """
     if installer == 'uxfp':
-        return _get_uxfp_diagnostic_port(payload, device)
-    _ensure_qcserial_kernel_module_loaded()
-    return _get_tfl_diagnostic_port(payload, device)
+        return _get_uxfp_diagnostic_port(payload, _resolve_usb_device(identity))
+    if validate:
+        _ensure_qcserial_kernel_module_loaded()
+        return _get_tfl_diagnostic_port(payload, _resolve_usb_device(identity))
+    return _get_tfl_port(_wait_for_settled_usb_device(identity))
 
 
 def _install_firmware_payload(firmware: dict[str, object], interface: str, no_prompt: bool = False) -> None:
@@ -548,7 +660,7 @@ def _install_firmware_payload(firmware: dict[str, object], interface: str, no_pr
         if firmware.get('unsigned'):
             print('WARNING: unsigned firmware; publisher authenticity is not verified.')
         print('Updating firmware disconnects ALL managed cellular interfaces.')
-        if not no_prompt and not ask_yes_no('Proceed with firmware installation?', default=False):
+        if not no_prompt and not _confirm('Proceed with firmware installation?', default=False):
             print('Firmware update cancelled.')
             return
         manager_was_active = _stop_modem_manager_service()
@@ -564,18 +676,24 @@ def _install_firmware_payload(firmware: dict[str, object], interface: str, no_pr
                 raise vyos.opmode.DataUnavailable('ModemManager is not confirmed inactive')
             diagnostic_port = _select_diagnostic_port(installer, prepared_payload, usb_identity)
             # Validation may have changed USB composition. Resolve the captured
-            # modem again immediately before launching the flashing process.
-            diagnostic_port = _select_diagnostic_port(installer, prepared_payload, usb_identity)
+            # modem again, without validating, immediately before flashing.
+            diagnostic_port = _select_diagnostic_port(
+                installer, prepared_payload, usb_identity, validate=False
+            )
             _run_firmware_installer(
                 installer, prepared_payload, diagnostic_port, on_started=mark_installer_started
             )
-        except (Exception, KeyboardInterrupt):
+        except (Exception, KeyboardInterrupt) as error:
             # Once a tool has started, it may have changed the modem even if it
             # fails. Only restore automatically when no flasher was launched.
             if not installer_started:
                 _restore_manager_service(manager_was_active)
+                raise
+            if isinstance(error, Exception):
+                raise vyos.opmode.InternalError(f'{error}\n{FLASH_FAILED_RECOVERY}') from error
+            _say(f'\n{FLASH_FAILED_RECOVERY}')
             raise
-        print('Firmware flashed. WWAN manager remains stopped; reboot the router.')
+        _say('Firmware flashed. WWAN manager remains stopped; reboot the router.')
 
 
 def _running_version(compatible):
@@ -740,7 +858,7 @@ def delete_firmware(interface: str, version: str, no_prompt: bool = False) -> No
             filename = archive_cache_name(release)
             if not cache.contains(digest, filename):
                 raise vyos.opmode.DataUnavailable(f'Firmware {version} is not cached')
-            if not no_prompt and not ask_yes_no(f'Delete cached firmware {version} for {interface}?', default=False):
+            if not no_prompt and not _confirm(f'Delete cached firmware {version} for {interface}?', default=False):
                 return
             cache.delete(digest, filename)
             print(f'Deleted cached firmware {version}.')
@@ -759,10 +877,22 @@ def set_firmware(version: str, interface: str, no_prompt: bool = False) -> None:
             running = _running_version(compatible)
             if running == label:
                 print(f'Firmware {version} is already installed.')
-                if not ask_yes_no('Would you like to force install the same version?', default=False):
+                if not _confirm('Would you like to force install the same version?', default=False):
                     return
             if running is None:
-                print('Running firmware is not in the catalog; version ordering is unknown.')
+                # Without the running release in the catalog the target may be
+                # older; a replayed old catalog would otherwise downgrade
+                # silently. Same rule as a known downgrade.
+                native = compatible['modem']['firmware_revision']
+                print(f'WARNING: running firmware {native} is not in the catalog; {version} may be older.')
+                if no_prompt:
+                    raise vyos.opmode.IncorrectValue(
+                        f'Not installing firmware {version} over unmapped firmware {native} without confirmation; '
+                        'retry without now'
+                    )
+                if not _confirm(f'Download and install firmware {version}?', default=False):
+                    print('Firmware update cancelled.')
+                    return
             elif version_key(label) < version_key(running):
                 running = compatible['releases'][running]['telit_version']
                 # Require confirmation before downloading an older release.
@@ -771,7 +901,7 @@ def set_firmware(version: str, interface: str, no_prompt: bool = False) -> None:
                     raise vyos.opmode.IncorrectValue(
                         f'Not downgrading firmware from {running} to {version} without confirmation; retry without now'
                     )
-                if not no_prompt and not ask_yes_no(f'Download and install older firmware {version}?', default=False):
+                if not no_prompt and not _confirm(f'Download and install older firmware {version}?', default=False):
                     print('Firmware update cancelled.')
                     return
             print('Preparing authenticated firmware archive...')
@@ -799,7 +929,7 @@ def update_archive(interface: str, archive: str, no_prompt: bool = False) -> Non
         version = get_version_data()
         if version.get('build_type') == 'development' and version.get('wwan_firmware_allow_unsigned') is True:
             print('WARNING: unsigned firmware; publisher authenticity is not verified.')
-            if not ask_yes_no('Would you like to install this unsigned firmware archive?', default=False):
+            if not _confirm('Would you like to install this unsigned firmware archive?', default=False):
                 return
             force_unsigned = True
     try:
@@ -809,7 +939,7 @@ def update_archive(interface: str, archive: str, no_prompt: bool = False) -> Non
                 manifest = firmware['manifest']
                 if _running_version({'modem': modem, 'releases': {'archive': manifest}}) is not None:
                     print(f"Firmware {manifest['telit_version']} is already installed.")
-                    if not ask_yes_no('Would you like to force install the same version?', default=False):
+                    if not _confirm('Would you like to force install the same version?', default=False):
                         return
                 print('Standalone archive: release ordering is unknown without a catalog.')
                 _install_firmware_payload(firmware, interface, no_prompt=no_prompt)
@@ -837,12 +967,17 @@ def execute_check_firmware(notify: bool = False):
     if notify and cellular_firmware_checks_disabled(config):
         motd.unlink(missing_ok=True)
         return
-    interfaces = [name for name in _get_wwan_interfaces() if config.exists(['interfaces', 'wwan', name])]
+    interfaces = [
+        name for name in _get_wwan_interfaces()
+        if config.exists(['interfaces', 'wwan', name]) and not config.exists(['interfaces', 'wwan', name, 'disable'])
+    ]
     url = _catalog_url(config)
     notices = []
     # Every attempt is recorded so show commands can answer from the cache and
     # the check daemon can retry soon after a failure (e.g. modem not up yet)
     errors = []
+    # Modems the catalog has no entry for; retrying cannot change that
+    unmatched = []
     if interfaces:
         cached_before = _mtime(FIRMWARE_CATALOG_CACHE)
         try:
@@ -867,10 +1002,13 @@ def execute_check_firmware(notify: bool = False):
                                     compatible['releases'][latest]['url']))
             except (OSError, ValueError, vyos.opmode.Error) as error:
                 print(f'Skipping {interface}: {error}')
-                errors.append(f'{interface}: {error}')
+                if getattr(error, 'no_catalog_match', False):
+                    unmatched.append(f'{interface}: {error}')
+                else:
+                    errors.append(f'{interface}: {error}')
     elif config.exists(['interfaces', 'wwan']):
         errors.append('no configured WWAN interface is present yet')
-    write_status(CELLULAR_FIRMWARE_STATUS, url, error='; '.join(errors) or None)
+    write_status(CELLULAR_FIRMWARE_STATUS, url, error='; '.join(errors) or None, unmatched=unmatched)
     plain = '\n'.join(
         f'{interface}: firmware {latest} available (running {current}). '
         f'Run: update firmware wwan {interface} {label}'
@@ -879,9 +1017,10 @@ def execute_check_firmware(notify: bool = False):
     if not notify:
         print(plain or 'No newer mapped cellular firmware found.')
         return
-    if errors:
+    if errors and not notices:
         # Like the image update check, an incomplete check leaves any existing
-        # notice in place; the daemon retries shortly
+        # notice in place; the daemon retries shortly. Notices found for the
+        # other modems are still written below.
         return
     if not notices:
         # Unlike an image upgrade, a modem flash does not reboot the unit, so
@@ -925,8 +1064,6 @@ def _interrupt_on_signal(signum, frame):
 
 
 if __name__ == '__main__':
-    import signal
-
     signal.signal(signal.SIGHUP, _interrupt_on_signal)
     signal.signal(signal.SIGTERM, _interrupt_on_signal)
     if hasattr(sys.stdout, 'reconfigure'):

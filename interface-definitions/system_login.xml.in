@@ -314,6 +314,19 @@
                   </leafNode>
                 </children>
               </tagNode>
+              <leafNode name="radsec-server">
+                <properties>
+                  <help>RadSec server (RADIUS over TLS), tried in the order given</help>
+                  <completionHelp>
+                    <path>system radsec server</path>
+                  </completionHelp>
+                  <valueHelp>
+                    <format>txt</format>
+                    <description>RadSec server name under "system radsec server"</description>
+                  </valueHelp>
+                  <multi/>
+                </properties>
+              </leafNode>
               #include <include/interface/vrf.xml.i>
             </children>
           </node>
