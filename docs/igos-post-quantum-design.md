@@ -385,7 +385,54 @@ Findings from this run:
 | N4 | PerleCLOUD with `system openssl tls-groups` post-quantum only | `X25519MLKEM768` only; cloud agent journal | agent connects (both cloud hosts support it); `download.perle.com` fails until the site is fixed | |
 | N5 | Classic RADIUS consumers unchanged | WPA-Enterprise or IPoE with classic `radius server` (non-FIPS) | authentication works as before | |
 
-## 7. Change log
+## 7. Comparison with Cisco
+
+Source: Cisco Live 2026, BRKSEC-2175 "Quantum Safe Cryptography and Why You
+Need it" (read 2026-12-11), plus the roadmap links in §3.4. Cisco's claims are
+taken from their slides and were not tested on the wire.
+
+Cisco's vocabulary differs from ours:
+
+- **Quantum resistant** = IKEv2 with a pre-shared key mixed in (PPK,
+  RFC 8784). Cisco counts this as shipping (ASA/FTD, IOS-XE).
+- **Post-quantum** = ML-KEM (FIPS 203) in IKEv2 (RFC 9370 / 9242), TLS 1.3
+  and SSH. Mostly a 2026-27 roadmap item. Cisco's Gen 1 routers (Catalyst
+  8200/8300/8500) get none of it; the Gen 2 Cisco 8000 gets IKEv2, SSH and
+  TLS 1.3, with LMS-signed PQ secure boot targeted 2027-30.
+- Cisco's own table marks Webex, SD-WAN, wireless, ISE (RADIUS and TACACS+)
+  and Secure Access as not quantum resistant. Only firewall, VPN router and
+  MACsec are marked resistant; none is post-quantum.
+
+| Area | Cisco | igOS | Position |
+|---|---|---|---|
+| IKEv2 PPK (RFC 8784) | Shipping | `ppk` option exists; interoperability with Cisco's PPK untested | Level (untested) |
+| IKEv2 hybrid ML-KEM (RFC 9370) | Roadmap 2026-27 (IOS-XE 26.x, ASA/FTD 10.x) | Done and verified, incl. ML-KEM-1024 (§2.4) | **Ahead** |
+| SSH ML-KEM | Roadmap (ML-KEM-1024) | Done, ML-KEM-768 hybrid on by default (§2.1); OpenSSH has no ML-KEM-1024 | Ahead, 768 only |
+| TLS 1.3 hybrid (GUI, API, OpenVPN, cloud agent) | Draft / roadmap | Done, `X25519MLKEM768` by default, groups configurable (§2.2, §2.3, §2.5) | **Ahead** |
+| RADIUS / TACACS+ | Not resistant; PQ TACACS+ is an IETF draft | RadSec login works and negotiated hybrid in the lab (§3.3); no TACACS+ | Ahead on RadSec |
+| Remote-access VPN | Secure Client has no PQ TLS; IPsec PQ by June 2027 | OpenVPN hybrid (§2.5); ocserv exposed (§3.4) | Ahead, with a gap |
+| MACsec | Resistant only (PSK / MKA) | None | Behind |
+| Certificates and signatures | ML-DSA on roadmap | Classical only (§3.2) | Level (both missing) |
+| Secure boot / image signing | LMS-signed images on Gen 2, 2027-30 | Classical (TI HS-SE, minisign); ML-DSA / SLH-DSA is a plan item only | Behind |
+| FIPS 140-3 with PQ | FIPS 203/204/205 validation in progress | All PQ refused in FIPS mode (§4) | Behind |
+| NIAP / CNSA 2.0 | Pursuing both; deck says a VPN device must be NIAP-approved and have a PQ roadmap | None | Behind |
+| Open exposures | | WireGuard (no PQ), GnuTLS services (msmtp, ocserv), IPsec off by default, older peers fall back to classic | See exposures table |
+| HQC (second KEM, NIST 2025) | Mentioned as ML-KEM-1024 alternative | Not planned | Behind (low priority) |
+
+Takeaways:
+
+- **Key exchange** is where igOS leads: hybrid ML-KEM already ships and is
+  verified for SSH, TLS and IKEv2, where Cisco's is mostly roadmap.
+- **Government sales** are the gap: NIAP/CNSA 2.0 certification, PQ under
+  FIPS, and PQ signatures with secure boot. These need a plan and dates.
+- **Cheap follow-ups:** test PPK against Cisco's RFC 8784 mode; run the
+  cellular IPsec test (N1); rebuild msmtp against OpenSSL 3.5 (§3.4);
+  decide whether to track HQC.
+- **Don't copy the deck's RFC descriptions:** it calls RFC 8784 "multiple
+  key exchanges". RFC 8784 is PPK, RFC 9370 is multiple key exchanges, and
+  RFC 9206 is the CNSA 1.0 IPsec profile (as used in this document).
+
+## 8. Change log
 
 | Date | Change |
 |---|---|
