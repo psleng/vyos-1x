@@ -448,3 +448,4 @@ Takeaways:
 | 2026-12-09 | `system openssl tls-groups` now restarts every system-OpenSSL TLS service on commit (OpenVPN, SSTP, 802.1X, RadSec, haproxy, stunnel; was nginx, cloud agent, rsyslog only). |
 | 2026-12-09 | Added §6, test plan for the next full build (re-verify hand-deployed work; untested items). |
 | 2026-12-10 | §6 on image 999.202612100336: all 21 re-verify items pass (B1, S1-S2, T1-T6, I1-I5, R1-R4, F1-F2, W1); four findings noted under the image line. |
+| 2026-12-11 | Added §7, comparison with Cisco (BRKSEC-2175); change log renumbered to §8. |
