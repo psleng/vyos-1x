@@ -585,14 +585,20 @@ def verify(login):
         if 'server' in login['radius']:
             raise ConfigError(
                 'RADIUS "server" and "radsec-server" cannot be used together')
-        for option in ('source_address', 'vrf'):
-            if option in login['radius']:
-                raise ConfigError(
-                    f'RADIUS {option.replace("_", "-")} does not apply to '
-                    '"radsec-server"; use "system radsec source-address"')
+        if 'vrf' in login['radius']:
+            raise ConfigError(
+                'RADIUS vrf is not supported with "radsec-server" yet')
+        for address in login['radius'].get('source_address', []):
+            if not is_addr_assigned(address):
+                Warning(f'Specified RADIUS source-address "{address}" is not assigned!')
         radsec.verify_consumer('system login radius', radsec_servers,
                                login.get('radsec'), login.get('pki'),
-                               fips_mode='fips' in login)
+                               fips_mode='fips' in login,
+                               own_source_addresses=login['radius'].get('source_address'))
+    elif 'timeout' in login.get('radius', {}):
+        raise ConfigError(
+            'RADIUS timeout only applies to "radsec-server"; '
+            'use the timeout of each RADIUS "server"')
 
     # At lease one RADIUS server must not be disabled
     if 'radius' in login and not radsec_servers:
@@ -784,10 +790,11 @@ def generate(login):
     ### RADIUS based user authentication
     login['radsec_changed'] = False
     if dict_search('radius.radsec_server', login):
-        login['radsec_client'] = radsec.client_settings('login', login['radsec'])
+        login['radsec_client'] = radsec.client_settings(
+            'login', login['radsec'], login['radius'].get('timeout'))
         login['radsec_changed'] = radsec.write_instance(
             'login', login['radius']['radsec_server'], login['radsec'],
-            login.get('pki', {}))
+            login.get('pki', {}), login['radius'].get('source_address'))
 
     if 'radius' in login:
         render(

@@ -147,14 +147,27 @@ set system radsec vrf <vrf>                                # planned, not implem
   set system radsec server <name> status-server <auto|on|off>  # default auto
   set system radsec server <name> idle-timeout <10-86400> # default: keep the connection open
   set system radsec server <name> disable
-  set system radsec source-address <ipv4|ipv6>
-  set system radsec timeout <1-50>                        # default 5
+  set system radsec source-address <ipv4|ipv6>            # default for every consumer
+  set system radsec timeout <1-50>                        # default 5, for every consumer
+
+  set system login radius source-address <ipv4|ipv6>      # login only; one per IP version
+  set system login radius timeout <1-50>                  # login only, with radsec-server
   ```
 
   - `timeout`: how long a consumer waits for an answer from its local proxy
     (failover between RadSec servers happens within it). Also how long a
     local login waits before falling back to local accounts when every
-    RadSec server is down (`security-mode optional`).
+    RadSec server is down (`security-mode optional`). A consumer's own
+    `timeout` (for login `system login radius timeout`) overrides
+    `system radsec timeout`. It is refused with classic `server` entries, which
+    have their own per-server timeout.
+  - `source-address`: the address the proxy uses toward the RadSec servers. A
+    consumer's own `source-address` (for login `system login radius
+    source-address`, up to one IPv4 and one IPv6) replaces
+    `system radsec source-address` for that consumer's proxy instance;
+    without one the shared address is used. A server given by IP address needs a
+    source address of its IP version, checked at commit (in `system radsec` and
+    in the consumer).
   - `vrf` is **not** implemented yet: `radsecproxy` can't bind to a VRF
     itself, and `ip vrf exec` doesn't work for the unprivileged dynamic user.
     Open item.
@@ -199,9 +212,11 @@ set service ipoe-server authentication radius radsec-server <name>
 - When a consumer has `radsec-server` entries, its conf-mode script points it
   at its local listener (`127.0.0.1:<port>`, generated secret) instead of
   `server <ip> key …`.
-- `system login radius`: `source-address` and `vrf` are refused with
-  `radsec-server` (they'd apply to the loopback hop); use
-  `system radsec source-address`.
+- `system login radius`: `source-address` sets the proxy's TLS source, not the
+  hop to the local proxy, and overrides `system radsec source-address`;
+  `timeout` overrides `system radsec timeout`. `vrf` is refused with
+  `radsec-server` (it would apply to the loopback hop; RadSec VRF support is
+  open).
 - `verify()` refuses a consumer that has both `server` and `radsec-server`.
   Failover across transports would be confusing and, under FIPS, unsafe.
 - Several `radsec-server` entries give failover in order. `radsecproxy`

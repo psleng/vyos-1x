@@ -131,6 +131,42 @@ class TestSystemRadsec(VyOSUnitTestSHIM.TestCase):
         self.assertIn('StatusServer on', rs2)
         self.assertIn('IdleTimeout 300', rs2)
 
+    def test_login_source_address_and_timeout(self):
+        self.set_server('rs1', '192.0.2.10')
+        self.cli_set(login_radius + ['radsec-server', 'rs1'])
+        self.cli_set(login_radius + ['source-address', '127.0.0.1'])
+        self.cli_set(login_radius + ['timeout', '9'])
+        # the shared source-address is not used while login has its own
+        self.cli_set(base_path + ['source-address', '2001:db8::1'])
+        self.cli_set(base_path + ['timeout', '7'])
+        self.cli_commit()
+
+        tmp = cmd(f'sudo cat {instance_conf}')
+        self.assertIn('SourceTLS 127.0.0.1\n', tmp)
+        self.assertNotIn('2001:db8::1', tmp)
+        self.assertRegex(cmd(f'sudo cat {pam_conf}'),
+                         r'\n127\.0\.0\.1:18120 [0-9a-f]{48}\s+9\n')
+
+        # without its own source-address, login uses the shared one, which
+        # must suit the server's IP version
+        self.cli_delete(login_radius + ['source-address'])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+        self.cli_discard()
+        self.cli_delete(base_path + ['source-address'])
+        self.cli_delete(login_radius + ['timeout'])
+        self.cli_commit()
+        self.assertRegex(cmd(f'sudo cat {pam_conf}'),
+                         r'\n127\.0\.0\.1:18120 [0-9a-f]{48}\s+7\n')
+
+        # timeout belongs to radsec-server only
+        self.cli_delete(login_radius + ['radsec-server'])
+        self.cli_set(login_radius + ['server', '192.0.2.5', 'key', 'secret'])
+        self.cli_set(login_radius + ['timeout', '9'])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+        self.cli_discard()
+
     def test_show_servers(self):
         self.set_server('rs1', '192.0.2.10')
         self.cli_set(login_radius + ['radsec-server', 'rs1'])

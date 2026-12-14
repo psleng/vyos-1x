@@ -92,6 +92,18 @@ def local_secret(instance: str) -> str:
     return secret
 
 
+# Consumer instance -> CLI path of its own source-address, which overrides
+# "system radsec source-address" for its proxy instance
+CONSUMER_SOURCE_PATHS = {
+    'login': ['system', 'login', 'radius', 'source-address'],
+}
+
+
+def consumer_source_addresses(conf, instance: str) -> list:
+    path = CONSUMER_SOURCE_PATHS[instance]
+    return conf.return_values(path) if conf.exists(path) else []
+
+
 def consumers(conf) -> dict:
     """{instance: [radsec server names]} for every consumer using RadSec."""
     result = {}
@@ -138,6 +150,12 @@ def fips_certificate_problems(pem: str, with_key: str = None) -> list:
     return list(dict.fromkeys(problems))
 
 
+def source_addresses(radsec: dict, own=None) -> list:
+    """Source addresses of the TLS leg: the consumer's own, else system radsec's."""
+    addresses = own or (radsec or {}).get('source_address') or []
+    return [addresses] if isinstance(addresses, str) else list(addresses)
+
+
 def verify_server(name: str, server: dict, pki: dict, source_address=None,
                   fips_mode: bool = False):
     if 'address' not in server:
@@ -171,23 +189,33 @@ def verify_server(name: str, server: dict, pki: dict, source_address=None,
                     f'FIPS 140-3: RadSec server "{name}" {label} "{pki_name}": '
                     + '; '.join(problems))
 
+    verify_source_family(name, server, source_addresses({}, source_address))
+
+
+def verify_source_family(name: str, server: dict, sources: list):
+    """A server given by IP needs a source address of its IP version."""
     address = server['address']
-    if source_address and is_ip(address) and is_ipv4(address) != is_ipv4(source_address):
+    if sources and is_ip(address) and not any(
+            is_ipv4(source) == is_ipv4(address) for source in sources):
         raise ConfigError(
             f'RadSec server "{name}": address {address} and source-address '
-            f'{source_address} are of different IP versions')
+            f'{", ".join(sources)} are of different IP versions')
 
 
 def verify_consumer(label: str, names: list, radsec: dict, pki: dict,
-                    fips_mode: bool = False):
-    """Checks for a consumer that lists radsec-server entries."""
+                    fips_mode: bool = False, own_source_addresses=None):
+    """Checks for a consumer that lists radsec-server entries.
+
+    own_source_addresses: the consumer's own source-address, which replaces
+    "system radsec source-address" for its proxy instance.
+    """
     servers = (radsec or {}).get('server', {})
+    sources = source_addresses(radsec, own_source_addresses)
     for name in names:
         if name not in servers:
             raise ConfigError(
                 f'{label}: RadSec server "{name}" is not defined under "system radsec server"')
-        verify_server(name, servers[name], pki, radsec.get('source_address'),
-                      fips_mode)
+        verify_server(name, servers[name], pki, sources, fips_mode)
     if all('disable' in servers[name] for name in names):
         raise ConfigError(f'{label}: all RadSec servers are disabled')
 
@@ -211,7 +239,8 @@ def _private_key(pem: str) -> str:
     return encode_private_key(key, passphrase=None)
 
 
-def instance_files(instance: str, names: list, radsec: dict, pki: dict) -> dict:
+def instance_files(instance: str, names: list, radsec: dict, pki: dict,
+                   own_source_addresses=None) -> dict:
     """{filename: content} for the instance directory."""
     files = {}
     servers = []
@@ -246,15 +275,15 @@ def instance_files(instance: str, names: list, radsec: dict, pki: dict) -> dict:
         'local_secret': local_secret(instance),
         'servers': servers,
     }
-    if 'source_address' in radsec:
-        context['source_address'] = radsec['source_address']
+    context['source_addresses'] = source_addresses(radsec, own_source_addresses)
     files[CONFIG_FILE] = render_to_string('radsecproxy/radsecproxy.conf.j2', context)
     return files
 
 
-def write_instance(instance: str, names: list, radsec: dict, pki: dict) -> bool:
+def write_instance(instance: str, names: list, radsec: dict, pki: dict,
+                   own_source_addresses=None) -> bool:
     """Write the instance directory; True if anything changed."""
-    files = instance_files(instance, names, radsec, pki)
+    files = instance_files(instance, names, radsec, pki, own_source_addresses)
     directory = instance_dir(instance)
     makedir(RUN_DIR)
     os.chmod(RUN_DIR, 0o700)
@@ -275,13 +304,16 @@ def write_instance(instance: str, names: list, radsec: dict, pki: dict) -> bool:
     return changed
 
 
-def client_settings(instance: str, radsec: dict) -> dict:
-    """What the consumer's RADIUS client is configured with."""
+def client_settings(instance: str, radsec: dict, timeout=None) -> dict:
+    """What the consumer's RADIUS client is configured with.
+
+    timeout: the consumer's own, else "system radsec timeout", else the default.
+    """
     return {
         'address': LOCAL_ADDRESS,
         'port': local_port(instance),
         'secret': local_secret(instance),
-        'timeout': int((radsec or {}).get('timeout', DEFAULT_TIMEOUT)),
+        'timeout': int(timeout or (radsec or {}).get('timeout', DEFAULT_TIMEOUT)),
     }
 
 
