@@ -22,6 +22,7 @@ leave a pointer here.
 | F6 | Sign the ISO image catalog, and check the version `add system image latest` actually installs | Updates / security | vyos-1x, ISO catalog publishing | Proposed |
 | F7 | Re-issue the firmware root CRL on a schedule (live CRL expires 2027-01-06 15:33 UTC) | Updates / operations | firmware signing key repository, publishing | **Due before 2027-01-06** |
 | F8 | Size `/tmp` and `/var/tmp` by RAM, keep large temporary data off RAM, and protect the cellular stack under memory pressure | System / reliability | vyos-build, vyos-1x | Proposed |
+| F9 | Clean up the Splunk output (`service monitoring telegraf splunk`): token handling, TLS CA, error text, smoketest | Monitoring | vyos-1x | Proposed — low priority until a Splunk customer needs it |
 
 ---
 
@@ -568,6 +569,85 @@ Freeing `/var/tmp` recovered the unit.
 
 ---
 
+## 10. F9 — Splunk output clean-up
+
+**Request.** Make the Splunk metrics output safe and tested enough to offer
+to a customer who runs Splunk. Review of 2026-12-11; nothing here has been
+run against a Splunk server.
+
+### 10.1 What exists today
+
+This is unchanged upstream VyOS code, with no igOS-specific parts.
+
+- `service monitoring telegraf splunk url <url> authentication token
+  <token> [authentication insecure]` (`interface-definitions/
+  service_monitoring_telegraf.xml.in`, `vrf` supported).
+- `src/conf_mode/service_monitoring_telegraf.py` requires `url` and `token`.
+- `data/templates/telegraf/telegraf.j2` renders an `[[outputs.http]]`
+  section posting Splunk HTTP Event Collector (HEC) metrics
+  (`data_format = "splunkmetric"`, `splunkmetric_hec_routing = true`).
+- `data/templates/telegraf/syslog_telegraf.j2` widens the syslog feed to
+  `*.info` when Splunk (or Loki) is configured.
+- Logs can also reach Splunk through `system syslog remote` (RFC 5424, TCP,
+  `tls` block).
+
+### 10.2 Gap
+
+- **No test.** `smoketest/scripts/cli/test_service_monitoring_telegraf.py`
+  covers InfluxDB and Loki, not Splunk.
+- **Token written into the config file.** The template inlines
+  `Authorization = "Splunk <token>"`. The InfluxDB output avoids this
+  (`token = "$INFLUX_TOKEN"`, from the environment).
+- **TLS has only an off switch.** `insecure` skips verification entirely;
+  there is no CA file, certificate pinning or client certificate.
+- **Wrong error text.** The check says "Authentication "organization and
+  token" are mandatory!", copied from InfluxDB; Splunk has no organization.
+- **Token reused as the channel ID.** `X-Splunk-Request-Channel` is set to
+  the token; HEC expects a unique GUID per sender.
+- **No routing options.** No CLI setting for index, source or sourcetype.
+- **Metrics only.** No logs or alerts go through HEC (logs need the syslog
+  route), and no igOS-specific metrics (cellular, GPS) are sent.
+- **Post-quantum not covered.** Telegraf is a Go program, so
+  `system openssl tls-groups` does not apply to it. Add it to the exposures
+  table in [igos-post-quantum-design.md](igos-post-quantum-design.md) once
+  the Go version in the image is checked (Go 1.24+ offers `X25519MLKEM768`
+  by default).
+
+### 10.3 Proposed approach
+
+1. Smoketest `test_04_splunk`: set `url` and `token`, commit, check the
+   rendered `outputs.http` section and the headers; missing `url` or
+   `token` refused.
+2. Pass the token through the environment as InfluxDB does, so it is not in
+   `telegraf.conf`.
+3. Fix the error text; generate a per-unit GUID for the channel header.
+4. Add `authentication ca-certificate <pki name>` (and optionally a client
+   certificate) mapped to `tls_ca` / `tls_cert` / `tls_key`; keep
+   `insecure`, and warn when it is set.
+5. Optional `index`, `source` and `sourcetype` leaves.
+6. Optional, if a customer asks: a HEC log/alert output on the alerting
+   dispatcher ([igos-alerting-design.md](igos-alerting-design.md)), instead
+   of relying on remote syslog.
+
+### 10.4 Tests
+
+- Smoketest above, plus a CA-certificate case checking `tls_ca` in the
+  rendered config.
+- Commit refused without `url` or `token`; the message names the Splunk
+  fields.
+- Against a Splunk (or HEC mock) endpoint: metrics arrive in the chosen
+  index; a bad token is refused; a wrong CA is refused.
+- `grep` of `/run/telegraf/telegraf.conf` finds no token.
+
+### 10.5 Open questions
+
+- Is there a Splunk customer, and do they want metrics, logs or alerts?
+- Does the Telegraf in the image ship the `splunkmetric` serializer and
+  which Go version built it?
+- Whether syslog over TLS is enough and the HEC work can be dropped.
+
+---
+
 ## Revision notes
 
 - 2026-11-18: Document created; F1 (OpenVPN certificate-to-user binding)
@@ -584,3 +664,5 @@ Freeing `/var/tmp` recovered the unit.
 - 2026-12-10: F8 (memory-safe temporary filesystems) added, after a large
   `podman load` filled the RAM-backed `/var/tmp` on 10.10.50.165, starved the
   unit and crashed ModemManager.
+- 2026-12-11: F9 (Splunk output clean-up) added, from a review of the
+  existing `service monitoring telegraf splunk` support.
