@@ -57,7 +57,7 @@ local proxy (§3).
   rejected.
 - The classic paths were not changed by phase 1 (only `system login` was
   touched, and its classic `server` output is unchanged).
-- Open across the board: RadSec in a VRF, `show radsec`, the FIPS lab's
+- Open across the board: RadSec in a VRF, the FIPS lab's
   confirmation of the MD5 position (§5), and shipping in an image build
   (until then only hand-deployed on test units).
 
@@ -343,8 +343,35 @@ The non-FIPS design above is unchanged; FIPS only adds rules.
   unit) shows connections, TLS version and cipher, and failures with the
   reason, e.g. `certificate name check failed`, `certificate verify
   failed`, `connection to server lab lost`.
-- `show radsec` (op mode, not built yet): each RadSec server with connection
-  state, TLS version, certificate expiry and last error.
+- `show system radsec [consumer <name>]` (op mode, **implemented 2026-12-14,
+  not yet tried on a unit**): follows the `system radsec` config path, like
+  `show system clock`. One block per consumer using RadSec (today `login`;
+  `consumer login` limits it), with the proxy service state and, per server:
+  address and port, state, TLS version, cipher, since when, the expiry of its
+  CA and client certificates (a warning under 30 days, `EXPIRED` after), and
+  the last error.
+  - Source: radsecproxy has no status interface, so the state is read from
+    its log for the **current service run** (the proxy restarts on every
+    change): `TLS connection to <server> … up` gives connected, TLS version,
+    cipher and the server certificate subject; `TCP connect failed`, `SSL
+    connect … failed`, `certificate name check failed` and `certificate
+    verification failed` give failed and the reason; `connection to server
+    <server> lost` gives disconnected. The proxy connects at start, so no event
+    yet means `connecting`. Certificate expiry comes from `pki`.
+  - States: `connected`, `connecting`, `failed`, `disconnected`, `disabled`,
+    `stopped` (proxy not running), `undefined`.
+  - Limits: the state is the last logged event, so a connection that died
+    silently shows as connected until the proxy notices (`TCPKeepalive on`
+    shortens that; `status-server on` detects it fastest). `disconnected` also
+    covers a close from `idle-timeout`. The expiry shown is of the router's
+    own certificates; the server certificate's expiry isn't logged. Reading the
+    log needs the usual journal access of `show log`.
+  - Raw output: `radsec.py show_servers --raw` (JSON, times in ISO 8601 UTC,
+    `days_left` for certificates), also through the HTTP API and GraphQL
+    (`ShowServersRadsec`, listed in `data/op-mode-standardized.json`).
+  - Code: `src/op_mode/radsec.py`, `op-mode-definitions/show-system.xml.in`;
+    unit tests `src/tests/test_show_radsec.py`, smoketest
+    `test_system_radsec.py` (`test_show_servers`).
 - Log TLS failures with the reason (certificate not trusted, name mismatch,
   expired, connection refused). These are the usual deployment problems.
 - An alert when a RadSec server's certificate, or this router's client
@@ -426,8 +453,8 @@ its own lab CA, reached through an SSH reverse tunnel:
   list), so the link was classic: hybrid needs a server that accepts it.
 - Tests: `src/tests/test_radsec.py` (unit), smoketest
   `test_system_radsec.py` (passes on the unit).
-- Open for phase 1: `vrf`; `show radsec`; lab confirmation of the FIPS
-  MD5 position (§5). vyos-1x now
+- Open for phase 1: `vrf`; lab confirmation of the FIPS
+  MD5 position (§5); trying `show system radsec` (§6) on a unit. vyos-1x now
   `Depends` on `radsecproxy (>= 1.11)`; customers get phase 1 with the next
   image build.
 
