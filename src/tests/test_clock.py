@@ -164,3 +164,54 @@ class TestWwanNetworkTime(unittest.TestCase):
     def test_on_by_default_off_with_disable(self):
         self.assertTrue(self.enabled({'update_interval': '3600'}))
         self.assertFalse(self.enabled({'update_interval': '3600', 'disable': {}}))
+
+
+class TestWwanNitzPlausibility(unittest.TestCase):
+    """The modem's power-on default time must never reach `date -s`"""
+
+    def run_nitz(self, network_time):
+        import asyncio
+        import sys
+        import types
+        from types import SimpleNamespace
+        try:
+            __import__('cracklib')
+        except ModuleNotFoundError:
+            stub = types.ModuleType('cracklib')
+            stub.VeryFascistCheck = lambda value: value
+            sys.modules['cracklib'] = stub
+        from vyos.utils.wwan.interfaces_wwan_state_machine import ModemStateMachine
+
+        async def get_network_time():
+            return network_time
+
+        fsm = ModemStateMachine.__new__(ModemStateMachine)
+        fsm.interface_number = 0
+        fsm.config = {'network_time_enabled': True}
+        fsm._network_time_applied = False
+        fsm.proxy = SimpleNamespace(get_interface=lambda name: SimpleNamespace(
+            call_get_network_time=get_network_time))
+
+        async def not_synchronized():
+            return False
+
+        fsm._is_ntp_synchronized = not_synchronized
+        fsm._emit_alert = mock.Mock()
+        proc = mock.Mock(returncode=0)
+        proc.communicate = mock.AsyncMock(return_value=(b'', b''))
+        spawned = mock.AsyncMock(return_value=proc)
+        with mock.patch.object(clock, 'plausible', side_effect=lambda e: e >= BUILD), \
+             mock.patch.object(clock, 'record'), \
+             mock.patch('asyncio.create_subprocess_exec', spawned):
+            result = asyncio.run(fsm._maybe_set_system_time_from_network())
+        return result, spawned
+
+    def test_power_on_default_is_ignored(self):
+        result, spawned = self.run_nitz('1980-01-05T19:21:39+00:00')
+        self.assertFalse(result)
+        spawned.assert_not_called()
+
+    def test_current_time_is_applied(self):
+        result, spawned = self.run_nitz('2026-12-15T17:46:00+00:00')
+        self.assertTrue(result)
+        self.assertEqual(spawned.await_args_list[0].args[:2], ('date', '-s'))

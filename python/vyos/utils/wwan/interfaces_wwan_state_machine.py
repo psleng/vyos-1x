@@ -5870,9 +5870,11 @@ class ModemStateMachine:
 
     async def _maybe_set_system_time_from_network(self, source: str = 'initial',
                                                   force: bool = False) -> bool:
-        """Set the system clock from cellular network time (NITZ) — opt-in.
+        """Set the system clock from cellular network time (NITZ).
 
-        Runs only when ``network-time`` is configured on the interface.  Reads
+        On by default; off with ``network-time disable`` on the interface.
+        A time before the image build time is ignored (a modem that never
+        received network time reports its power-on default).  Reads
         ``Modem.Time.GetNetworkTime()`` (delivered over the registration/NAS
         signaling — no data bearer required) and sets the clock, but ONLY when
         NTP has not already synchronized it, so it never fights chrony.
@@ -5927,6 +5929,18 @@ class ModemStateMachine:
                 return False
 
             epoch = int(dt.timestamp())
+
+            # A modem that never received network time reports its power-on
+            # default (1980 or 2000): setting that steps the clock back
+            # decades until chrony corrects it.
+            from vyos.utils import clock
+            if not clock.plausible(epoch):
+                logger.warning(
+                    f"Ignoring implausible modem network time {dt.isoformat()}",
+                    extra={'interface_number': self.interface_number,
+                           'source': source})
+                return False
+
             previous_epoch = int(time.time())
 
             # Set via `date` (works even when chrony runs but has not synced;
