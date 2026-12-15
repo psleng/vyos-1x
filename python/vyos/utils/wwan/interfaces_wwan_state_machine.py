@@ -67,6 +67,8 @@ from vyos.utils.wwan.wwan_logging import setup_logging, reconfigure_logging
 logger = setup_logging(__name__, "wwan-fsm")
 
 # Constants
+# NITZ is accurate to about a second; a smaller difference is not worth a step
+NETWORK_TIME_MIN_STEP_SECONDS = 5
 MODEM_MANAGER_SERVICE = "org.freedesktop.ModemManager1"
 MODEM_MANAGER_PATH = "/org/freedesktop/ModemManager1"
 MODEM_INTERFACE = "org.freedesktop.ModemManager1.Modem"
@@ -5942,6 +5944,28 @@ class ModemStateMachine:
                 return False
 
             previous_epoch = int(time.time())
+
+            # NITZ is only good to about a second: do not step a clock that is
+            # already as right as the network time can tell.
+            if abs(epoch - previous_epoch) <= NETWORK_TIME_MIN_STEP_SECONDS:
+                logger.debug(
+                    "Modem network time is within "
+                    f"{NETWORK_TIME_MIN_STEP_SECONDS}s of the system clock — "
+                    "not stepping it",
+                    extra={'interface_number': self.interface_number,
+                           'source': source})
+                self._network_time_applied = True
+                return True
+
+            # NTP may have synchronised while the modem time was being read.
+            if await self._is_ntp_synchronized():
+                logger.info(
+                    "Skipping modem network-time set — clock became "
+                    "NTP-synchronized",
+                    extra={'interface_number': self.interface_number,
+                           'source': source})
+                self._network_time_applied = True
+                return True
 
             # Set via `date` (works even when chrony runs but has not synced;
             # `timedatectl set-time` refuses while NTP is enabled).

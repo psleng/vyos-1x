@@ -166,10 +166,13 @@ class TestWwanNetworkTime(unittest.TestCase):
         self.assertFalse(self.enabled({'update_interval': '3600', 'disable': {}}))
 
 
-class TestWwanNitzPlausibility(unittest.TestCase):
-    """The modem's power-on default time must never reach `date -s`"""
+class TestWwanNitz(unittest.TestCase):
+    """Modem network time (NITZ) never overrides NTP or a clock that is right"""
 
-    def run_nitz(self, network_time):
+    NOW = 1797373000   # 2026-12-15 21:56 UTC, after BUILD
+
+    def run_nitz(self, network_time, ntp=(False, False)):
+        """ntp: NTPSynchronized before reading the modem, and again before the set"""
         import asyncio
         import sys
         import types
@@ -180,6 +183,7 @@ class TestWwanNitzPlausibility(unittest.TestCase):
             stub = types.ModuleType('cracklib')
             stub.VeryFascistCheck = lambda value: value
             sys.modules['cracklib'] = stub
+        from vyos.utils.wwan import interfaces_wwan_state_machine as state_machine
         from vyos.utils.wwan.interfaces_wwan_state_machine import ModemStateMachine
 
         async def get_network_time():
@@ -191,27 +195,54 @@ class TestWwanNitzPlausibility(unittest.TestCase):
         fsm._network_time_applied = False
         fsm.proxy = SimpleNamespace(get_interface=lambda name: SimpleNamespace(
             call_get_network_time=get_network_time))
+        answers = iter(ntp)
 
-        async def not_synchronized():
-            return False
+        async def ntp_synchronized():
+            return next(answers)
 
-        fsm._is_ntp_synchronized = not_synchronized
+        fsm._is_ntp_synchronized = ntp_synchronized
         fsm._emit_alert = mock.Mock()
         proc = mock.Mock(returncode=0)
         proc.communicate = mock.AsyncMock(return_value=(b'', b''))
         spawned = mock.AsyncMock(return_value=proc)
         with mock.patch.object(clock, 'plausible', side_effect=lambda e: e >= BUILD), \
              mock.patch.object(clock, 'record'), \
+             mock.patch.object(state_machine.time, 'time', return_value=self.NOW), \
              mock.patch('asyncio.create_subprocess_exec', spawned):
             result = asyncio.run(fsm._maybe_set_system_time_from_network())
         return result, spawned
+
+    @staticmethod
+    def iso(epoch):
+        import datetime
+        return datetime.datetime.fromtimestamp(
+            epoch, datetime.timezone.utc).isoformat()
 
     def test_power_on_default_is_ignored(self):
         result, spawned = self.run_nitz('1980-01-05T19:21:39+00:00')
         self.assertFalse(result)
         spawned.assert_not_called()
 
-    def test_current_time_is_applied(self):
-        result, spawned = self.run_nitz('2026-12-15T17:46:00+00:00')
+    def test_clock_that_is_wrong_is_stepped(self):
+        result, spawned = self.run_nitz(self.iso(self.NOW + 3600))
         self.assertTrue(result)
-        self.assertEqual(spawned.await_args_list[0].args[:2], ('date', '-s'))
+        self.assertEqual(spawned.await_args_list[0].args[:3],
+                         ('date', '-s', f'@{self.NOW + 3600}'))
+
+    def test_clock_that_is_nearly_right_is_not_stepped(self):
+        for offset in (-5, 0, 5):
+            result, spawned = self.run_nitz(self.iso(self.NOW + offset))
+            self.assertTrue(result)
+            spawned.assert_not_called()
+        result, spawned = self.run_nitz(self.iso(self.NOW + 6))
+        spawned.assert_awaited()
+
+    def test_ntp_synchronised_while_reading_the_modem_is_not_overridden(self):
+        result, spawned = self.run_nitz(self.iso(self.NOW + 3600), ntp=(False, True))
+        self.assertTrue(result)
+        spawned.assert_not_called()
+
+    def test_ntp_synchronised_before_reading_is_not_overridden(self):
+        result, spawned = self.run_nitz(self.iso(self.NOW + 3600), ntp=(True,))
+        self.assertTrue(result)
+        spawned.assert_not_called()
