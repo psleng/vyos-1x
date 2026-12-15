@@ -976,9 +976,11 @@ def build_fsm_config(wwan):
         ),
         'network_mode': _leaf(wwan, 'network_mode', 'auto'),
 
-        # Network time (NITZ) — opt-in: set the system clock from cellular
-        # network time at registration (guarded so it never overrides NTP).
-        'network_time_enabled': _leaf_exists(wwan, 'network_time'),
+        # Network time (NITZ), on unless "network-time disable": set the
+        # system clock from cellular network time at registration (guarded so
+        # it never overrides NTP). The node is always present (its
+        # update-interval has a default), so presence cannot be the switch.
+        'network_time_enabled': not _leaf_exists(wwan.get('network_time') or {}, 'disable'),
         # Re-sync cadence for drift correction (NAS signaling, no data traffic).
         'network_time_update_interval': _leaf_int(
             wwan.get('network_time', {}) or {}, 'update_interval', 3600

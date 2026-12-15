@@ -430,6 +430,9 @@ Depends:
   cryptsetup,
   tpm2-tools,
 ## End TPM tools
+## RadSec (RADIUS over TLS), system radsec
+  radsecproxy (>= 1.11),
+## End RadSec
 ## Optional utilities
   easy-rsa,
   tcptraceroute,

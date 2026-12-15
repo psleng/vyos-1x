@@ -23,6 +23,9 @@ show
                     ├── sim                                 # SIM/slot/PIN information
                     ├── status                              # connection state and IP config
                     ├── firmware                            # compatible releases, cache state, and running version
+                    │     ├── refresh                       # download the catalog now, skipping the cache
+                    │     └── update                        # current firmware, available update, and URL
+                    │           └── refresh                 # force a fresh update check
                     ├── bearer-leases                       # who is holding the bearer up (failover/operator) and why
                     ├── wait-failover-alert                 # wait for next failover alert
                     │     └── timeout <1-600>               # override wait timeout (seconds)
@@ -206,7 +209,13 @@ With no live leases the table is replaced by `No active bearer-demand leases.`
 > **Note:** In `always-on` mode the bearer is FSM-managed and leases can't be
 > acquired, so the command shows the mode with no active leases.
 
-**JSON mode:** `show interfaces wwan wwan0 bearer-leases --raw`.  The keys are
+**JSON from the router shell:**
+
+```bash
+sudo /usr/libexec/vyos/op_mode/show_wwan.py show_bearer_leases --interface=wwan0 --raw
+```
+
+The keys are
 `interface`, `connection_mode`, `demanded`, `vetoed`, `data_limit_hold`,
 `lease_owns_bearer`, `operator_requested`, `retry_profile` (`""` when unset)
 and `leases`.  Each lease has `owner`, `reason`, `ttl`, `expires_in` and `age`.
@@ -454,7 +463,13 @@ igos@igos:~$ show interfaces wwan wwan0 sms
 | Message | Text (truncated to 50 chars in list view) |
 | Flag | `[NEW]` appended for unread incoming messages |
 
-**JSON mode:** `show interfaces wwan wwan0 sms --raw` (returns array of message dicts)
+**JSON from the router shell:**
+
+```bash
+sudo /usr/libexec/vyos/op_mode/wwan_sms.py show_sms --interface=wwan0 --raw
+```
+
+Returns a JSON array of messages.
 
 ---
 
@@ -468,7 +483,11 @@ igos@igos:~$ show interfaces wwan wwan0 sms 3
 
 **Script:** `wwan_sms.py show_sms_message --interface="$4" --message-id="$6"`
 
-**JSON mode:** `show interfaces wwan wwan0 sms 3 --raw`
+**JSON from the router shell:**
+
+```bash
+sudo /usr/libexec/vyos/op_mode/wwan_sms.py show_sms_message --interface=wwan0 --message-id=3 --raw
+```
 
 ---
 
@@ -481,6 +500,8 @@ igos@igos:~$ show interfaces wwan wwan0 sms message 3
 ```
 
 **Script:** `wwan_sms.py show_sms_message --interface="$4" --message-id="$7"`
+
+For JSON, use the same direct Python command documented above for `sms <id>`.
 
 **Output fields:**
 
@@ -704,16 +725,70 @@ Version    Telit Version    Released    Cached    Running
 
 **Script:** `wwan_firmware.py show_firmware --interface="$4"`
 
+Use `show interfaces wwan wwan0 firmware refresh` to download the catalog
+immediately, skipping the cache. For JSON output, call the handler directly
+from the router shell:
+
+```bash
+sudo /usr/libexec/vyos/op_mode/wwan_firmware.py show_firmware --interface=wwan0 --raw
+sudo /usr/libexec/vyos/op_mode/wwan_firmware.py show_firmware --interface=wwan0 --refresh --raw
+```
+
+The operational CLI does not expose `raw`. The firmware list's raw output includes
+`interface`, `vendor`, `model`, `hardware_revision`, and `versions`. Each release
+includes `version`, `telit_version`, `release_date`, `downloaded`, and `running`;
+there are no duplicate top-level `firmware_revision` or `running_version` fields.
+`vendor` is the manufacturer reported by the WWAN FSM (for example, `Telit`),
+not the catalog vendor slug. Catalog compatibility still validates the normalized
+manufacturer against the modem.
+
+
 Handler options used by completion and automation:
 
 - `--quiet`: print only iGOS versions; return no completion output if lookup fails.
 - `--downloaded-only`: restrict results to retained archives in the archive cache.
 - `--raw`: return structured interface, modem, release, cache, and running data.
-  This is a Python handler option, not an extra node in the operational XML.
 
 Update completion lists compatible iGOS versions plus `latest`. Delete completion
 lists only cached iGOS versions. Completion uses the authenticated cached catalog;
-a normal `show` refreshes it when the server is reachable.
+a normal `show` uses the cached catalog while the background check result is
+fresh; `refresh` forces a download now.
+
+### `show interfaces wwan <wwanN> firmware update`
+
+Show a summary of the current modem firmware and the newest compatible upgrade:
+
+```text
+show interfaces wwan wwan0 firmware update
+show interfaces wwan wwan0 firmware update refresh
+```
+
+Example with illustrative releases:
+
+```text
+Current firmware: 1.0 (M0V.060001)
+Update available: 1.1 (M0V.060002)
+Update URL: https://updates.example.com/firmware-1.1.tar
+```
+
+When no newer release exists, the summary reports `Update available: none` and
+`Update URL: -`. An unmapped running firmware revision is reported as unknown;
+its upgrade order is not guessed. The URL refers to the signed firmware archive,
+not the catalog. These commands never download archives or flash the modem.
+`refresh` forces a catalog check; without it, normal catalog caching applies.
+
+For structured JSON from the router shell:
+
+```bash
+sudo /usr/libexec/vyos/op_mode/wwan_firmware.py show_firmware_update --interface=wwan0 --raw
+sudo /usr/libexec/vyos/op_mode/wwan_firmware.py show_firmware_update --interface=wwan0 --refresh --raw
+```
+
+JSON includes `error` (`false` for a successful check), `current_version` (mapped iGOS label), `current_telit_version`, `update_available` (boolean, or `null` when
+unknown), `available_version` (iGOS label), `available_telit_version`, `url`, and `interface`.
+An unmapped running revision is not a check error. Failed checks still raise
+the existing handler errors (reported through GraphQL error fields); they do not
+return a successful summary with `error: false`.
 
 ### `update firmware wwan <wwanN> <igos_version|latest> [now]`
 
@@ -945,6 +1020,7 @@ right after the image update notice and in the same layout:
 ---
 Current cellular firmware (wwan0): 2.0
 Cellular firmware update available: 2.1
+Cellular firmware update URL: https://updates.example.com/firmware-2.1.tar
 ---
 ```
 
@@ -962,8 +1038,46 @@ authenticated catalog instead of downloading it again. Use
 `show interfaces wwan <wwanN> firmware refresh` to download the catalog now
 (`show system updates refresh` does the same for image updates).
 
-`wall` broadcasts only when notice content changes. Removing `wall` leaves MOTD
-notices enabled. To disable cellular checks:
+With `wall` enabled, the terminal broadcast uses the same three lines as the
+login notice.
+
+```text
+Current cellular firmware (wwan0): 2.0
+Cellular firmware update available: 2.1
+Cellular firmware update URL: https://updates.example.com/firmware-2.1.tar
+```
+
+The login notice and wall broadcast display iGOS release labels for the current
+and available versions. Both URLs refer to the firmware archive.
+
+`wall` broadcasts only when notice content changes. A repeated successful check
+with the same available update is silent. Removing `wall` leaves MOTD notices
+enabled.
+
+To test from the router shell after enabling and committing `wall`:
+
+```bash
+sudo /usr/libexec/vyos/op_mode/wwan_firmware.py execute_check_firmware --notify
+```
+
+A newer compatible release must exist and the catalog check must succeed. This
+command checks and notifies; it does not flash firmware. A failed or incomplete
+check leaves the existing notice in place and does not broadcast.
+
+To repeat the test with an unchanged available update, move the login notice
+aside, then run the check again:
+
+```bash
+sudo mv /run/motd.d/11-vyos-cellular-firmware /run/motd.d/11-vyos-cellular-firmware.test-backup
+sudo /usr/libexec/vyos/op_mode/wwan_firmware.py execute_check_firmware --notify
+```
+
+Skip the `mv` command if the notice file does not exist. A successful check with
+an available update recreates the notice and broadcasts it to logged-in terminals.
+The `firmware refresh` show commands refresh the catalog but do not send wall
+notifications; use `execute_check_firmware --notify` for this test.
+
+To disable cellular checks:
 
 ```text
 configure

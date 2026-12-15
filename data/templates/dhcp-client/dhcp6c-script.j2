@@ -1,4 +1,19 @@
 #!/bin/sh
+# NTP servers from DHCPv6 for chrony (sourcedir /run/chrony-dhcp, like the
+# chrony dhclient hook does for DHCPv4)
+chrony_sources="/run/chrony-dhcp/{{ ifname }}-dhcpv6.sources"
+if [ -n "$new_ntp_servers" ]; then
+    mkdir -p /run/chrony-dhcp
+    rm -f "$chrony_sources"
+    for server in $new_ntp_servers; do
+        echo "server $server iburst" >> "$chrony_sources"
+    done
+    /usr/bin/chronyc reload sources > /dev/null 2>&1 || :
+elif [ -f "$chrony_sources" ]; then
+    rm -f "$chrony_sources"
+    /usr/bin/chronyc reload sources > /dev/null 2>&1 || :
+fi
+
 # Update DNS information for DHCPv6 clients
 # should be used only if vyos-hostsd is running
 

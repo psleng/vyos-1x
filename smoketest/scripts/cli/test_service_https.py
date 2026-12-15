@@ -93,6 +93,7 @@ server {
 """
 
 PROCESS_NAME = 'nginx'
+nginx_site = '/etc/nginx/sites-enabled/default'
 
 
 class TestHTTPSService(VyOSUnitTestSHIM.TestCase):
@@ -176,6 +177,19 @@ class TestHTTPSService(VyOSUnitTestSHIM.TestCase):
                 res.add(c.laddr.ip)
 
         self.assertEqual(res, set(test_addr))
+
+    def test_tls_groups(self):
+        self.cli_set(base_path + ['api', 'keys', 'id', 'key-01', 'key', key])
+        self.cli_commit()
+        self.assertNotIn('ssl_ecdh_curve', read_file(nginx_site))
+
+        groups = ['X25519MLKEM768', 'SecP256r1MLKEM768']
+        for group in groups:
+            self.cli_set(base_path + ['tls-groups', group])
+        self.cli_commit()
+
+        self.assertIn(f'ssl_ecdh_curve {":".join(groups)};', read_file(nginx_site))
+        self.assertTrue(process_named_running(PROCESS_NAME))
 
     def test_certificate(self):
         cert_name = 'test_https'

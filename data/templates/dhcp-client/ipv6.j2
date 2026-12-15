@@ -12,6 +12,7 @@ interface {{ ifname }} {
 {%     if dhcpv6_options.no_request_domain_name is not vyos_defined %}
     request domain-name;
 {%     endif %}
+    request ntp-servers;
 {%     if dhcpv6_options.parameters_only is vyos_defined %}
     information-only;
 {%     endif %}

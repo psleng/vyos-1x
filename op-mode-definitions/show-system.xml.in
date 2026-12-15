@@ -175,6 +175,12 @@
                     </properties>
                     <command>${vyos_op_scripts_dir}/show_users.py locked</command>
                   </leafNode>
+                  <leafNode name="expired">
+                    <properties>
+                      <help>Show temporary accounts whose valid-until has passed (delete them with "delete system login user")</help>
+                    </properties>
+                    <command>${vyos_op_scripts_dir}/show_users.py expired</command>
+                  </leafNode>
                   <leafNode name="other">
                     <properties>
                       <help>Show information about non VyOS user accounts</help>

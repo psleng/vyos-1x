@@ -17,6 +17,11 @@ leave a pointer here.
 | F1 | Bind an OpenVPN client certificate to a user (username must match certificate CN) | VPN / OpenVPN | vyos-1x | Proposed |
 | F2 | Make the REST API form handler tolerate newer starlette (`_get_form` accepts extra keyword arguments) | HTTP API | vyos-1x | Deferred — do with the next vyos-http-api-tools bump |
 | F3 | Web CLI in the GUI, at the privilege level the user logged in with | GUI / CLI | flask-react-dev, image build (vyos-build) | Proposed — GUI page largely built; ttyd and security pieces missing |
+| F4 | Relative URLs in the modem-firmware and ISO image catalogs, so customers can host both on a private network | Updates | vyos-1x, vyos-build (catalog tools), ISO catalog publishing | Proposed |
+| F5 | Catalog freshness: refuse an older signed catalog (replay) with an `issued` high-water mark | Updates / security | vyos-1x, vyos-build (catalog tools) | Proposed |
+| F6 | Sign the ISO image catalog, and check the version `add system image latest` actually installs | Updates / security | vyos-1x, ISO catalog publishing | Proposed |
+| F7 | Re-issue the firmware root CRL on a schedule (live CRL expires 2027-01-06 15:33 UTC) | Updates / operations | firmware signing key repository, publishing | **Due before 2027-01-06** |
+| F8 | Size `/tmp` and `/var/tmp` by RAM, keep large temporary data off RAM, and protect the cellular stack under memory pressure | System / reliability | vyos-build, vyos-1x | Proposed |
 
 ---
 
@@ -272,6 +277,297 @@ account level**, enforced on the router, never in the browser.
 
 ---
 
+## 5. F4 — Relative URLs in the update catalogs (self-hosted mirrors)
+
+**Request.** Customers on private networks need to host the modem-firmware
+catalog and the ISO image catalog themselves, without re-signing anything.
+
+### 5.1 What exists today
+
+- **Modem firmware.** `modem-firmware.json` is signed (`.sig` + `.crl`), and
+  every release `url` is absolute
+  (`https://download.perle.com/Engineering/updates/igos/cloud/modem-firmware/telit/...`).
+  The generator builds it as `base_url + "/" + relative path`
+  (vyos-build `scripts/firmware-build/build.py`, `add_catalog_release`), and
+  `wwan-firmware-sign` checks that every URL starts with the base URL. The
+  router's `parse_catalog` (`python/vyos/utils/wwan/interfaces_wwan_firmware.py`)
+  refuses any `url` that is not absolute HTTP(S).
+- **ISO images.** The catalog at `system update-check url` lists `version`
+  and an absolute `url`. It is used for update notices and by
+  `add system image latest`. The ISO itself is checked with its `.minisig`.
+- Archive integrity does not depend on location: each archive's SHA-256 is
+  pinned in the signed catalog, and each ISO has its own minisign signature.
+
+### 5.2 Gap
+
+A signature covers a file's contents, not where it is served from, so a
+customer can copy the catalog with its `.sig` and `.crl`. But to serve the
+archives from their own server they must edit the absolute URLs, which
+breaks the signature. Self-hosting the modem catalog is not possible today;
+private-network customers can only use standalone signed archives
+(`update firmware wwan <wwanN> archive <path>`).
+
+### 5.3 Proposed approach
+
+1. **Router (vyos-1x).** Accept a relative `url` and resolve it against the
+   catalog's own URL (`urljoin`). Refuse anything that leaves the catalog's
+   directory or uses another scheme. Keep accepting absolute URLs. Do the
+   same for the ISO catalog (latest-image helper, `compare_system_version`).
+2. **Generator (vyos-build).** Write release URLs relative to the catalog
+   (`telit/FN920C04-WW/1.10/M0V.060002/<archive>.tar`); relax the signing
+   tool's base-URL check. The ISO catalog writer does the same.
+3. **Rollout order.** Routers in the field reject relative URLs, and one bad
+   URL fails the whole catalog. Ship step 1 first, then publish the
+   relative-URL catalogs at **new file names** (for example
+   `modem-firmware-v2.json`, possibly `"schema": 2`) and make them the default
+   in new images. Keep the existing absolute-URL files published, unchanged,
+   for older images.
+4. Mirroring then becomes copying the directory (catalog, `.sig`, `.crl`,
+   archives) and pointing `system update-check ... url` at it.
+
+**Stopgap (vyos-1x only).** A `mirror <base-url>` option that replaces the
+scheme and host of the signed absolute URLs after verification. Works with
+today's catalogs, but is one more setting for customers.
+
+### 5.4 Tests
+
+- A catalog with relative URLs fetched from two different hosts installs
+  the same archive; the SHA-256 is still enforced.
+- `../`, absolute paths and other schemes in a relative `url` are refused.
+- Absolute-URL catalogs keep working.
+
+### 5.5 Open questions
+
+- New file name vs. `"schema": 2` for the relative-URL catalogs.
+- Whether to also ship the `mirror` stopgap.
+- Who generates the ISO catalog today (not found in vyos-build or
+  nexus-build).
+
+---
+
+## 6. F5 — Catalog freshness (replay protection)
+
+**Request.** A router must not accept an older signed catalog after it has
+seen a newer one.
+
+### 6.1 What exists today
+
+- The modem catalog signature proves Perle made it, but not that it is the
+  latest. It contains only `{"schema": 1, "cellular-firmware": [...]}`; no
+  date, sequence or expiry.
+- The CRL has rollback protection: `_record_revocations` keeps the highest
+  CRL number seen in `/config/firmware-signing/revocations.json`. The CRL is
+  a separate file and is not tied to a catalog.
+- Fixed 2026-12-10: when the running firmware is not in the catalog,
+  `update firmware wwan` treats the target like a downgrade (asks on a
+  terminal; `now` and the API refuse). Before that, an old catalog that
+  omitted the running release flashed without the downgrade guard.
+
+### 6.2 Gap
+
+Anyone who controls the download server, a mirror, or an `http://` catalog
+URL can serve an older genuinely-signed catalog: hide new releases,
+re-offer withdrawn firmware, and suppress update notices.
+
+### 6.3 Proposed approach
+
+1. **Generator.** Add an increasing `"issued"` value (UTC build time,
+   `YYYYmmddHHMMSS`) inside the signed JSON. Routers in the field ignore
+   unknown top-level keys, so this can be published first.
+2. **Router.** After the signature check, compare `issued` with the highest
+   value accepted so far (kept in `/config`, like the CRL floor): higher →
+   accept and store; equal with the same content → accept; lower, or equal
+   with different content → refuse. Accept a catalog without `issued` only
+   while no floor has been stored.
+3. **Seed new units.** Ship an initial floor in the image (the catalog's
+   `issued` at image build time), so a fresh unit never accepts anything
+   older than its own image.
+4. **Mirrors (F4).** A lagging mirror is refused on routers that saw a newer
+   catalog; the error must say the mirror is behind.
+
+### 6.4 Tests
+
+- Newer accepted and stored; older refused; same value with different
+  content refused; the cached copy still loads.
+- Floor survives reboot and image upgrade.
+
+### 6.5 Open questions
+
+- Date vs. sequence number (date proposed: no counter to keep in the build).
+- Whether to warn when the catalog is older than N days (needs a correct
+  router clock).
+
+---
+
+## 7. F6 — Signed ISO image catalog
+
+**Request.** Protect the ISO image catalog the same way as the modem
+catalog.
+
+### 7.1 What exists today
+
+- `compare_system_version` (`python/vyos/utils/update_status.py`) and the
+  latest-image helper used by `add system image latest`
+  (`src/op_mode/image_installer.py`) read `[0].version` and `[0].url` from
+  the JSON with no signature check.
+- The ISO is checked with minisign. Builds made with `IGOS_SIGNED_IMAGES=1`
+  refuse a missing or invalid signature; other builds ask.
+
+### 7.2 Gap
+
+Whoever controls that JSON can show fake "update available" notices, hide
+real updates, and make `add system image latest` install an **older genuine
+Perle image** labelled as a newer version: its signature is valid, and the
+version shown comes from the JSON, not the ISO.
+
+### 7.3 Proposed approach
+
+1. **Check the installed version (router only).** After the signature
+   check, read the version inside the downloaded ISO. For `latest`, refuse it
+   if it does not match the advertised version, and treat an older version
+   like a downgrade (confirm on a terminal, refuse with `now`). Closes the
+   downgrade even while the JSON is unsigned.
+2. **Sign the JSON** with the firmware signing root (`.sig` + `.crl`), verify
+   it before reading `version`/`url` (reuse `verify_file` and `load_catalog`),
+   and add the F5 `issued` floor. Closes fake and hidden notices.
+3. Use relative URLs (F4) so signing does not prevent self-hosting.
+
+### 7.4 Tests
+
+- `latest` pointing at an older signed ISO is refused with `now` and asks on
+  a terminal.
+- Advertised version different from the ISO's own version is refused.
+- Unsigned or tampered JSON is refused once signing is required.
+
+### 7.5 Open questions
+
+- Same signing root as modem firmware, or a separate one for images.
+- Transition for images that still expect an unsigned JSON.
+
+---
+
+## 8. F7 — Scheduled CRL re-issue
+
+**Request.** Keep the firmware root CRL current, so routers keep accepting
+the modem catalog.
+
+### 8.1 What exists today
+
+- The router refuses any CRL outside its validity window
+  (`last_update <= now < next_update`, `_validated_crls`), for the catalog
+  and for the cached copy.
+- The live `modem-firmware.json.crl` was issued 2026-12-07 15:28 UTC, with
+  next update **2027-01-06 15:33 UTC** (30 days).
+- The signing tool only copies the CRL from the key repository ("CRLs are
+  refreshed independently"). The `.crl` next to each archive is frozen at
+  signing time.
+
+### 8.2 Gap
+
+Nothing re-issues the CRL. After 2027-01-06 every router rejects the
+catalog (update checks and catalog installs stop everywhere at once), and
+standalone archive installs from a URL fail the same way.
+
+### 8.3 Proposed approach
+
+1. A scheduled job (well inside 30 days, for example weekly) re-issues the
+   CRL with the root key, increments its CRL number, and republishes
+   `modem-firmware.json.crl` and every archive's `.crl`.
+2. Monitor the published CRL's next-update date; alert at least 7 days
+   before expiry.
+3. Consider a longer CRL lifetime if the root key's custody makes frequent
+   re-issue hard.
+
+### 8.4 Tests
+
+- A router accepts the catalog with the re-issued CRL; the CRL number floor
+  increases.
+- A router refuses an expired CRL with a clear message.
+
+### 8.5 Open questions
+
+- Who owns the job, and where the root key used for CRL signing lives.
+
+---
+
+## 9. F8 — Memory-safe temporary filesystems
+
+**Request.** A large temporary file must not be able to starve the unit.
+Size the RAM-backed temporary filesystems for the machine they run on,
+keep large temporary data on flash, and protect the cellular stack if
+memory runs short anyway.
+
+### 9.1 What exists today
+
+- live-boot's `9990-fstab.sh` adds `tmpfs /tmp` and `tmpfs /var/tmp` to
+  `/etc/fstab` at boot with no `size=`, so each defaults to **50% of RAM**.
+  Together they can take all of RAM, and the units have no swap.
+- The script only adds the lines when fstab doesn't already have them.
+- Any shell user can write to both. `add system image` is not affected: it
+  downloads to `/var/cache/vyos/image-downloads` on flash.
+- On a 1.8 GB unit (10.10.50.165) the system uses about 900 MB at rest.
+
+### 9.2 Gap
+
+Observed 2026-12-10 on 10.10.50.165: loading a 280 MB compressed container
+image with `podman load` filled `/var/tmp` with 849 MB of temporary layer
+copies. Available memory fell to 175 MB and the load average rose to 24.
+tmpfs pages cannot be reclaimed without swap, so the unit starved:
+`qmi_wwan ... nonzero urb status received: -EPIPE` USB stalls on the modem,
+then ModemManager crashed twice (SEGV, ABRT) and the cellular link cycled.
+Freeing `/var/tmp` recovered the unit.
+
+### 9.3 Proposed approach
+
+1. **Size by RAM (vyos-build).** Ship `/etc/fstab` lines with percentage
+   sizes, which the kernel resolves on each machine at mount time:
+   `tmpfs /tmp tmpfs nosuid,nodev,size=10% 0 0` and
+   `tmpfs /var/tmp tmpfs nosuid,nodev,size=15% 0 0` (25% of RAM together).
+   live-boot then leaves them alone.
+
+   | RAM | `/tmp` | `/var/tmp` | Total |
+   |---|---|---|---|
+   | 1 GB | ~100 MB | ~150 MB | ~250 MB |
+   | 2 GB | ~190 MB | ~280 MB | ~470 MB |
+   | 4 GB | ~400 MB | ~600 MB | ~1 GB |
+   | 8 GB | ~800 MB | ~1.2 GB | ~2 GB |
+
+   Alternative: a boot-time oneshot that measures the resting system and
+   remounts with `size = (RAM - baseline) x 50%`, split between the two,
+   with a 64 MB floor each. More precise, more moving parts.
+2. **Large temporary data on flash (vyos-1x).** Point podman's temporary
+   directory (`image_copy_tmp_dir` in `containers.conf`) at the persistence
+   partition. Consider moving `/var/tmp` to flash altogether; by convention
+   it holds larger temporary files that survive reboots. `/tmp` stays in RAM
+   with the cap above.
+3. **Protect the cellular stack (vyos-1x).** `MemoryMin=` and a negative
+   `OOMScoreAdjust=` for ModemManager and igos-wwan-manager, so other
+   processes give way first.
+4. **Early warning.** Alert when a tmpfs passes ~80% of its size, through
+   the alerting design (`docs/igos-alerting-design.md`).
+
+### 9.4 Tests
+
+- `fallocate`/`dd` a file larger than the `/tmp` cap: the write fails with
+  "No space left on device"; available memory stays above the baseline;
+  ModemManager and the cellular link are unaffected.
+- `podman load` of a 280 MB image on a 2 GB unit with cellular up: completes
+  (temporary data on flash); no `-EPIPE`, no ModemManager restart.
+- Fresh boot on 1 GB, 2 GB and 4 GB units: `findmnt /tmp /var/tmp` shows
+  the expected sizes.
+- Memory pressure (a process allocating until refused): ModemManager and
+  igos-wwan-manager survive.
+
+### 9.5 Open questions
+
+- Percentages vs. a measured-baseline formula.
+- `/var/tmp` on flash: eMMC wear from occasional large writes vs. RAM
+  safety.
+- Whether any component relies on `/var/tmp` being RAM (speed, or cleared
+  at boot).
+
+---
+
 ## Revision notes
 
 - 2026-11-18: Document created; F1 (OpenVPN certificate-to-user binding)
@@ -281,3 +577,10 @@ account level**, enforced on the router, never in the browser.
 - 2026-11-27: F3 (web CLI in the GUI) added: users get the CLI at the
   level they logged in with (administrator full, operator operational mode);
   enforced on the router as the lower of GUI and router level.
+- 2026-12-10: F4 (relative catalog URLs for self-hosted mirrors), F5
+  (catalog freshness / replay protection), F6 (signed ISO image catalog and
+  `latest` version check) and F7 (scheduled CRL re-issue, due before
+  2027-01-06) added, from the review of the modem firmware update feature.
+- 2026-12-10: F8 (memory-safe temporary filesystems) added, after a large
+  `podman load` filled the RAM-backed `/var/tmp` on 10.10.50.165, starved the
+  unit and crashed ModemManager.

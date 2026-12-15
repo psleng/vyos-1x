@@ -1,0 +1,31 @@
+[Unit]
+Description=RadSec proxy (RADIUS over TLS) for %i
+Documentation=man:radsecproxy(8)
+After=network.target
+ConditionPathExists=/run/radsecproxy/%i/radsecproxy.conf
+# Server names are resolved at start; keep retrying until DNS and the
+# network are up instead of giving up after a few failures.
+StartLimitIntervalSec=0
+
+[Service]
+Type=simple
+# Config, certificates and key stay root-only in /run/radsecproxy/%i; the
+# service gets copies as credentials, readable only by its dynamic user.
+LoadCredential=rsp:/run/radsecproxy/%i
+ExecStart=/usr/sbin/radsecproxy -f -c %d/rsp_radsecproxy.conf
+Restart=always
+RestartSec=10
+DynamicUser=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

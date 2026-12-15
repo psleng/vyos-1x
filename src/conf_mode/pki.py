@@ -69,6 +69,7 @@ sync_search = [
         'path': ['service', 'https'],
     },
     {'keys': ['certificate'], 'path': ['system', 'login', 'saml']},
+    {'keys': ['certificate', 'ca_certificate'], 'path': ['system', 'radsec']},
     {
         'keys': ['key'],
         'path': ['service', 'ssh'],

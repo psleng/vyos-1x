@@ -598,13 +598,8 @@ def show_status(raw: bool, interface: str):
     return _format_status(status, interface)
 
 
-def show_bearer_leases(raw: bool, interface: str):
-    """Show bearer-demand leases: who is currently holding the link up and why.
-
-    Surfaces the event-driven demand model -- operator intent, the WLB failover
-    hold, and the dial-on-demand traffic trigger -- so an operator can answer
-    "why is this metered bearer up right now?".
-    """
+def _get_bearer_leases(interface: str) -> dict:
+    """Retrieve bearer-demand leases from the WWAN service."""
     if_num = _require_interface(interface)
     try:
         client = _get_client()
@@ -614,9 +609,15 @@ def show_bearer_leases(raw: bool, interface: str):
             f'Cannot read bearer leases for {interface}: {e}'
         )
 
-    if raw:
-        return data
+    return data
 
+
+def _raw_bearer_leases(data: dict) -> dict:
+    """Preserve the WWAN service's structured lease response."""
+    return data
+
+
+def _format_bearer_leases(data: dict, interface: str) -> str:
     lines = []
     lines.append(f'Interface:        {data.get("interface", interface)}')
     lines.append(f'Connection mode:  {data.get("connection_mode", "unknown")}')
@@ -648,6 +649,19 @@ def show_bearer_leases(raw: bool, interface: str):
             f'{str(lease.get("reason","")):<28}'
             f'{ttl_s:<10}{exp_s:<12}{age:.0f}')
     return '\n'.join(lines)
+
+
+def show_bearer_leases(raw: bool, interface: str):
+    """Show bearer-demand leases: who is currently holding the link up and why.
+
+    Surfaces the event-driven demand model -- operator intent, the WLB failover
+    hold, and the dial-on-demand traffic trigger -- so an operator can answer
+    "why is this metered bearer up right now?".
+    """
+    data = _get_bearer_leases(interface)
+    if raw:
+        return _raw_bearer_leases(data)
+    return _format_bearer_leases(data, interface)
 
 
 def show_hardware(raw: bool, interface: str):

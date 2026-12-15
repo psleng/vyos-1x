@@ -1,0 +1,40 @@
+<?xml version="1.0"?>
+<interfaceDefinition>
+  <node name="system">
+    <children>
+      <node name="clock">
+        <properties>
+          <help>System clock</help>
+        </properties>
+        <children>
+          <node name="fallback">
+            <properties>
+              <help>Time sources used while NTP is unavailable (GNSS, cellular network, HTTPS)</help>
+            </properties>
+            <children>
+              <leafNode name="disable">
+                <properties>
+                  <help>Do not take the time from GNSS, the cellular network or HTTPS servers</help>
+                  <valueless/>
+                </properties>
+              </leafNode>
+              <leafNode name="https-server">
+                <properties>
+                  <help>HTTPS server whose time is used (besides PerleCLOUD and the update-check server)</help>
+                  <valueHelp>
+                    <format>hostname</format>
+                    <description>Fully qualified domain name</description>
+                  </valueHelp>
+                  <constraint>
+                    <validator name="fqdn"/>
+                  </constraint>
+                  <multi/>
+                </properties>
+              </leafNode>
+            </children>
+          </node>
+        </children>
+      </node>
+    </children>
+  </node>
+</interfaceDefinition>

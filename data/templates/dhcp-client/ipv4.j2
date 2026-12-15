@@ -37,7 +37,7 @@ interface "{{ ifname }}" {
     # The request statement causes the client to request that any server responding to the
     # client send the client its values for the specified options.
     request subnet-mask, broadcast-address,{{ " routers," if dhcp_options.no_default_route is not vyos_defined }} domain-name-servers,
-        rfc3442-classless-static-routes, domain-name, interface-mtu;
+        rfc3442-classless-static-routes, domain-name, interface-mtu, ntp-servers;
 
     # The require statement lists options that must be sent in order for an offer to be
     # accepted. Offers that do not contain all the listed options will be ignored!

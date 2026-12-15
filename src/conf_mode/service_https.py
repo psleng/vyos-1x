@@ -112,6 +112,7 @@ def verify(https):
         messages = fips.reject_unapproved(https, {
             'cipher_suite': 'service https cipher-suite',
             'cipher_suite_tls13': 'service https cipher-suite-tls13',
+            'tls_groups': 'service https tls-groups',
         })
         if messages:
             raise ConfigError('\n'.join(messages))

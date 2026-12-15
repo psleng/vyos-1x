@@ -536,11 +536,15 @@ def extract_archive(source, destination):
             if len(records) >= MAX_MEMBERS:
                 raise ValueError('Too many archive entries')
             name = member.filename if is_zip else member.name
+            directory = member.is_dir() if is_zip else member.isdir()
+            pure = PurePosixPath(name)
+            if directory and name and not pure.is_absolute() and not pure.parts:
+                # The archive root ('./'), written first by `tar -C dir .`.
+                continue
             path = safe_path(name)
             if path in names:
                 raise ValueError(f'Duplicate archive path: {name}')
             names.add(path)
-            directory = member.is_dir() if is_zip else member.isdir()
             if is_zip:
                 mode = stat.S_IFMT(member.external_attr >> 16)
                 if mode not in (0, stat.S_IFREG, stat.S_IFDIR):
@@ -897,13 +901,33 @@ def _download_release_archive(release, work):
     return archive
 
 
+RELEASE_WORK_ENTRIES = frozenset({'download.archive', 'payload'})
+
+
+def _remove_stale_release_work(work):
+    """Remove a work directory an interrupted run of prepare_release left behind.
+
+    The caller holds the firmware lock, so no other update is using it.  Only
+    a directory holding nothing but our own entries is removed.
+    """
+    if work.is_symlink() or not work.exists():
+        return
+    if not work.is_dir() or not {entry.name for entry in work.iterdir()} <= RELEASE_WORK_ENTRIES:
+        raise ValueError(f'{work} was not created by a firmware update; remove it manually')
+    print('Removing files left by an interrupted firmware update...')
+    shutil.rmtree(work)
+
+
 @contextmanager
 def prepare_release(root, vendor, modem, release, installer, pattern, cache=None):
-    """Own exactly one transient release directory; always clean our files."""
+    """Own exactly one transient release directory; always clean our files.
+
+    The caller must hold the firmware update lock.
+    """
     parent = root / component(vendor) / component(modem['model']) / component(modem['hardware_revision'])
     parent.mkdir(parents=True, exist_ok=True)
     work = parent / quote(native_version(release['telit_version']), safe='.-')
-    # Never delete or reuse a directory left by another invocation/package.
+    _remove_stale_release_work(work)
     work.mkdir(mode=0o700, exist_ok=False)
     try:
         archive = None

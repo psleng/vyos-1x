@@ -1403,6 +1403,17 @@ set interfaces wwan wwan0 interface-management ip-change-delay 500
 set interfaces wwan wwan0 interface-management interface-up-timeout 10
 ```
 
+> **Link held down without a data bearer.** The carrier default routes
+> (`0.0.0.0/0` and `::/0` via `wwanN`, distance `default-route-metric`) are always
+> configured in FRR and become active whenever `wwanN` is up — with or without a
+> SIM, since the modem driver reports carrier while the interface is admin-up. The
+> WWAN manager therefore keeps `wwanN` DOWN until a bearer has IP configuration,
+> and sets it DOWN again if anything else raises it (a commit, `ip link set up`,
+> another component), regardless of `interface-management disable`. Without this
+> a SIM-less unit whose wired default has a higher distance (e.g. 230 vs 220)
+> routes all default traffic into the modem. `connection-mode dial-on-demand` is
+> exempt: it keeps the link up while idle so local traffic can trigger a redial.
+
 ### Connectivity Health Monitoring
 
 > **If unconfigured:** Enabled — active ping probes to detect dead paths.  Interval 60 s, timeout 10 s, failure-threshold 2, IPv4 targets: 8.8.8.8 + 1.1.1.1.

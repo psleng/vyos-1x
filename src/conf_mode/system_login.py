@@ -47,6 +47,7 @@ from vyos.utils.dict import dict_search
 from vyos.utils.file import move_recursive, write_file
 from vyos.utils.network import is_addr_assigned
 from vyos.utils.permission import chown
+from vyos.utils import account_expiry
 from vyos.utils.process import cmd, is_systemd_service_running
 from vyos.utils.process import call
 from vyos.utils.process import run
@@ -56,6 +57,7 @@ from vyos.configdiff import get_config_diff
 from vyos.system.hardware import get_nvmem_password
 from vyos import ConfigError
 from vyos import fips
+from vyos import radsec
 from vyos import airbag
 
 airbag.enable()
@@ -185,6 +187,16 @@ def get_config(config=None):
     )
 
     D = get_config_diff(conf)
+
+    # Temporary accounts whose valid-until is set or changed by this commit
+    # (the 30-day cap applies to those only, never at boot)
+    if 'user' in login and boot_configuration_complete():
+        login['valid_until_changed'] = [
+            user for user, user_config in login['user'].items()
+            if 'valid_until' in user_config and user_config['valid_until']
+            != conf.return_effective_value(['system', 'login', 'user', user, 'valid-until'])
+        ]
+
     # users no longer existing in the running configuration need to be deleted
     local_users = get_local_users()
     cli_users = []
@@ -209,6 +221,11 @@ def get_config(config=None):
     # same for RADIUS
     if login.from_defaults(['radius']):
         del login['radius']
+    # RADIUS over RadSec: the shared server definitions
+    if dict_search('radius.radsec_server', login):
+        login['radsec'] = conf.get_config_dict(
+            ['system', 'radsec'], key_mangling=('-', '_'), get_first_key=True,
+            no_tag_node_value_mangle=True, with_recursive_defaults=True)
     # enhanced policy
     if login.from_defaults(['enhanced_policy']):
         del login['enhanced_policy']
@@ -265,8 +282,13 @@ def verify(login):
     )
     # PERLE: End - get enhanced-policy config.
     if 'fips' in login:
-        if 'radius' in login:
-            fips.reject_feature('RADIUS (system login)')
+        # Classic RADIUS (MD5 over UDP) has no approved form; RadSec does:
+        # TLS from the validated module, MD5 inside it a non-security function
+        if 'server' in login.get('radius', {}):
+            fips.reject_feature(
+                'RADIUS over UDP (system login)',
+                'Use "system login radius radsec-server" (RADIUS over TLS), '
+                'or disable FIPS.')
         if 'tacacs' in login:
             fips.reject_feature('TACACS+ (system login)')
         # Reject an operator-supplied encrypted-password that uses a
@@ -374,7 +396,38 @@ def verify(login):
                 f'identifier will not be accessible: {names}'
             )
 
+        administrators = [
+            user for user, user_config in login['user'].items()
+            if 'operator' not in user_config
+        ]
+        if administrators and all(
+            'valid_until' in login['user'][user] for user in administrators
+        ):
+            raise ConfigError(
+                'At least one administrator account must have no valid-until, '
+                'or the router becomes unmanageable once they all expire'
+            )
+
+        max_days = login.get('temporary_account', {}).get(
+            'max_lifetime', account_expiry.DEFAULT_MAX_LIFETIME_DAYS)
         for user, user_config in login['user'].items():
+            if 'valid_until' in user_config:
+                try:
+                    if account_expiry.has_expired(user_config['valid_until']):
+                        Warning(f'User "{user}": valid-until is in the past; '
+                                'the account is expired')
+                    elif user in login.get('valid_until_changed', []) and \
+                            account_expiry.exceeds_max_lifetime(user_config['valid_until'], max_days):
+                        raise ConfigError(
+                            f'User "{user}": valid-until must be at most {max_days} days '
+                            'from now (system login temporary-account max-lifetime)'
+                        )
+                except ValueError:
+                    raise ConfigError(
+                        f'User "{user}": valid-until '
+                        f'"{user_config["valid_until"]}" is not a valid date and time'
+                    )
+
             # Linux system users range up until UID 1000, we can not create a
             # VyOS CLI user which already exists as system user
             for s_user in system_users:
@@ -526,8 +579,23 @@ def verify(login):
             'Only one of RADIUS, TACACS+ or SAML can be used at the same time!'
         )
 
+    # RADIUS over RadSec: through the local proxy instance only
+    radsec_servers = dict_search('radius.radsec_server', login)
+    if radsec_servers:
+        if 'server' in login['radius']:
+            raise ConfigError(
+                'RADIUS "server" and "radsec-server" cannot be used together')
+        for option in ('source_address', 'vrf'):
+            if option in login['radius']:
+                raise ConfigError(
+                    f'RADIUS {option.replace("_", "-")} does not apply to '
+                    '"radsec-server"; use "system radsec source-address"')
+        radsec.verify_consumer('system login radius', radsec_servers,
+                               login.get('radsec'), login.get('pki'),
+                               fips_mode='fips' in login)
+
     # At lease one RADIUS server must not be disabled
-    if 'radius' in login:
+    if 'radius' in login and not radsec_servers:
         if 'server' not in login['radius']:
             raise ConfigError('No RADIUS server defined!')
         sum_timeout: int = 0
@@ -714,6 +782,13 @@ def generate(login):
                     pass
 
     ### RADIUS based user authentication
+    login['radsec_changed'] = False
+    if dict_search('radius.radsec_server', login):
+        login['radsec_client'] = radsec.client_settings('login', login['radsec'])
+        login['radsec_changed'] = radsec.write_instance(
+            'login', login['radius']['radsec_server'], login['radsec'],
+            login.get('pki', {}))
+
     if 'radius' in login:
         render(
             radius_config_file,
@@ -1031,8 +1106,12 @@ def apply(login):
                 lock_unlock = '--lock'
             cmd(f'usermod {lock_unlock} {user}')
 
+            # Temporary account: expire it at valid-until (or now, if passed)
+            account_expiry.apply(user, user_config.get('valid_until'))
+
     if 'rm_users' in login:
         for user in login['rm_users']:
+            account_expiry.disarm(user)
             try:
                 # Disable user to prevent re-login
                 call(f'usermod -s /sbin/nologin {user}')
@@ -1067,6 +1146,12 @@ def apply(login):
 
             except Exception as e:
                 raise ConfigError(f'Deleting user "{user}" raised exception: {e}')
+
+    # RadSec proxy for RADIUS login: up before PAM starts using it
+    if dict_search('radius.radsec_server', login):
+        radsec.start_instance('login', login['radsec_changed'])
+    else:
+        radsec.remove_instance('login')
 
     # Enable/disable RADIUS in PAM configuration
     cmd('pam-auth-update --disable radius-mandatory radius-optional')

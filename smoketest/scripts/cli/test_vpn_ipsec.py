@@ -292,6 +292,46 @@ class TestVPNIPsec(VyOSUnitTestSHIM.TestCase):
         for line in swanctl_secrets_lines:
             self.assertRegex(swanctl_conf, fr'{line}')
 
+    def test_site_to_site_post_quantum(self):
+        peer_base_path = base_path + ['site-to-site', 'peer', connection_name]
+        ike_base_path = base_path + ['ike-group', ike_group]
+
+        self.cli_set(base_path + ['authentication', 'psk', connection_name, 'id', peer_ip])
+        self.cli_set(base_path + ['authentication', 'psk', connection_name, 'secret', secret])
+        self.cli_set(peer_base_path + ['authentication', 'mode', 'pre-shared-secret'])
+        self.cli_set(peer_base_path + ['ike-group', ike_group])
+        self.cli_set(peer_base_path + ['default-esp-group', esp_group])
+        self.cli_set(peer_base_path + ['local-address', '192.0.2.10'])
+        self.cli_set(peer_base_path + ['remote-address', peer_ip])
+        self.cli_set(peer_base_path + ['tunnel', '1', 'local', 'prefix', '172.16.10.0/24'])
+        self.cli_set(peer_base_path + ['tunnel', '1', 'remote', 'prefix', '172.17.10.0/24'])
+
+        # explicit hybrid proposal (RFC 9370 additional key exchange)
+        self.cli_set(ike_base_path + ['proposal', '2', 'dh-group', '20'])
+        self.cli_set(ike_base_path + ['proposal', '2', 'encryption', 'aes256gcm128'])
+        self.cli_set(ike_base_path + ['proposal', '2', 'hash', 'sha384'])
+        self.cli_set(ike_base_path + ['proposal', '2', 'additional-key-exchange', '1', 'dh-group', '35'])
+        self.cli_set(ike_base_path + ['post-quantum', 'prefer'])
+
+        # IKEv2 only
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+        self.cli_set(ike_base_path + ['key-exchange', 'ikev2'])
+        self.cli_commit()
+
+        classic = 'aes128-sha1-modp1024'
+        hybrid = f'{classic}-ke1_mlkem768,aes256gcm128-sha384-ecp384-ke1_mlkem1024'
+        self.assertIn(f'proposals = {hybrid},{classic}\n', read_file(swanctl_file))
+
+        self.cli_set(ike_base_path + ['post-quantum', 'require'])
+        self.cli_commit()
+        self.assertIn(f'proposals = {hybrid}\n', read_file(swanctl_file))
+
+        # ML-KEM belongs in the additional key exchange, not the initial one
+        self.cli_set(ike_base_path + ['proposal', '2', 'dh-group', '34'])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+
     def test_site_to_site_ts_protocol_all(self):
         """
         Test acceptance of 'all' protocol in site-to-site traffic selector.

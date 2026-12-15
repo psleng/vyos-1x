@@ -68,6 +68,10 @@
         "sstpc": ["interfaces_sstpc"],
         "stunnel": ["service_stunnel"],
         "device": ["serial"],
+        "login": ["system_login"],
+        "radsec": ["system_radsec"]
+    },
+    "system_radsec": {
         "login": ["system_login"]
     },
     "vpn_ipsec": {
