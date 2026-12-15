@@ -191,7 +191,11 @@ def password_policy_check(
 
 
 def hash_password(password):
-    """Use the same host Linux password-hashing defaults as system login."""
+    """Hash an SMS password using passlib's Linux host context.
+
+    The context currently defaults to SHA-512 crypt. This helper does not
+    select the system-login KDF or implement its separate FIPS-mode policy.
+    """
     from passlib.hosts import linux_context
 
     return linux_context.hash(password)

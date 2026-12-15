@@ -114,8 +114,8 @@ Contacts are shared with alert `notify sms <name>` destinations. Creating a
 contact grants no command access. Recipient `enable` controls outbound alerts
 only; command authorization is explicit, and command replies do not require it.
 Changing a referenced number refreshes the gateway and invalidates pending
-confirmations. Referenced contacts cannot be deleted. Existing raw-number
-`allow-from` lists migrate to shared names; new contacts remain muted for alerts.
+confirmations. Referenced contacts cannot be deleted. SMS commands are a new
+feature and require no legacy configuration migration.
 
 Numbers on referenced system SMS recipients must start with `+`, followed by
 2–15 digits, with a
@@ -150,6 +150,12 @@ With the optional privileged list, the sender must match both lists. Privileged
 recipient names must also appear in the main list. Every
 privileged verb requires confirmation. CLI completion and validation use the
 same JSON catalog as dispatch; catalog policy cannot disable action confirmation.
+
+Bare `reboot` and `poweroff` requests use the catalog's default `now` argument.
+The SMS challenge names the effective command (`reboot now` or `poweroff now`),
+and a valid single-use SMS confirmation is still required. Explicit arguments
+such as `reboot in 5` are preserved. This prevents an additional interactive CLI
+prompt from aborting the already-confirmed action when stdin is `/dev/null`.
 
 ### Disable the gateway
 
@@ -516,7 +522,8 @@ outcome=finished
 | Observation | Interpretation / next check |
 | --- | --- |
 | No history record | Check whether ModemManager received the SMS and whether the listener is attached |
-| History record, `command_eligible=False` | Check backlog/pre-arm classification, timestamp, and gateway arming |
+| History record, `command_eligible=False` | Check backlog/pre-arm classification, gateway arming, and timestamp when the clock is trusted |
+| `denied-privileged-sender` | Sender is on the main list but not on the tighter privileged list; no reply is sent |
 | `denied-authentication` | Verify the configured SMS password; changing password policy does not change it |
 | `rate-limited` | Wait for admitted requests to age out of the rolling window |
 | `executed`, no reply-send start | A previous send may hold the shared reply lock |
@@ -535,6 +542,13 @@ sudo mmcli -s <modem-sms-id>
 
 Inspecting an incoming modem object can expose its original SMS/password. Do not
 paste unmasked incoming message bodies into diagnostic reports.
+
+Timestamp comparisons are an additional guard only when both the arm time and
+the current system clock are trusted. An estimated clock can be ahead of real
+time; in that case, live post-arm messages still qualify through the existing
+backlog, generation and consumption checks. If arming used an estimated clock,
+the time comparison stays disabled until the gateway next arms with trusted time.
+Clock provenance queries run outside the modem event loop.
 
 A legacy standalone `sms-command.service` is not part of this implementation.
 Its status does not establish whether the integrated gateway is armed. Verify

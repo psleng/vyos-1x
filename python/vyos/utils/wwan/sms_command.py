@@ -81,6 +81,12 @@ def load_catalog():
         # Only show is structurally restricted to the informational CLI tree.
         if entry['tier'] == 'read-only' and entry['wrapper_verb'] != 'show':
             raise ValueError('Only show may use the read-only tier')
+        defaults = entry.get('default_args', [])
+        if not isinstance(defaults, list) or any(
+            not isinstance(arg, str) or not arg or not SAFE_ARGUMENT.fullmatch(arg)
+            for arg in defaults
+        ):
+            raise ValueError('Invalid SMS default command arguments')
         if entry['tier'] == 'privileged' and entry.get('confirm') is False:
             raise ValueError('Privileged verbs must require confirmation')
     if catalog.get('show', {}).get('tier') != 'read-only':
@@ -456,6 +462,7 @@ class SmsCommandGateway:
         # Token is a raw whitespace-free field; do not shlex the password itself.
         fields = text.strip().split(None, 1)
         if len(fields) != 2:
+            self.audit(number, 'denied-authentication')
             return
         authenticated = await asyncio.to_thread(
             verify_password, fields[0], self.config['password_hash']
@@ -517,7 +524,11 @@ class SmsCommandGateway:
         privileged = entry['tier'] == 'privileged'
         tighter = self.config.get('privileged', {}).get('allow_from', [])
         if privileged and tighter and not number_allowed(number, tighter):
+            self.audit(number, 'denied-privileged-sender', verb, entry['tier'])
             return
+        # Catalog defaults avoid a second interactive CLI prompt after SMS confirmation.
+        if len(words) == 1:
+            words = [verb, *entry.get('default_args', [])]
         if (privileged or entry.get('confirm', False)) and not confirmed:
             self.audit(number, 'confirmation-required', verb, entry['tier'])
             nonce = secrets.token_hex(8)
@@ -595,6 +606,18 @@ def _modem_constants():
     return interfaces_wwan_state_machine
 
 
+def _clock_is_trusted():
+    """Read clock provenance off the FSM loop; chrony can take seconds to reply."""
+    from vyos.utils.clock import status
+
+    try:
+        return bool(status()['trusted'])
+    except (OSError, ValueError, TypeError, KeyError):
+        # Backlog/generation/consumption checks remain authoritative without time.
+        logger.warning('SMS command clock trust unavailable; timestamp check skipped')
+        return False
+
+
 @dataclass
 class _SmsReceiveContext:
     runtime: object
@@ -610,6 +633,7 @@ class _SmsReceiveContext:
     record: object = None
     initial_state: int = 0
     network_timestamp: str = ''
+    clock_trusted: bool = False
     next_id: int = 1
 
     def current(self):
@@ -763,6 +787,9 @@ class SmsCommandRuntime:
                             _modem_constants().SMS_INTERFACE, 'Timestamp'
                         )
                     ).value
+                    if (ticket.eligible and not ticket.drained
+                            and getattr(self.host, '_sms_command_armed_clock_trusted', False)):
+                        ticket.clock_trusted = await asyncio.to_thread(_clock_is_trusted)
                     await original(ticket.path)
                     if ticket.record and ticket.record.get('status') == 'receiving':
                         await self.watch_completion(ticket, props)
@@ -876,7 +903,11 @@ class SmsCommandRuntime:
             and record.get('status') == 'received'
             and getattr(self.host, '_sms_command_armed', False)
         )
-        if eligible:
+        # An estimated arm time is not a valid baseline, even if NTP has since
+        # corrected the clock. Re-arming with trusted time restores this extra
+        # check; drained/pre-arm/stale-generation messages never bypass admission.
+        if (eligible and scope.clock_trusted
+                and getattr(self.host, '_sms_command_armed_clock_trusted', False)):
             try:
                 timestamp = datetime.datetime.fromisoformat(scope.network_timestamp)
                 eligible = (
@@ -973,6 +1004,9 @@ class SmsCommandRuntime:
                         ).value
                     except Exception:  # noqa: BLE001 - optional modem metadata
                         host._sms_command_own_numbers = []
+                    host._sms_command_armed_clock_trusted = await asyncio.to_thread(
+                        _clock_is_trusted
+                    )
                     host._sms_command_armed_at = datetime.datetime.now(
                         datetime.UTC
                     ).replace(microsecond=0)

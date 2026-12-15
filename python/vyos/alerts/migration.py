@@ -185,39 +185,3 @@ def remove_sms_recipient_interfaces(config):
                 'Review system sms interface and explicitly enable the recipient.'
             )
         config.delete(path)
-
-
-def migrate_sms_command_recipients(config):
-    """Replace command number lists with shared contacts, leaving alerts muted."""
-    contacts = ['system', 'sms', 'recipient']
-    by_number = {}
-    for name in config.list_nodes(contacts):
-        number = config.return_value(contacts + [name, 'number'])
-        if number:
-            by_number[number.lstrip('+')] = name
-    for interface in config.list_nodes(['interfaces', 'wwan']):
-        base = ['interfaces', 'wwan', interface, 'sms-command']
-        if not config.exists(base):
-            continue
-        main = config.return_values(base + ['allow-from']) or []
-        privileged = config.return_values(base + ['privileged', 'allow-from']) or []
-        main_numbers = {number.lstrip('+') for number in main}
-        for suffix, numbers in (([], main), (['privileged'], privileged)):
-            path = base + suffix
-            for number in numbers:
-                key = number.lstrip('+')
-                if suffix and key not in main_numbers:
-                    continue
-                name = by_number.get(key)
-                if name is None:
-                    name = 'sms-' + key
-                    while config.exists(contacts + [name]):
-                        name += '-command'
-                    config.set(contacts + [name, 'number'], value=number)
-                    by_number[key] = name
-                config.set(path + ['allow-recipient'], value=name, replace=False)
-            config.delete(path + ['allow-from'])
-        if privileged and not any(n.lstrip('+') in main_numbers for n in privileged):
-            # The old secondary list denied every action. Keep actions disabled.
-            config.delete(base + ['privileged', 'verb'])
-            print(f'{interface}: disabled SMS action verbs; privileged sender lists did not overlap')

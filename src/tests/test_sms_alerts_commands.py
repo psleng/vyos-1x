@@ -119,6 +119,9 @@ class CatalogAndReplyTests(unittest.TestCase):
         for entry in (
             {'wrapper_verb': 'reset', 'tier': 'read-only'},
             {'wrapper_verb': 'reset', 'tier': 'privileged', 'confirm': False},
+            {'wrapper_verb': 'reset', 'tier': 'privileged', 'default_args': 'now'},
+            {'wrapper_verb': 'reset', 'tier': 'privileged', 'default_args': ['; reboot']},
+            {'wrapper_verb': 'reset', 'tier': 'privileged', 'default_args': [None]},
         ):
             sms.load_catalog.cache_clear()
             body = json.dumps(
@@ -287,6 +290,18 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.runner.assert_not_awaited()
         self.fsm.sms_send.assert_not_awaited()
 
+    async def test_malformed_messages_audited_without_execution_or_reply(self):
+        for body in ('', ' \t ', PASSWORD, 'show', ' ' + PASSWORD + ' '):
+            with self.subTest(body=body):
+                with self.assertLogs(sms.logger, level='INFO') as logs:
+                    await self.request(body)
+                self.assertEqual(len(logs.output), 1)
+                self.assertIn('outcome=denied-authentication', logs.output[0])
+                self.assertIn('sender=' + NUMBER, logs.output[0])
+                self.assertNotIn(PASSWORD, logs.output[0])
+                self.runner.assert_not_awaited()
+                self.fsm.sms_send.assert_not_awaited()
+
     async def test_explicit_verb_and_disabled_actions(self):
         await self.request(PASSWORD + ' interfaces wwan wwan0')
         await self.request(PASSWORD + ' reboot now')
@@ -313,6 +328,35 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         )
         await self.request(PASSWORD + ' CONFIRM ' + nonce)
         self.assertEqual(self.runner.await_count, 1)
+
+    async def test_bare_power_actions_confirm_exact_noninteractive_command(self):
+        for verb in ('reboot', 'poweroff'):
+            with self.subTest(verb=verb):
+                self.gateway.config['privileged'] = {'verb': [verb]}
+                self.fsm.config['sms_command'] = copy.deepcopy(self.gateway.config)
+                self.runner.reset_mock()
+                await self.request(PASSWORD + ' ' + verb)
+                self.runner.assert_not_awaited()
+                pending = self.pending_for()
+                self.assertEqual(pending.words, [verb, 'now'])
+                await self.request(PASSWORD + ' CONFIRM ' + pending.nonce)
+                self.runner.assert_awaited_once_with(
+                    [sms.WRAPPER, verb, 'now'], 20, max_reply_segments=4
+                )
+                await self.request(PASSWORD + ' CONFIRM ' + pending.nonce)
+                self.assertEqual(self.runner.await_count, 1)
+                self.gateway.rates.clear()
+
+    async def test_explicit_power_schedule_is_preserved(self):
+        self.gateway.config['privileged'] = {'verb': ['reboot']}
+        self.fsm.config['sms_command'] = copy.deepcopy(self.gateway.config)
+        await self.request(PASSWORD + ' reboot in 5')
+        pending = self.pending_for()
+        self.assertEqual(pending.words, ['reboot', 'in', '5'])
+        await self.request(PASSWORD + ' CONFIRM ' + pending.nonce)
+        self.runner.assert_awaited_once_with(
+            [sms.WRAPPER, 'reboot', 'in', '5'], 20, max_reply_segments=4
+        )
 
     async def test_expired_confirmation(self):
         self.enable_action()
@@ -350,9 +394,12 @@ class GatewayTests(unittest.IsolatedAsyncioTestCase):
         self.enable_action()
         self.gateway.config['privileged']['allow_from'] = ['+15555556789']
         self.fsm.config['sms_command'] = copy.deepcopy(self.gateway.config)
-        await self.request(PASSWORD + ' reset vpn')
+        with patch.object(self.gateway, 'audit') as audit:
+            await self.request(PASSWORD + ' reset vpn')
+        audit.assert_any_call(NUMBER, 'denied-privileged-sender', 'reset', 'privileged')
         self.assertFalse(self.gateway.pending)
         self.fsm.sms_send.assert_not_awaited()
+        self.runner.assert_not_awaited()
 
     async def test_plus_variants_share_rate_limit_identity(self):
         self.gateway.config['rate_limit'] = 1
@@ -614,6 +661,10 @@ class SmsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.fsm.modem_path = '/modem/0'
         self.fsm._sms_command_armed = True
         self.fsm._sms_command_generation = 'generation'
+        trust = patch.object(sms, '_clock_is_trusted', return_value=True)
+        trust.start()
+        self.addCleanup(trust.stop)
+        self.fsm._sms_command_armed_clock_trusted = True
         self.fsm._sms_command_armed_at = datetime.datetime.now(datetime.UTC).replace(
             microsecond=0
         )
@@ -732,6 +783,42 @@ class SmsLifecycleTests(unittest.IsolatedAsyncioTestCase):
         self.values['State'] = 3
         handler('sms', {'State': SimpleNamespace(value=3)}, [])
         await asyncio.gather(*self.tasks)
+        self.submit.assert_not_called()
+
+    async def test_live_sms_with_clock_ahead_can_execute_when_untrusted(self):
+        self.fsm._sms_command_armed_at += datetime.timedelta(days=30)
+        with patch.object(sms, '_clock_is_trusted', return_value=False):
+            await self.receive(command_eligible=True)
+        self.submit.assert_called_once()
+
+    async def test_untrusted_arm_time_is_not_compared_after_clock_sync(self):
+        self.fsm._sms_command_armed_clock_trusted = False
+        self.fsm._sms_command_armed_at += datetime.timedelta(days=30)
+        await self.receive(command_eligible=True)
+        self.submit.assert_called_once()
+
+    async def test_clock_trust_probe_does_not_block_modem_loop(self):
+        finished = False
+        ticks = 0
+        def slow_probe():
+            nonlocal finished
+            time.sleep(0.1)
+            finished = True
+            return True
+        async def monitor():
+            nonlocal ticks
+            while not finished:
+                ticks += 1
+                await asyncio.sleep(0.01)
+        with patch.object(sms, '_clock_is_trusted', side_effect=slow_probe):
+            await asyncio.gather(self.receive(command_eligible=True), monitor())
+        self.assertGreater(ticks, 0)
+        self.submit.assert_called_once()
+
+    async def test_untrusted_clock_never_admits_backlog_or_prearm_messages(self):
+        with patch.object(sms, '_clock_is_trusted', return_value=False):
+            await self.receive(path='/sms/backlog', drained=True, command_eligible=True)
+            await self.receive(path='/sms/prearm', command_eligible=False)
         self.submit.assert_not_called()
 
     async def test_old_or_invalid_timestamp_cannot_execute(self):
