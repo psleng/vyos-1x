@@ -23,6 +23,7 @@ leave a pointer here.
 | F7 | Re-issue the firmware root CRL on a schedule (live CRL expires 2027-01-06 15:33 UTC) | Updates / operations | firmware signing key repository, publishing | **Due before 2027-01-06** |
 | F8 | Size `/tmp` and `/var/tmp` by RAM, keep large temporary data off RAM, and protect the cellular stack under memory pressure | System / reliability | vyos-build, vyos-1x | Proposed |
 | F9 | Clean up the Splunk output (`service monitoring telegraf splunk`): token handling, TLS CA, error text, smoketest | Monitoring | vyos-1x | Proposed — low priority until a Splunk customer needs it |
+| F10 | GUI scheduler survives clock steps: a forward step must not freeze Flask, a backward step must not stall its jobs | GUI / reliability | flask-react-dev | Proposed — reproduced on 10.10.50.165 |
 
 ---
 
@@ -648,6 +649,81 @@ This is unchanged upstream VyOS code, with no igOS-specific parts.
 
 ---
 
+## 11. F10 — GUI scheduler survives clock steps
+
+**Request.** A step of the system clock must not freeze or exhaust the
+memory of the GUI (flask-react-web). Found 2026-12-15 on 10.10.50.165.
+
+### 11.1 What exists today
+
+- `flask/app/scheduler/__init__.py` registers every background job with
+  `trigger="interval"` (`schedule_jobs`), with `coalesce=True`,
+  `max_instances=1` and a short `misfire_grace_time`. The intervals come from
+  `flask/app/config/scheduler_constants.py` and include 5 s
+  (`refresh_cloud_sessions`) and 10 s (`fetch_os_config`).
+- APScheduler 3.11.0 with Flask-APScheduler 1.13.1; gunicorn runs the app
+  with the gevent worker, so the scheduler thread is a greenlet.
+- A unit starts Flask before NTP has synchronised, with the clock at the
+  saved time or the image build time (`docs/igos-clock-design.md`). The first
+  NTP, GNSS, cellular or HTTPS time then steps the clock forward.
+
+### 11.2 Gap
+
+- **Forward step.** `Job._get_run_times` walks every missed run, one per
+  interval, building a list before `coalesce` collapses it. Reproduced by
+  starting Flask with the clock at 1982 and stepping to the real time: the
+  worker grew about 64 MB every 15 s at 55-75 % CPU and stopped answering
+  HTTP. A stack dump (`SIGSEGV` with `PYTHONFAULTHANDLER=1`) was in
+  `apscheduler/triggers/interval.py:get_next_fire_time`, called from
+  `_get_run_times`. The loop is CPU-bound, so under gevent it blocks the
+  whole worker.
+- **Size of the risk (estimates from the measured rate, not tests).** A step
+  of hours is harmless. About a month freezes the GUI for tens of seconds,
+  three months for about a minute and a few hundred MB, and a year for
+  minutes and about 1 GB, which can exhaust this unit's 1.8 GB. It happens
+  after a long power-off with a dead RTC (the supercap lasts about a day) and
+  on a first boot of an image built months earlier.
+- **Backward step (not tested).** Jobs are scheduled for the old future time,
+  so they probably stop until the clock catches up. With the clock stepped
+  back 90 days on a running Flask, the worker's memory and CPU stayed flat,
+  consistent with jobs not running.
+- Not caused by the clock design itself: a modem time of 1980 (fixed in
+  vyos-1x, `wwan: ignore implausible modem network time`) was only the
+  trigger that exposed it.
+
+### 11.3 Proposed approach
+
+- Replace the plain interval triggers with a small `IntervalTrigger`
+  subclass: when the previous fire time is more than a couple of intervals
+  behind `now`, jump to the latest boundary at or before `now` and let
+  `coalesce` run it once. Nothing is lost, since the missed runs were going
+  to be coalesced anyway.
+- Add a watchdog (a job or greenlet, every few seconds) that compares
+  wall-clock time with `time.monotonic()`. When they drift apart by more than
+  a few seconds, call `modify_job(next_run_time=now)` on every job so a
+  backward step does not stall them.
+- Give `flask.service` a stop timeout that works (it hit "stop-sigterm timed
+  out" and was killed every time it was stopped) and a memory limit, so a
+  runaway worker is restarted, not left to starve the unit.
+
+### 11.4 Tests
+
+- Unit test: the trigger returns a time near `now` for a `previous_fire_time`
+  a year behind, in constant time and memory.
+- Unit test: the watchdog reschedules every job after a simulated backward
+  and forward step of the clock.
+- On a unit: start Flask with the clock set to the build date, step forward
+  by days, weeks and months, and confirm HTTP stays up and memory stays flat.
+
+### 11.5 Open questions
+
+- Whether to also delay the first scheduled run until the clock is trusted
+  (`vyos-clock.py status`).
+- Whether other flask-react-dev code keeps its own timers or timestamps that
+  a clock step breaks (web sessions, idle timeouts, cloud session refresh).
+
+---
+
 ## Revision notes
 
 - 2026-11-18: Document created; F1 (OpenVPN certificate-to-user binding)
@@ -666,3 +742,5 @@ This is unchanged upstream VyOS code, with no igOS-specific parts.
   unit and crashed ModemManager.
 - 2026-12-11: F9 (Splunk output clean-up) added, from a review of the
   existing `service monitoring telegraf splunk` support.
+- 2026-12-15: F10 (GUI scheduler survives clock steps) added, after a forward clock
+  step froze Flask on 10.10.50.165.
