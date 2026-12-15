@@ -6012,7 +6012,7 @@ class ModemStateMachine:
             return False
 
     def _network_time_config_enabled(self) -> bool:
-        """True when the opt-in ``network-time`` feature is configured."""
+        """True unless ``network-time disable`` is configured."""
         return bool(self.config and self.config.get('network_time_enabled'))
 
     def _ensure_network_time_started(self):

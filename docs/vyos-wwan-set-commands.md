@@ -38,7 +38,7 @@ interfaces
         │     └── flush-timeout <30-600>                  #   default: 60  (s to hold triggering packets waiting for the bearer before dropping them and re-arming; clamped to >= connect-timeout)
         ├── connect-retry <conservative|normal|aggressive>  # bearer connect-retry backoff while demand is held (unset: failed-retry schedule applies)
         ├── network-mode <auto|lte|5g|5g-only|3g|2g>      # modem-level RAT selection
-        ├── network-time                                  # NITZ → system clock (opt-in; presence enables; NAS signaling, no data traffic)
+        ├── network-time                                  # NITZ → system clock (on by default; `disable` turns it off; NAS signaling, no data traffic)
         │     └── update-interval <300-2592000>           # re-sync cadence for drift correction, s (default: 3600)
         ├── default-route-metric <0-255>                  # administrative distance for the FSM-installed carrier default route(s) via FRR (default: 220; keeps cellular below a wired primary — static=1, DHCP=210)
         │
@@ -374,7 +374,7 @@ set interfaces wwan wwan0 vrf 'CELLULAR'
 # Network mode — modem RAT selection
 set interfaces wwan wwan0 network-mode 'auto'
 
-# Network time (NITZ) — opt-in.  Presence makes the FSM set the system clock
+# Network time (NITZ) — on by default.  The FSM sets the system clock
 # from the cellular network's time once the modem registers (no data bearer
 # required).  Guarded: it is applied only when the clock is NOT already
 # NTP-synchronized, so it never overrides chrony — it is a cold-boot bootstrap
@@ -401,7 +401,9 @@ set interfaces wwan wwan0 network-mode 'auto'
 # network without a data plan, and NITZ rides that registration signaling — so
 # with this option the modem's network time is the one remaining way to fix the
 # clock.  It keeps trying until the carrier provides the time.
-# set interfaces wwan wwan0 network-time
+# On by default; turn it off with:
+# set interfaces wwan wwan0 network-time disable
+# A modem time before the image build time (its power-on default) is ignored.
 # Re-sync every hour (default); raise for less chatter, lower for tighter time:
 # set interfaces wwan wwan0 network-time update-interval 3600
 
@@ -1866,7 +1868,7 @@ set interfaces wwan wwan0 logging sink 'both'
 | `failed-retry max-interval` | `failed_retry_max_interval` | `7200` |
 | `failed-retry escalation-threshold` | `failed_retry_escalation_threshold` | `3` |
 | `network-mode` | `network_mode` | `auto` |
-| `network-time` | `network_time_enabled` | `disabled` (opt-in) |
+| `network-time` | `network_time_enabled` | `enabled` (`network-time disable` turns it off) |
 | `network-time update-interval` | `network_time_update_interval` | `3600` |
 | `mtu` | `mtu` | `1420` |
 | `network-scan timeout` | `network_scan_timeout` | `180` |
