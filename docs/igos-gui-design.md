@@ -157,16 +157,53 @@ page walk as an administrator so every model is built.
 
 ## 7. Start-up time
 
-**Today.** After `systemctl start flask` on 10.10.50.165 (2026-12-15), HTTP
-answers 503 at 15 s and 30 s and 200 by 40-45 s; the worker is CPU-bound
-(60-95 % of a core) while it starts. nginx serves the "starting" 503 until
-`wsgi.py` removes `/run/flask/starting`, which happens after `create_app()`
-returns. The one-shot fetch jobs (about 30 s of VyOS API calls, see the
-comment in `app/__init__.py`) already run in the background after that. An
-`import wsgi` outside gunicorn took 61 s on the same unit; on a development
-PC `import app` takes about 1 s, so the unit's slow cores matter most.
+A user cannot log in to the GUI until about **3 minutes after power-on**. The
+wait has three parts, one after the other.
 
-**Where the time probably goes (not yet measured on the unit):**
+### 7.1 Timeline
+
+From the journal of 10.10.50.165, boot of 2026-12-15 17:23:41 (the times are
+after power-on):
+
+| After power-on | Event |
+|---|---|
+| 0:00 | kernel starts |
+| 1:17 | `vyos-configd` receives `init`: the configuration commit begins |
+| 1:19 - 2:42 | the commit runs about 25 conf-mode scripts, 1-5 s each (83 s) |
+| 2:23 | the `service_https` script starts nginx; `flask.service` starts with it |
+| 2:42 | the commit ends |
+| about 3:05 | the worker has finished `create_app()` and the GUI answers |
+
+On another boot (the one with the failed container commit) the console shows
+NICs settled at 67 s, the configuration mounted at 90 s and the commit
+finished at 217 s, so the GUI came later still. The first 77 s before the
+commit (kernel, NIC wait, mounting the configuration) is outside this
+document.
+
+### 7.2 What starts Flask
+
+- `flask.service` has `Wants=`, `After=` and `WantedBy=nginx.service`.
+- nginx has `After=vyos-router.service` and is started by
+  `src/conf_mode/service_https.py`, which is one of the last scripts of the
+  commit.
+- So the 40-45 s Flask start (section 7.3) begins only after almost the whole
+  commit, and the two run together at the end, on two slow cores.
+- `flask.service` also has `PartOf=nginx.service`: **any restart of nginx
+  restarts Flask**. `service_https` restarts nginx when the HTTPS
+  configuration changes, so a certificate or port change takes the GUI down
+  for another 40-45 s, with a loss of the page the user is on.
+
+### 7.3 Inside the Flask start (40-45 s)
+
+After `systemctl start flask` on the unit, HTTP answers 503 at 15 s and 30 s
+and 200 by 40-45 s, with the worker at 60-95 % of a core. nginx serves the
+"starting" page while `/run/flask/starting` exists; `wsgi.py` removes it when
+`create_app()` returns. The one-shot fetch jobs (about 30 s of VyOS API
+calls) already run in the background after that. An `import wsgi` outside
+gunicorn took 61 s on the same unit; on a development PC `import app` takes
+about 1 s, so the unit's slow cores matter most.
+
+Probably the time goes to (not measured on the unit):
 
 - loading and unmarshalling about 400 modules (`.pyc` files);
 - creating the 536 pydantic model classes, even though their schemas are
@@ -175,12 +212,27 @@ PC `import app` takes about 1 s, so the unit's slow cores matter most.
 - SQLAlchemy model declarations (56 files);
 - `create_app()`: blueprints, scheduler, the database, `celery_init_app`.
 
-Fewer modules and models loaded at start would also lower the memory, so
-this and section 4 share the same work (option 6).
+### 7.4 Options
 
-**To measure:** `python -X importtime` of `import wsgi` on the unit, the time
-between `Started` in the journal and `/run/flask/starting` disappearing, and
-the time from there to the first 200.
+| # | Option | Saves | Evidence | Risk |
+|---|---|---|---|---|
+| S1 | Start Flask early, in parallel with the commit: drop `After=` and `WantedBy=nginx.service`, listen only on 127.0.0.1 as today, and let nginx (still started by the commit) put the GUI in front of it | up to the 40-45 s | reasoned from the timeline; not tried | Medium: the fetch jobs run before the API is ready and must retry (the retry jobs exist); Flask and the commit then share two cores |
+| S2 | Remove `PartOf=nginx.service` so an HTTPS change does not restart Flask | the 40-45 s outage on every nginx restart | reasoned | Low; check that nothing relies on the restart |
+| S3 | Load fewer modules and models at start (memory option 6) | part of the 40-45 s, and RAM | not measured | High: many modules |
+| S4 | Hash-based `.pyc` files built with the package, so nothing is recompiled | unknown; the installed `.pyc` files may be rejected today because the `.py` times are normalised | not measured | Low |
+| S5 | A shorter commit: fewer or faster conf-mode scripts | part of the 83 s | not measured | Outside the GUI |
+
+### 7.5 To measure on a unit
+
+```
+systemd-analyze critical-chain flask.service
+systemd-analyze blame | head -30
+journalctl -b -o short-monotonic | grep -E 'vyos-configd|nginx|flask|vyos-router'
+python3 -X importtime -c 'import sys; sys.path.insert(0,"/opt/flask/flask"); import wsgi' 2> /tmp/imports.txt
+```
+
+and the time from `Started` of `flask.service` to the first 200 with the
+configuration already committed, with and without S4.
 
 ## 8. Missing features
 
@@ -200,7 +252,8 @@ design document and leave a pointer here.
   added?
 - Which GUI pages are used on the small designs? The models of pages that are
   never opened are never built, so a smaller product feature set may fit.
-- Where does the start-up time go on the unit, and what is the target?
+- What is the target for the time to the login page, and may Flask start
+  before the commit ends (S1)?
 - Which features are missing (section 8)?
 
 ---
