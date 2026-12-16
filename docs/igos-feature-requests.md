@@ -23,7 +23,7 @@ leave a pointer here.
 | F7 | Re-issue the firmware root CRL on a schedule (live CRL expires 2027-01-06 15:33 UTC) | Updates / operations | firmware signing key repository, publishing | **Due before 2027-01-06** |
 | F8 | Size `/tmp` and `/var/tmp` by RAM, keep large temporary data off RAM, and protect the cellular stack under memory pressure | System / reliability | vyos-build, vyos-1x | Proposed |
 | F9 | Clean up the Splunk output (`service monitoring telegraf splunk`): token handling, TLS CA, error text, smoketest | Monitoring | vyos-1x | Proposed — low priority until a Splunk customer needs it |
-| F10 | GUI scheduler survives clock steps: a forward step must not freeze Flask, a backward step must not stall its jobs | GUI / reliability | flask-react-dev | Proposed — reproduced on 10.10.50.165 |
+| F10 | GUI scheduler survives clock steps: a forward step must not freeze Flask, a backward step must not stall its jobs | GUI / reliability | flask-react-dev | Implemented in flask-jf (`fddefedd`); to be tested on a unit |
 
 ---
 
@@ -691,29 +691,36 @@ memory of the GUI (flask-react-web). Found 2026-12-15 on 10.10.50.165.
   vyos-1x, `wwan: ignore implausible modem network time`) was only the
   trigger that exposed it.
 
-### 11.3 Proposed approach
+### 11.3 Approach (implemented in flask-react-dev, branch flask-jf, `fddefedd`)
 
-- Replace the plain interval triggers with a small `IntervalTrigger`
-  subclass: when the previous fire time is more than a couple of intervals
-  behind `now`, jump to the latest boundary at or before `now` and let
-  `coalesce` run it once. Nothing is lost, since the missed runs were going
-  to be coalesced anyway.
-- Add a watchdog (a job or greenlet, every few seconds) that compares
-  wall-clock time with `time.monotonic()`. When they drift apart by more than
-  a few seconds, call `modify_job(next_run_time=now)` on every job so a
-  backward step does not stall them.
-- Give `flask.service` a stop timeout that works (it hit "stop-sigterm timed
-  out" and was killed every time it was stopped) and a memory limit, so a
-  runaway worker is restarted, not left to starve the unit.
+- `flask/app/scheduler/clock_step.py` has `ClockStepSafeIntervalTrigger`, an
+  `IntervalTrigger` that, when the previous fire time is more than two
+  intervals behind `now`, jumps to the latest boundary at or before `now`.
+  `coalesce` ran the missed runs once anyway, so nothing is lost. Every
+  interval job uses it: `schedule_jobs` and the four reschedules in
+  `socket_manager.py`.
+- `ClockStepWatchdog` runs in its own thread (a job of the scheduler would be
+  stalled by the same step), every 2 s. When wall-clock time and
+  `time.monotonic()` differ by 2 s or more it logs the step, moves every
+  job's `next_run_time` back by a backward step, and wakes the scheduler. A
+  forward step needs no job moved, since the trigger handles it.
+- Not done: a memory limit for `flask.service`. A normal start peaks at about
+  620 MB of the unit's 1.8 GB while the models load, so a limit needs to be
+  tuned first. The "stop-sigterm timed out" message is by design in
+  `builds/FILES/DEBIAN/flask.service` (`TimeoutStopSec=2s`), not a defect.
 
 ### 11.4 Tests
 
-- Unit test: the trigger returns a time near `now` for a `previous_fire_time`
-  a year behind, in constant time and memory.
-- Unit test: the watchdog reschedules every job after a simulated backward
-  and forward step of the clock.
-- On a unit: start Flask with the clock set to the build date, step forward
-  by days, weeks and months, and confirm HTTP stays up and memory stays flat.
+- `flask/app/test/test_clock_step.py` (pytest): the trigger returns a time
+  just after `now` for a previous fire time a year behind, and APScheduler's
+  `_get_run_times` returns one run in well under a second; the watchdog moves
+  jobs back for a backward step, only wakes the scheduler for a forward step,
+  skips paused jobs, and ignores small slews. Run against APScheduler 3.11.0,
+  and they fail with the plain `IntervalTrigger`.
+- Still to do, on a unit: start Flask with the clock set to the build date
+  (and to 1982), step it forward by days, weeks and months, and confirm HTTP
+  stays up and memory stays flat; then step it back and confirm jobs still
+  run (`/var/log/flask-react-web` shows `[job] executed`).
 
 ### 11.5 Open questions
 
@@ -743,4 +750,5 @@ memory of the GUI (flask-react-web). Found 2026-12-15 on 10.10.50.165.
 - 2026-12-11: F9 (Splunk output clean-up) added, from a review of the
   existing `service monitoring telegraf splunk` support.
 - 2026-12-15: F10 (GUI scheduler survives clock steps) added, after a forward clock
-  step froze Flask on 10.10.50.165.
+  step froze Flask on 10.10.50.165. Implemented the same day in flask-jf
+  (`fddefedd`); on-unit test pending.
