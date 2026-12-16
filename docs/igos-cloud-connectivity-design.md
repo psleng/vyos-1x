@@ -764,7 +764,9 @@ Proposal:
 
 ### 11.1 Device identity toward the cloud
 
-- **Target**: DevID mTLS per TPM-PKI §3.11; `deviceSecretUID` retired.
+- **Target**: DevID mTLS per TPM-PKI §3.11; `deviceSecretUID` retired. The
+  enrollment recipe, the CA and the open problems are in
+  `igos-device-identity-design.md`.
 - **Interim**: keep serial-based registration, but refuse to register with
   the shared `000-000000M00000` fallback in release builds (`UNPROVISIONED`,
   reason `invalid_serial`).
@@ -2162,6 +2164,7 @@ after each registration or reconnect:
 | Alert push (`DEVICE_EVENT`, §15.3) | `DEVICE_EVENT` | `DEVICE_EVENT` | cloud channel enabled | history read only (§15.1); the `501` reply stops pushing |
 | Stream tunnel for LAN devices (§16, phases 1a-1b) | `TUNNEL_OPEN` | `TUNNEL_OPEN` | `remote-access` enabled | the cloud never sends `TUNNEL_OPEN`; the feature is absent from the cloud's UI |
 | Router GUI and web CLI over the tunnel (§16.8 phase 2) | `TUNNEL_OPEN` | `TUNNEL_OPEN` | `remote-access` enabled | `PROXY_CONNECT` as today |
+| Device certificate (mutual TLS, `igos-device-identity-design.md`) | `DEVID_MTLS` | `DEVID_MTLS` | certificate provisioned | bearer token from the PIN registration, as today |
 | **Metered duty cycle (§5)** | `METERED_DUTY_CYCLE` | `STORE_AND_FORWARD` **and** `SHORT_POLL` | `check-in-interval` set, or the cloud announces both | persistent mode on every link (§6), as today |
 
 Why the last row matters: it is the only part of Option 2 that changes how an

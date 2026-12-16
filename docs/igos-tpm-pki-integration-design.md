@@ -582,6 +582,9 @@ lifecycle and EK-bound sealing.
 
 **Open / implementation notes:**
 
+- **Recipe and open problems:** `igos-device-identity-design.md` has the
+  enrollment commands (verified on a software TPM, 2026-12-16), how the unit
+  uses the key, the CA design and what is still open.
 - **Factory tooling** — create the DevID in-TPM, generate a CSR, sign with the
   cloud CA, and inject the cert; decide the on-unit home for the DevID cert + CA
   anchor (a protected, upgrade-surviving location such as the TEE secure storage

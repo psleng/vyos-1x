@@ -69,7 +69,7 @@ see section 6).
 
 ## 3. Where the 154 MB goes
 
-Measured on a development PC (Python 3.12, x86) by importing the application
+Measured on a development PC (Python 3.12, aarch64) by importing the application
 in a fresh interpreter. The absolute numbers differ from the unit, but the
 shares do not; the import alone (119 MB) is close to the unit's steady 154 MB,
 so the footprint is code and objects, not runtime data.
