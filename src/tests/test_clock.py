@@ -25,7 +25,6 @@ SYNCED = ('A7A0BBB3,167.160.187.179,4,1796661019.159280160,0.000304092,-0.000354
           '0.002138422,6.463,-0.010,0.237,0.017386103,0.002006084,1037.6,Normal')
 UNSYNCED = ('00000000,,0,0.000000000,0.000000000,0.000000000,0.000000000,0.000,'
             '0.000,0.000,1.000000000,1.000000000,0.0,Not synchronised')
-MMCLI_TIME = '{"modem":{"time":{"current":"2026-12-07T11:36:10-05","dst-offset":"--"}}}'
 
 BUILD = 1796500000   # 2026-12-05
 SAVED = 1796600000   # 2026-12-06
@@ -84,18 +83,6 @@ class TestSources(unittest.TestCase):
         self.assertEqual(clock.parse_chrony_tracking(UNSYNCED)[0], False)
         self.assertEqual(clock.parse_chrony_tracking('506 Cannot talk to daemon'), (False, ''))
 
-    def test_modem_network_time(self):
-        self.assertEqual(clock.parse_mmcli_time(MMCLI_TIME), 1796661370)
-        self.assertIsNone(clock.parse_mmcli_time('{"modem":{"time":{"current":"--"}}}'))
-        self.assertIsNone(clock.parse_mmcli_time('not json'))
-
-    def test_gnss_rmc(self):
-        nmea = ('$GPGGA,163610.00,,,,,0,00,99.99,,,,,,*64\n'
-                '$GPRMC,163610.00,V,,,,,,,071226,,,N*7A\n'
-                '$GNRMC,163611.00,A,4340.1,N,07923.2,W,0.0,,071226,,,A*6C')
-        self.assertEqual(clock.parse_nmea_rmc(nmea), 1796661371)
-        self.assertIsNone(clock.parse_nmea_rmc('$GPRMC,163610.00,V,,,,,,,071226,,,N*7A'))
-
 
 class TestFallback(ClockFiles):
     def test_not_while_ntp_is_synchronised_or_just_refreshed(self):
@@ -107,24 +94,24 @@ class TestFallback(ClockFiles):
         self.assertTrue(clock.fallback_needed({'source': 'saved', 'ntp_synchronised': False}))
 
     def test_first_plausible_source_wins(self):
-        sources = [('gnss', 'modem', lambda: None),
-                   ('cellular', 'modem', lambda: 946684800),   # modem default, 2000
-                   ('https', 'a.example', lambda: SAVED + 5)]
-        self.assertEqual(clock.fallback(sources=sources), ('https', 'a.example', SAVED + 5))
+        sources = [('https', 'a.example', lambda: None),
+                   ('https', 'b.example', lambda: 946684800),   # year 2000
+                   ('https', 'c.example', lambda: SAVED + 5)]
+        self.assertEqual(clock.fallback(sources=sources), ('https', 'c.example', SAVED + 5))
 
     def test_tick_steps_the_clock_and_records_the_source(self):
         with mock.patch.object(clock, 'ntp_status', return_value=(False, '')), \
-             mock.patch.object(clock, 'fallback', return_value=('cellular', 'modem', SAVED)), \
+             mock.patch.object(clock, 'fallback', return_value=('https', 'a.example', SAVED)), \
              mock.patch.object(clock.time, 'time', return_value=SAVED - 3600):
-            message = clock.tick(lambda: (True, [], True), now=SAVED - 3600)
-        self.assertIn('cellular network time', message)
+            message = clock.tick(lambda: (True, []), now=SAVED - 3600)
+        self.assertIn(clock.DESCRIPTIONS['https'], message)
         self.assertEqual(self.stepped_to()[0], f'@{SAVED}')
-        self.assertEqual(clock.recorded()['source'], 'cellular')
+        self.assertEqual(clock.recorded()['source'], 'https')
 
     def test_tick_does_nothing_when_disabled(self):
         with mock.patch.object(clock, 'ntp_status', return_value=(False, '')), \
              mock.patch.object(clock, 'fallback') as fallback:
-            clock.tick(lambda: (False, [], False), now=SAVED)
+            clock.tick(lambda: (False, []), now=SAVED)
         fallback.assert_not_called()
         # chrony is asked to resolve its servers again while not synchronised
         self.assertIn(['chronyc', 'refresh'], [c.args[0] for c in self.run.call_args_list])
@@ -135,11 +122,11 @@ class TestFallback(ClockFiles):
             clock.tick(get_config, now=SAVED)
         get_config.assert_not_called()
 
-    def test_cellular_left_to_the_wwan_manager(self):
-        with mock.patch.object(clock, 'gnss_time', return_value=None), \
-             mock.patch.object(clock, 'cellular_time', return_value=SAVED) as cellular:
-            self.assertIsNone(clock.fallback(https=(), cellular=False))
-        cellular.assert_not_called()
+    def test_modems_are_left_to_the_wwan_manager(self):
+        # only the wwan manager knows where the modems are: no mmcli here
+        self.assertIsNone(clock.fallback(https=()))
+        commands = [call.args[0][0] for call in self.run.call_args_list if call.args]
+        self.assertNotIn('mmcli', commands)
 
 
 if __name__ == '__main__':
