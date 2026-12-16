@@ -167,12 +167,16 @@ class TestWwanNetworkTime(unittest.TestCase):
 
 
 class TestWwanNitz(unittest.TestCase):
-    """Modem network time (NITZ) never overrides NTP or a clock that is right"""
+    """Modem network time (NITZ) never overrides NTP or a clock that is right,
+    and a modem with no (or an old) time is made to attach again"""
 
     NOW = 1797373000   # 2026-12-15 21:56 UTC, after BUILD
 
-    def run_nitz(self, network_time, ntp=(False, False)):
-        """ntp: NTPSynchronized before reading the modem, and again before the set"""
+    def run_nitz(self, readings, ntp=(False, False), state=11, floor=BUILD,
+                 firmware=False, last_reattach=None, fail=()):
+        """readings: what the modem's clock says on each read (a string repeats).
+        ntp: NTPSynchronized before reading the modem, and again before the set.
+        Returns (result, the `date` calls, the AT commands sent)."""
         import asyncio
         import sys
         import types
@@ -186,15 +190,36 @@ class TestWwanNitz(unittest.TestCase):
         from vyos.utils.wwan import interfaces_wwan_state_machine as state_machine
         from vyos.utils.wwan.interfaces_wwan_state_machine import ModemStateMachine
 
-        async def get_network_time():
-            return network_time
+        values = [readings] if isinstance(readings, str) else list(readings)
+        reads = iter(values)
+        commands = []
 
+        async def get_network_time():
+            return next(reads, values[-1])
+
+        async def command(text, timeout):
+            commands.append(text)
+            if text in fail:
+                raise RuntimeError('command failed')
+            return ''
+
+        async def get_property(interface, name):
+            return SimpleNamespace(value=state)
+
+        interfaces = {
+            'org.freedesktop.ModemManager1.Modem.Time':
+                SimpleNamespace(call_get_network_time=get_network_time),
+            'org.freedesktop.ModemManager1.Modem':
+                SimpleNamespace(call_command=command),
+            'org.freedesktop.DBus.Properties':
+                SimpleNamespace(call_get=get_property),
+        }
         fsm = ModemStateMachine.__new__(ModemStateMachine)
         fsm.interface_number = 0
         fsm.config = {'network_time_enabled': True}
         fsm._network_time_applied = False
-        fsm.proxy = SimpleNamespace(get_interface=lambda name: SimpleNamespace(
-            call_get_network_time=get_network_time))
+        fsm._network_time_reattach_at = last_reattach
+        fsm.proxy = SimpleNamespace(get_interface=lambda name: interfaces[name])
         answers = iter(ntp)
 
         async def ntp_synchronized():
@@ -206,11 +231,15 @@ class TestWwanNitz(unittest.TestCase):
         proc.communicate = mock.AsyncMock(return_value=(b'', b''))
         spawned = mock.AsyncMock(return_value=proc)
         with mock.patch.object(clock, 'plausible', side_effect=lambda e: e >= BUILD), \
+             mock.patch.object(clock, 'floor_time', return_value=floor), \
              mock.patch.object(clock, 'record'), \
+             mock.patch.object(ModemStateMachine, '_firmware_update_running',
+                               return_value=firmware), \
              mock.patch.object(state_machine.time, 'time', return_value=self.NOW), \
+             mock.patch('asyncio.sleep', mock.AsyncMock()), \
              mock.patch('asyncio.create_subprocess_exec', spawned):
             result = asyncio.run(fsm._maybe_set_system_time_from_network())
-        return result, spawned
+        return result, spawned, commands
 
     @staticmethod
     def iso(epoch):
@@ -218,31 +247,103 @@ class TestWwanNitz(unittest.TestCase):
         return datetime.datetime.fromtimestamp(
             epoch, datetime.timezone.utc).isoformat()
 
-    def test_power_on_default_is_ignored(self):
-        result, spawned = self.run_nitz('1980-01-05T19:21:39+00:00')
-        self.assertFalse(result)
-        spawned.assert_not_called()
+    POWER_ON = '1980-01-05T19:21:39+00:00'
+    REATTACH = ['AT+COPS=2', 'AT+COPS=0']
 
     def test_clock_that_is_wrong_is_stepped(self):
-        result, spawned = self.run_nitz(self.iso(self.NOW + 3600))
+        result, spawned, commands = self.run_nitz(self.iso(self.NOW + 3600))
         self.assertTrue(result)
         self.assertEqual(spawned.await_args_list[0].args[:3],
                          ('date', '-s', f'@{self.NOW + 3600}'))
+        self.assertEqual(commands, [])
 
     def test_clock_that_is_nearly_right_is_not_stepped(self):
         for offset in (-5, 0, 5):
-            result, spawned = self.run_nitz(self.iso(self.NOW + offset))
+            result, spawned, _ = self.run_nitz(self.iso(self.NOW + offset))
             self.assertTrue(result)
             spawned.assert_not_called()
-        result, spawned = self.run_nitz(self.iso(self.NOW + 6))
+        result, spawned, _ = self.run_nitz(self.iso(self.NOW + 6))
         spawned.assert_awaited()
 
     def test_ntp_synchronised_while_reading_the_modem_is_not_overridden(self):
-        result, spawned = self.run_nitz(self.iso(self.NOW + 3600), ntp=(False, True))
+        result, spawned, _ = self.run_nitz(self.iso(self.NOW + 3600), ntp=(False, True))
         self.assertTrue(result)
         spawned.assert_not_called()
 
     def test_ntp_synchronised_before_reading_is_not_overridden(self):
-        result, spawned = self.run_nitz(self.iso(self.NOW + 3600), ntp=(True,))
+        result, spawned, commands = self.run_nitz(self.POWER_ON, ntp=(True,))
         self.assertTrue(result)
+        spawned.assert_not_called()
+        self.assertEqual(commands, [])
+
+    def test_power_on_default_makes_the_modem_attach_again_and_uses_the_new_time(self):
+        fresh = self.iso(self.NOW + 3600)
+        result, spawned, commands = self.run_nitz([self.POWER_ON, self.POWER_ON, fresh])
+        self.assertEqual(commands, self.REATTACH)
+        self.assertTrue(result)
+        self.assertEqual(spawned.await_args_list[0].args[:3],
+                         ('date', '-s', f'@{self.NOW + 3600}'))
+
+    def test_new_time_that_matches_the_clock_is_not_stepped(self):
+        result, spawned, commands = self.run_nitz(
+            [self.POWER_ON, self.iso(self.NOW + 1)])
+        self.assertEqual(commands, self.REATTACH)
+        self.assertTrue(result)
+        spawned.assert_not_called()
+
+    def test_network_that_sends_no_time_leaves_the_clock_alone(self):
+        result, spawned, commands = self.run_nitz(self.POWER_ON)
+        self.assertEqual(commands, self.REATTACH)
+        self.assertFalse(result)
+        spawned.assert_not_called()
+
+    def test_restored_old_time_after_the_build_is_not_used(self):
+        # yesterday evening: after the build, before the saved clock
+        old = self.iso(self.NOW - 17 * 3600)
+        result, spawned, commands = self.run_nitz(old, floor=self.NOW - 3600)
+        self.assertEqual(commands, self.REATTACH)
+        self.assertFalse(result)
+        spawned.assert_not_called()
+
+    def test_restored_old_time_is_replaced_by_the_network_time(self):
+        old = self.iso(self.NOW - 17 * 3600)
+        fresh = self.iso(self.NOW + 2)
+        result, spawned, commands = self.run_nitz([old, fresh], floor=self.NOW - 3600)
+        self.assertEqual(commands, self.REATTACH)
+        self.assertTrue(result)
+        spawned.assert_not_called()
+
+    def test_no_attach_again_when_one_was_done_recently(self):
+        import time
+        result, spawned, commands = self.run_nitz(self.POWER_ON,
+                                                  last_reattach=time.monotonic())
+        self.assertEqual(commands, [])
+        self.assertFalse(result)
+
+    def test_attach_again_after_the_interval(self):
+        import time
+        from vyos.utils.wwan import interfaces_wwan_state_machine as state_machine
+        last = time.monotonic() - state_machine.NETWORK_TIME_REATTACH_INTERVAL_SECONDS - 1
+        _, _, commands = self.run_nitz(self.POWER_ON, last_reattach=last)
+        self.assertEqual(commands, self.REATTACH)
+
+    def test_no_attach_again_during_a_firmware_update(self):
+        result, spawned, commands = self.run_nitz(self.POWER_ON, firmware=True)
+        self.assertEqual(commands, [])
+        self.assertFalse(result)
+
+    def test_no_attach_again_while_the_modem_is_not_registered(self):
+        result, spawned, commands = self.run_nitz(self.POWER_ON, state=6)
+        self.assertEqual(commands, [])
+        self.assertFalse(result)
+
+    def test_detach_that_fails_is_not_followed_by_a_register(self):
+        result, spawned, commands = self.run_nitz(self.POWER_ON, fail=('AT+COPS=2',))
+        self.assertEqual(commands, ['AT+COPS=2'])
+        self.assertFalse(result)
+
+    def test_register_is_tried_even_if_it_is_the_one_that_fails(self):
+        result, spawned, commands = self.run_nitz(self.POWER_ON, fail=('AT+COPS=0',))
+        self.assertEqual(commands, self.REATTACH)
+        self.assertFalse(result)
         spawned.assert_not_called()
