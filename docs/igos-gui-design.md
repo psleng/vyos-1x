@@ -196,11 +196,36 @@ machine.
 | **GUI answers (HTTP 200)** | **about 345-355 s** (the starting marker was gone between 2:17 and 2:32 after Flask started) | **about 258 s** (286 s after the reboot command, which includes about 28 s of shutdown and firmware) |
 | Flask start to ready | about 150 s | about 85 s |
 
-So the first boot of an image takes about **5 min 50 s** to a usable GUI and
-the second about **4 min 20 s**. Even the second boot is longer than the 40-45 s
-a warm `systemctl start flask` takes, because Flask starts at the end of the
-commit and then shares two cores with the rest of the boot (the HTTP API, the
-cloud agent, the cellular manager).
+The first boot of the image was measured while commands were being run on the
+unit and its GUI time was inferred, so this is **not** a clean comparison. The
+controlled test below replaces the conclusion drawn from it.
+
+#### 7.1.2 Controlled test: `.pyc` files deleted or present (2026-12-16, same unit)
+
+Four reboots, each measured only by polling `https://<unit>/` from another
+machine (nothing run on the unit until 90 s after the GUI answered). Boots A
+and C had every `.pyc` deleted under `/opt/flask/flask` and the igOS Python
+library (550 files written during the boot); B and D had them present (none
+written).
+
+| Boot | `.pyc` | Last commit script | nginx up | GUI answers | Flask start to ready |
+|---|---|---|---|---|---|
+| A | deleted | 177.8 s | 177 s | 265 s | about 88 s |
+| B | present | 175.2 s | 175 s | 253 s | about 78 s |
+| C | deleted | 183.6 s | 184 s | 272 s | about 88 s |
+| D | present | 174.8 s | 176 s | 254 s | about 78 s |
+
+Compiling the bytecode costs about **15 s** (268 s against 253 s on average,
+about 6 %): about 6 s in the commit and about 10 s in the Flask start. A
+normal boot takes about **4 min 15 s** to the GUI either way. The earlier
+"90 s" was wrong: the first boot of the image was slower by some 75 s that the
+`.pyc` files do not explain (the cause is not found: first-run work such as the
+GUI database, or the load of the checks I was running, are candidates).
+
+Even a boot with the `.pyc` files present is longer than the 40-45 s a warm
+`systemctl start flask` takes, because Flask starts at the end of the commit
+and then shares two cores with the rest of the boot (the HTTP API, the cloud
+agent, the cellular manager).
 
 ### 7.2 What starts Flask
 
@@ -225,16 +250,14 @@ calls) already run in the background after that. An `import wsgi` outside
 gunicorn took 61 s on the same unit; on a development PC `import app` takes
 about 1 s, so the unit's slow cores matter most.
 
-**The first boot compiles bytecode.** The image contains no compiled
-bytecode for the Flask application (one `.pyc` file under `app/`) or for the
-igOS Python library: `vyos-1x/debian/rules` deletes every `__pycache__`
-directory before installing, and nothing regenerates them. On the first boot
-of the 2026-12-16 image Python wrote **374** `.pyc` files for Flask and
-**149** for the igOS library (compiled when the commit scripts and Flask first
-imported them), into the persistent overlay. On the second boot it wrote
-none. This accounts for about 65 s of Flask start (150 s against 85 s) and
-about 29 s of the commit (the last script at 203.5 s against 174.6 s). It
-repeats on the first boot after every install or upgrade.
+**The image ships no compiled bytecode.** There is no `.pyc` for the Flask
+application (one file under `app/`) or the igOS Python library:
+`vyos-1x/debian/rules` deletes every `__pycache__` directory before
+installing (upstream VyOS does the same), and nothing regenerates them. Python
+compiles on first import and keeps the result in the persistent overlay, which
+makes later boots slightly faster. The controlled test (section 7.1.2) shows
+that this costs about 15 s per boot where the files are missing, not the 90 s
+first suggested.
 
 After that, the time goes to (not measured in detail on the unit):
 
@@ -252,7 +275,7 @@ After that, the time goes to (not measured in detail on the unit):
 | S1 | Start Flask early, in parallel with the commit: drop `After=` and `WantedBy=nginx.service`, listen only on 127.0.0.1 as today, and let nginx (still started by the commit) put the GUI in front of it | most of the 85 s that Flask takes after nginx starts (second boot), less if it then slows the commit | the timeline above; not tried | Medium: the fetch jobs run before the API is ready and must retry (the retry jobs exist); Flask and the commit then share two cores |
 | S2 | Remove `PartOf=nginx.service` so an HTTPS change does not restart Flask | the 40-45 s outage on every nginx restart | reasoned | Low; check that nothing relies on the restart |
 | S3 | Load fewer modules and models at start (memory option 6) | part of the 40-45 s, and RAM | not measured | High: many modules |
-| S4 | Compile the bytecode at build time (`python3 -m compileall --invalidation-mode checked-hash`, a hook after the packages are installed, for `/opt/flask/flask` and the igOS Python library), so the first boot compiles nothing | about 90 s on the first boot (65 s Flask, 29 s commit); nothing on later boots | **measured 2026-12-16**: first boot wrote 374 + 149 `.pyc` files and ran 90 s slower than the second | Low. Hash-based files do not depend on file times, which the image build normalises; the `.pyc` files add a few MB to the image |
+| S4 | Compile the bytecode at build time (`python3 -m compileall --invalidation-mode checked-hash`, a hook after the packages are installed, for `/opt/flask/flask` and the igOS Python library), so the first boot compiles nothing | about 15 s on the first boot after an install; nothing on later boots | **measured 2026-12-16** (section 7.1.2): 550 files compiled cost about 15 s of a 4 min 15 s boot | Low. Hash-based files do not depend on file times, which the image build normalises; the `.pyc` files add a few MB to the image. Worth doing, but small |
 | S5 | A shorter commit: fewer or faster conf-mode scripts | part of the 83 s | not measured | Outside the GUI |
 
 ### 7.5 To measure on a unit
