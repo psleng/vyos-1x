@@ -5,6 +5,12 @@ to end on a **software TPM** (swtpm) on a development PC. It has **not** been
 run on an igOS unit, and the hardware root of trust of the current units does
 not yet make the key unit-bound (section 3.3).
 
+Decided 2026-12-16 for production: units are fused to **HS-SE** by JTAG
+before shipping; the eMMC is preprogrammed; the diagnostics are installed over
+the network **after** fusing; the unit can reach an isolated factory network;
+the EEPROM is 512 bytes with the first 256 used. Section 9 is the production
+flow that follows from this.
+
 Scope: give every unit a certificate signed by Perle's own CA, so that
 PerleCLOUD can trust the unit by certificate (mutual TLS), with a private key
 that is generated inside the TPM and never leaves it. This is the detailed
@@ -70,9 +76,12 @@ Taken from `igos-tpm-pki-integration-design.md` §3.14 (probed 2026-11-09):
   **discrete TPM** with its own hardware root and a vendor EK certificate.
   Neither is a TPM-software change.
 
-Until then the design still protects against a casual file copy and against
-a disk read of one unit placed in another, but not against a determined clone
-of a development-grade unit.
+Production units will be HS-SE (decided 2026-12-16), so the clone case applies
+to development units only, **provided the identity is created after fusing**
+(section 9.1) and the portability test in section 9.6 passes on a fused unit.
+Until then the design protects against a casual file copy and against a disk
+read of one unit placed in another, but not against a determined clone of a
+development-grade unit.
 
 ## 4. Enrollment recipe (run at the factory, per unit)
 
@@ -231,9 +240,9 @@ tpm2-abrmd, Python 3.12.
 
 ## 8. Open items
 
-1. **Hardware root.** Fuse production units to HS-SE before creating the
-   identity, or choose a discrete TPM (section 3.3). Decide, and make the
-   factory flow fuse first, then enroll.
+1. **Hardware root.** Decided: fuse production units to HS-SE, then enroll
+   (section 9). Still to prove on a fused unit: the key is unit-bound
+   (section 9.6).
 2. **On a unit:** repeat section 7 on an igOS unit: the image's OpenSSL
    (the build carries OpenSSL 3.5 and the FIPS provider) with the system
    Python, `tpm2-openssl`'s version, whether `tpm2-abrmd` is installed and
@@ -248,8 +257,8 @@ tpm2-abrmd, Python 3.12.
    location (RPMB or a dedicated partition) before shipping.
 5. **Clone detection** at the cloud (section 6), and whether to add a periodic
    TPM quote of the boot state (zero-trust Z9).
-6. **Factory tooling:** the jig, the roster, the CA service, throughput per
-   unit, and what happens to a unit whose enrollment fails halfway.
+6. **Factory tooling:** the enrollment service, the roster and the station
+   step (section 9); throughput per unit; rework.
 7. **Migration:** the cloud accepts certificate and bearer token side by side;
    a new `DEVID_MTLS` capability in the gate table of
    `igos-cloud-connectivity-design.md` §20.3. A unit with a certificate keeps
@@ -260,7 +269,139 @@ tpm2-abrmd, Python 3.12.
 
 ---
 
+## 9. Production provisioning
+
+### 9.1 The order is fixed
+
+```
+ 1  eMMC preprogrammed (signed boot chain, igOS image)   no TPM state, no identity
+ 2  JTAG: convert to HS-SE (eFuses)                      the chip's root secret is now unique
+ 3  first power-up on the line                           OP-TEE creates its secure storage under that secret
+ 4  EEPROM provisioned (serial number)
+ 5  diagnostics installed over the network and run
+ 6  identity provisioning (new, section 9.3)             key in the TPM, certificate from the factory CA
+ 7  verify, remove the provisioning bundle, ship
+```
+
+Why this order:
+
+- **The key must be created after step 2.** Before fusing, the root secret is
+  TI's default and shared, so a key made then can be cloned (section 3.3).
+- **The eMMC image must contain no TPM state and no identity files.** The
+  TPM's seeds and key blobs are created on first use. A preprogrammed image
+  that already held them would give every unit the same ones.
+- **The unit must not run igOS before fusing,** or the TPM's storage is
+  created under the shared default secret. Step 6 therefore erases the TEE
+  storage (`/var/lib/tee`) and restarts the TPM before it creates anything,
+  which is safe because no identity exists yet. Section 9.6 tests what the
+  firmware does when storage made before fusing is found afterwards.
+- **The serial number comes first** (step 4); the certificate carries it and
+  the factory service checks it.
+
+### 9.2 Where the TPM code runs
+
+The diagnostics have no TPM code, and they need none. The TPM stack is
+already in the production image on the eMMC: the OP-TEE firmware TPM, the
+`tee-supplicant`, `tpm2-abrmd`, `tpm2-tools` and `tpm2-openssl` (to be
+confirmed on a unit, section 9.6). So the identity step is a short script that
+runs **on the unit's igOS userland**, started by the same line controller
+that installs the diagnostics:
+
+| Option | What it is | Verdict |
+|---|---|---|
+| **A. Script on the igOS userland, pushed by the line controller (recommended)** | Delivered with the diagnostics over the factory network and removed afterwards. Uses the tools already in the image. | No change to the diagnostics, no extra boot, nothing in the customer image |
+| B. Provisioning mode in the shipped image | A service that enrolls by itself when the EEPROM says "not provisioned" and a factory service answers | Ships factory code to customers; needs a guard against re-enrollment |
+| C. Add the TPM stack to the diagnostics | Build `tee-supplicant`, the TPM interface and `tpm2-tools` into the diagnostics environment | Duplicates what the image has; only if the diagnostics run outside igOS |
+| D. Enroll at first customer use (PIN claim) | The unit enrolls after the customer registers it with the PIN | No factory step, but the CA cannot know the key came from a genuine fused unit: anyone with a PIN and a software TPM can enroll. Fallback only |
+
+### 9.3 The step, in order
+
+On the unit (script from the bundle), with the line controller present:
+
+1. Read the serial number from the EEPROM. Refuse if the EEPROM already says
+   "identity provisioned" (one-shot; rework needs an authorized reset).
+2. Erase the TEE storage, restart `tee-supplicant`, `tpm2-abrmd`; check the
+   TPM answers.
+3. Create the EK, the storage parent and the DevID key; make the key file and
+   the CSR (section 4, steps 1-5).
+4. Send the serial number, the EK public key, the key's name and the CSR to
+   the **factory enrollment service** (below), over TLS to a pinned server
+   certificate that is in the bundle (not in the customer image).
+5. Do the credential activation the service returns (section 4, step 6) and
+   send the secret back.
+6. Receive the certificate and the CA chain. Store them (section 9.5).
+7. Test: open a mutual-TLS connection to the factory's test cloud with the TPM
+   key (the Python path of section 5). Only then write the "identity
+   provisioned" marker to the EEPROM and report success to the line
+   controller.
+
+### 9.4 The factory enrollment service (new)
+
+A small service on the isolated factory network, next to the CA signing key
+(an HSM or an offline signing host):
+
+- **Opens an enrollment window per unit.** The line controller tells it "serial
+  X is in slot Y, address A now"; it accepts an enrollment only for X, from A,
+  once. A rogue device on the factory network cannot get a certificate.
+- **Checks** the serial against the production order and that it is not
+  already enrolled.
+- **Does the credential activation** (section 4, step 6) against the EK it was
+  just given, so the key is proven to be in the same TPM; **signs** the
+  request with the issuing CA key; **records** the roster row: serial, EK
+  public key hash, certificate serial, time, station.
+- **Never** sees or stores a unit secret. The CA signing key is in an HSM
+  or offline signing host with an audit log; two people for CA operations.
+- **Exports** the roster and the CA chain to PerleCLOUD (serial to EK hash,
+  certificate serials), so the cloud can check serials and spot a duplicate.
+
+### 9.5 What is stored where
+
+| Item | Where | Notes |
+|---|---|---|
+| Key (inside the TPM) | the fTPM's storage (`/var/lib/tee`), persistent handle | Unit-bound by the HS-SE root. Lost on a reflash of that storage (section 8, item 4) |
+| `devid.tss2.pem` (wrapped blob) | a durable, non-`/config` location (section 8, item 4) | Useless without this TPM |
+| `devid.crt`, CA chain | next to the key file | Public. Can be re-issued from the factory's records |
+| EEPROM | a marker, the CA identifier and the **SHA-256 of the certificate** (about 48 bytes) | The EEPROM has 256 bytes free; a P-256 certificate is about 500 bytes and does not fit. A larger EEPROM on the next board revision could hold it |
+| TPM NV index (optional) | the certificate | The TCG convention for an IDevID certificate; travels with the TPM state |
+
+### 9.6 What to test on one fused unit before committing
+
+1. **The fTPM works on the production image** at step 6: `tee-supplicant`,
+   `tpm2-abrmd`, `tpm2-tools`, `tpm2-openssl` present and started; ECC P-256
+   keys; credential activation; OpenSSL 3.5 with the system Python.
+2. **The key is unit-bound:** copy `/var/lib/tee` and the key file from a
+   fused unit to a second fused unit; the handshake must fail. Repeat on an
+   unfused unit; it should pass (the clone). This is the test TPM-PKI §3.14
+   lists as "HUK confirmation".
+3. **Storage made before fusing:** boot a unit, fuse it, boot again. What
+   does OP-TEE do with the old encrypted files? (Step 6 erases them either
+   way; the test shows whether a unit that skipped the erase would fail
+   safely.)
+4. **Time per unit** for step 6 on the fTPM (not measured; the software TPM
+   times are not representative).
+5. **Rework:** a unit reflashed after enrollment gets a new TPM state and so a
+   new EK. The reset and re-enrollment path, who authorizes it, and what the
+   roster does with the old row.
+6. **Failure halfway:** the service, the network or the unit fails between
+   steps 3 and 7; the unit must be re-enrollable and the service must not leave
+   a half-issued certificate.
+
+### 9.7 What has to be built
+
+| Piece | Repository / owner | Size |
+|---|---|---|
+| Provisioning script and bundle (steps 1-7), run on the unit | vyos-1x (`src/helpers`) or a factory repository | Small: shell and `openssl`, about 100 lines |
+| Factory enrollment service, roster, HSM signing | factory tooling | Medium |
+| Line-controller step: start the enrollment window, push the bundle, run it, read the result | production test software | Small |
+| Cloud: trust the CA chain, import the roster, check mutual TLS (`DEVID_MTLS`, cloud design §20.3) | PerleCLOUD | Medium |
+| Agent: use the certificate (section 5) | igos-cloud-proxy | Small |
+
+---
+
 ## Revision notes
 
+- 2026-12-16: Production flow (section 9) added: units are fused to HS-SE by
+  JTAG, diagnostics are installed over the network after fusing, the unit can
+  reach a factory network, the EEPROM is 512 bytes (256 used).
 - 2026-12-16: Document created. Recipe verified end to end on a software TPM;
   clone behaviour demonstrated; hardware root and FIPS recorded as open.
