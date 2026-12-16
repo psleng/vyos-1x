@@ -1,0 +1,171 @@
+# igOS GUI (flask-react-web) memory budget
+
+Status: **Draft (2026-12-16)** — the numbers below are measured; the plan is
+not started.
+
+Scope: how much RAM the web GUI backend (`flask.service`, gunicorn with one
+gevent worker, from the `flask-react-dev` repository) uses, what the small
+igOS designs can give it, and how to close the gap. The React front end is
+static files served by nginx and is not part of this.
+
+---
+
+## 1. Budget
+
+From the hardware owner (2026-12-16):
+
+| Item | Value |
+|---|---|
+| RAM of the smallest design | 1 GB |
+| Used by the processor itself | about 100 MB |
+| **RAM available to igOS** | **about 900 MB** |
+| Memory the GUI (flask) can have | **100 MB** |
+| Is the GUI required? | Yes, always |
+
+The 1.8 GB test unit (10.10.50.165) has twice the RAM, so it hides problems
+that the small designs will have.
+
+## 2. What it uses today
+
+Measured on 10.10.50.165, image 999.202612152107, Python 3.11, 2026-12-15.
+RSS is resident memory as `ps` reports it; it counts pages shared between
+the gunicorn master and its worker in both.
+
+| Process | RSS |
+|---|---|
+| flask worker (gunicorn, gevent), 15 s after start | 99 MB |
+| flask worker, 45 s after start and from then on | **154 MB** |
+| gunicorn master | 26-31 MB |
+| Flask service total (master + worker, upper bound) | **about 185 MB** |
+
+Three separate starts under gunicorn (after a reboot, by hand, and under
+systemd) all reached 154 MB and stayed there. With the GUI idle the worker
+does not grow.
+
+For scale, other igOS services on the same unit (RSS): `vyos-http-api-server`
+94 MB, `vyos-configd` 95 MB, `interfaces_wwan_main` 73 MB, `igos-cloud-proxy`
+63 MB. The unit used about 720-870 MB of its 1.8 GB with the GUI healthy.
+
+**Over budget.** 154 MB for the worker is 54 MB above the 100 MB budget
+before counting the master (the true cost of the master is less than its RSS,
+see section 6).
+
+### 2.1 What is not the problem
+
+- **Not 620 MB.** An earlier note in `igos-feature-requests.md` said a normal
+  start peaks at about 620 MB. That figure came from a one-off
+  `python -c "import wsgi"` outside gunicorn (no gevent patching), which also
+  runs the start-up fetch jobs in real threads. It is not what the service
+  does. Under gunicorn the peak is the 154 MB above.
+- **Not the 1 GB runaway.** The worker growing past 1 GB on 2026-12-15 was a
+  clock step: the modem set the clock to 1980 and NTP stepped it forward, and
+  APScheduler built a list of every missed job run (feature request F10, fixed
+  in `flask-jf`, to be tested). That is a defect to remove, not a footprint to
+  budget for.
+
+## 3. Where the 154 MB goes
+
+Measured on a development PC (Python 3.12, x86) by importing the application
+in a fresh interpreter. The absolute numbers differ from the unit, but the
+shares do not; the import alone (119 MB) is close to the unit's steady 154 MB,
+so the footprint is code and objects, not runtime data.
+
+| Item | Size | Note |
+|---|---|---|
+| bare interpreter | 10 MB | |
+| whole application imported | **119 MB** | `import app`, 1 s |
+| Python objects alive after import | 79 MB | by `tracemalloc` |
+| of which code objects loaded by the importer | 46 MB | every `.pyc` loaded |
+| of which SQLAlchemy | 19 MB | 56 app files use it (local sqlite) |
+| of which pydantic | 4 MB | plus the Rust core, outside `tracemalloc` |
+| of which the application itself | 1.6 MB | |
+| all 536 pydantic models built | **+38 MB** | 482 of them are deferred at start |
+| `flask_socketio` (with flask, engineio) | +32 MB | measured alone |
+| `sqlalchemy` | +26 MB | measured alone |
+| `apscheduler` | +14 MB | measured alone |
+| `requests` | +17 MB | measured alone |
+
+Libraries measured alone share dependencies, so they do not add up.
+
+Pydantic models are built on first use (`app/dto.py`, commit `9f2a02ea`).
+Opening every GUI page builds them all: at most +38 MB, which is how the 99
+MB at 15 s becomes 154 MB, together with the start-up fetch jobs.
+
+Unused weight: `netmiko`, `ntc_templates` and `pyvyos` are in
+`requirements.txt` but nothing imports them. They cost image size, not RAM.
+
+## 4. Options
+
+Saving is for the worker. "Measured" means measured on the development PC.
+
+| # | Option | Saving | Evidence | Effort / risk |
+|---|---|---|---|---|
+| 1 | Import `paramiko` only when MFA login runs (`app/auth/routes.py`) | about 4 MB | measured | Low |
+| 2 | `PYTHONOPTIMIZE=2` (no docstrings or asserts) | about 3 MB | measured | Not worth it: about 1,000 lines in the app use `assert` and would stop checking |
+| 3 | Remove the gunicorn master (run the gevent server directly, or let systemd supervise the worker) | up to the master's unshared part, 10-30 MB | not measured (needs PSS) | Medium: signals, reload, the 2 s stop timeout |
+| 4 | `MALLOC_ARENA_MAX=2` and trimming in `flask.service` | 10-30 MB typical for a threaded program | not measured | Low; measure first |
+| 5 | Swap or zram for the GUI cgroup, so idle import-time pages are compressed | the idle part of the 154 MB, perhaps 40-60 MB | not measured; is there swap on the unit? | Low if zram exists, otherwise a kernel change |
+| 6 | Load the models and routes of rarely used pages on first visit | up to +38 MB models and part of the 46 MB code | partly measured | High: many modules; the pages must still work |
+| 7 | Fewer threads: one `ThreadPoolExecutor` per job today (`JOB_EXECUTORS`) | a few MB and fewer arenas | not measured | Low |
+| 8 | Replace SQLAlchemy's ORM for the GUI's small local database | up to 20-25 MB | measured (SQLAlchemy objects) | High: 56 files |
+| 9 | A lighter backend (not Flask, SQLAlchemy and pydantic) | most of it | estimate | Very high; a rewrite |
+
+None of 1, 2 or 7 alone changes the class. Reaching 100 MB needs a
+combination of 3, 4, 5 and 6, and possibly 8, and the measurements in section 6
+decide which.
+
+## 5. Plan
+
+1. **Measure on a unit** (section 6) to replace the "not measured" entries.
+   Most important: PSS (shared pages counted once) of master and worker, and
+   whether the unit has swap or zram.
+2. **Safety net first:** `MemoryHigh` and `MemoryMax` on `flask.service` and
+   `Restart=on-failure`, so a runaway is throttled and restarted instead of
+   starving the unit. The limit must be above the real steady state, so it
+   is set after step 3, and a first value of about 250 MB for the whole
+   service leaves room above the 185 MB measured today.
+3. **Quick wins:** options 1, 4 and 7, then re-measure.
+4. **Structural:** options 3 and 5; then 6 if still over.
+5. **Hold the line:** a test that fails the build when `import app` grows past
+   a threshold, and a smoketest that reads the worker's PSS after the pages
+   have been opened.
+
+## 6. Measurements to take on a unit
+
+```
+# PSS and RSS of the master and the worker
+for p in $(pgrep -f 'bin/gunicorn'); do
+  sudo grep -E '^(Rss|Pss|Private_Dirty|Swap):' /proc/$p/smaps_rollup | tr '\n' ' '; echo " pid $p"
+done
+
+# swap and zram
+free -m; swapon --show; zramctl 2>/dev/null
+
+# worker memory by phase: right after start, after opening every GUI page
+ps -o rss= -p <worker pid>
+
+# threads and malloc arenas of the worker
+ls /proc/<worker pid>/task | wc -l
+```
+
+Repeat with `MALLOC_ARENA_MAX=2` (`systemctl edit flask`) and compare. Do the
+page walk as an administrator so every model is built.
+
+## 7. Open questions
+
+- What is the real PSS cost of the master and the worker?
+- Does the small design have swap or zram, and may a compressed swap be
+  added?
+- Is 100 MB for the worker only, or for the whole service including the
+  master and the `ttyd` web shells?
+- Which GUI pages are used on the small designs? The models of pages that are
+  never opened are never built, so a smaller product feature set may fit.
+- Does the budget include the browser-facing nginx (a few MB)?
+
+---
+
+## Revision notes
+
+- 2026-12-16: Document created. Budget from the hardware owner; footprint
+  measured on 10.10.50.165 (2026-12-15) and on a development PC. Corrects the
+  620 MB start-up figure in `igos-feature-requests.md`.

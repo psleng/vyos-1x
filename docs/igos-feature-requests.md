@@ -704,9 +704,10 @@ memory of the GUI (flask-react-web). Found 2026-12-15 on 10.10.50.165.
   `time.monotonic()` differ by 2 s or more it logs the step, moves every
   job's `next_run_time` back by a backward step, and wakes the scheduler. A
   forward step needs no job moved, since the trigger handles it.
-- Not done: a memory limit for `flask.service`. A normal start peaks at about
-  620 MB of the unit's 1.8 GB while the models load, so a limit needs to be
-  tuned first. The "stop-sigterm timed out" message is by design in
+- Not done: a memory limit for `flask.service`. The worker steadies at about
+  154 MB (about 185 MB with the gunicorn master) and the smallest designs
+  can give the GUI 100 MB, so the limit is part of the plan in
+  `igos-gui-memory-design.md`. The "stop-sigterm timed out" message is by design in
   `builds/FILES/DEBIAN/flask.service` (`TimeoutStopSec=2s`), not a defect.
 
 ### 11.4 Tests
