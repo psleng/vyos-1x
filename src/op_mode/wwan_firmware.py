@@ -15,6 +15,8 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import fcntl
+import json
+import shlex
 import os
 import re
 import shutil
@@ -28,6 +30,7 @@ import threading
 import time
 import zipfile
 from contextlib import contextmanager
+from contextvars import ContextVar
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -61,6 +64,8 @@ FIRMWARE_CATALOG_JSON_NAME = 'modem-firmware.json'
 FIRMWARE_CATALOG_CACHE = Path('/var/cache/vyos') / FIRMWARE_CATALOG_JSON_NAME
 FIRMWARE_ARCHIVE_CACHE = Path('/var/cache/vyos/wwan-firmware')
 FIRMWARE_LOCK = Path('/run/lock/igos-wwan-firmware.lock')
+FIRMWARE_LOG_DIR = Path('/config')
+_FIRMWARE_LOG = ContextVar('wwan_firmware_log', default=None)
 FIRMWARE_MOTD = CELLULAR_FIRMWARE_MOTD
 FIRMWARE_CONFIG = ['system', 'update-check', 'cellular-firmware']
 SYSFS_NET = Path('/sys/class/net')
@@ -97,6 +102,74 @@ def _firmware_update_lock():
         except BlockingIOError as error:
             raise vyos.opmode.DataUnavailable('Another WWAN firmware operation is running') from error
         yield
+
+def _log_firmware(message):
+    """Write immediately; a logging failure must never interrupt a flash."""
+    state = _FIRMWARE_LOG.get()
+    if state is None or state['failed']:
+        return
+    try:
+        data = message if isinstance(message, bytes) else (str(message) + '\n').encode()
+        if state['stream'].write(data) != len(data):
+            raise OSError('Incomplete firmware log write')
+        state['stream'].flush()
+    except OSError as error:
+        state['failed'] = True
+        syslog.syslog(syslog.LOG_ERR, f'WWAN firmware log write failed: {error}')
+        _say(f'WARNING: firmware log write failed: {error}')
+
+
+@contextmanager
+def _firmware_log(interface, target):
+    """Keep one complete attempt per file, under the firmware update lock."""
+    if not re.fullmatch(r'wwan\d+', interface):
+        raise vyos.opmode.IncorrectValue(f'Invalid WWAN interface: {interface}')
+    path = FIRMWARE_LOG_DIR / f'igos-wwan-{interface}-firmware.log'
+    FIRMWARE_LOG_DIR.mkdir(parents=True, exist_ok=True)
+    # Rotate only between attempts; never split a running flasher's transcript.
+    for index in range(3, 0, -1):
+        previous = path if index == 1 else Path(f'{path}.{index - 1}')
+        if previous.exists():
+            previous.replace(Path(f'{path}.{index}'))
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, 'wb', buffering=0) as stream:
+        token = _FIRMWARE_LOG.set({'stream': stream, 'failed': False})
+        started = time.strftime('%Y-%m-%d %H:%M:%S')
+        try:
+            _log_firmware(f'Update started: {started}; interface={interface}; target={target}')
+            _say(f'Firmware log: {path}')
+            yield
+        except BaseException as error:
+            _log_firmware(f'Update failed/cancelled: {type(error).__name__}: {error}')
+            raise
+        finally:
+            try:
+                # The journal retains USB disconnect/re-enumeration events even
+                # after ModemManager is stopped. Keep these with this attempt.
+                result = subprocess.run(
+                    ['journalctl', '-k', '-b', '--since', started, '--no-pager'],
+                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=10,
+                )
+                _log_firmware('\nKernel journal for this attempt:')
+                _log_firmware(result.stdout)
+            except (OSError, subprocess.TimeoutExpired) as error:
+                _log_firmware(f'Unable to collect kernel journal: {error}')
+            _log_firmware(f'Update attempt ended: {time.strftime("%Y-%m-%d %H:%M:%S")}')
+            try:
+                stream.flush()
+                os.fsync(stream.fileno())
+            except OSError as error:
+                syslog.syslog(syslog.LOG_ERR, f'WWAN firmware log sync failed: {error}')
+            _FIRMWARE_LOG.reset(token)
+
+
+def _firmware_command(command):
+    """Capture diagnostic/validation commands as well as the actual flash."""
+    _log_firmware(f'Command: {shlex.join(command)}')
+    code, output = rc_cmd(command)
+    _log_firmware(output)
+    _log_firmware(f'Command exit code: {code}')
+    return code, output
 
 
 def _stop_modem_manager_service(unit=MANAGER_UNIT) -> bool:
@@ -264,7 +337,7 @@ def _get_uxfp_diagnostic_port(firmware_path: Path, usb_device: Path) -> Path:
     if not modem_ports:
         raise vyos.opmode.DataUnavailable(f'No serial ports were found below {usb_device}')
 
-    return_code, output = rc_cmd(['uxfp', '--file', str(firmware_path), '--show-diag-ports'])
+    return_code, output = _firmware_command(['uxfp', '--file', str(firmware_path), '--show-diag-ports'])
     if return_code:
         raise vyos.opmode.DataUnavailable(output or 'Unable to query UXFP diagnostic ports')
 
@@ -297,7 +370,7 @@ def _get_tfl_diagnostic_port(firmware_path: Path, usb_device: Path) -> Path:
 
     # TFL requires --force whenever --port is explicit, including dry runs.
     # Publisher trust and modem model/revision were checked before this point.
-    return_code, output = rc_cmd([
+    return_code, output = _firmware_command([
         'tfl', str(firmware_path), '--port', str(diagnostic_port), '--force', '--dry-run', '--debug'
     ])
     if return_code:
@@ -404,6 +477,7 @@ def _get_modem_identity(interface: str) -> dict[str, str]:
 
     # ModemManager Revision is the native firmware identifier. The FSM does
     # not expose the AT#SWPKGV software-package version used by older code.
+    _log_firmware('Modem identity: ' + json.dumps(identity, sort_keys=True))
     identity['firmware_version'] = identity['firmware_revision']
     return identity
 
@@ -501,11 +575,14 @@ def _confirm(question: str, default: bool = False) -> bool:
     never answers, and ask_yes_no() would loop forever while the firmware lock
     is held.
     """
+    _log_firmware(f'Confirmation requested: {question}')
     if not sys.stdin or not sys.stdin.isatty():
         raise vyos.opmode.IncorrectValue(
             f'Cannot ask "{question}" without an interactive terminal; nothing was changed'
         )
-    return ask_yes_no(question, default=default)
+    answer = ask_yes_no(question, default=default)
+    _log_firmware('Confirmation accepted' if answer else 'Update declined/cancelled')
+    return answer
 
 
 @contextmanager
@@ -546,6 +623,7 @@ def _run_flasher(command: list[str], on_started=None, show_from: bytes | None = 
     ``show_from`` is not shown.  Returns the exit code and any output that did
     not reach the terminal.
     """
+    _log_firmware(f'Flasher command: {shlex.join(command)}')
     process = subprocess.Popen(
         command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, start_new_session=True
     )
@@ -559,6 +637,7 @@ def _run_flasher(command: list[str], on_started=None, show_from: bytes | None = 
     while chunk := process.stdout.read1(4096):
         start = len(output)
         output.extend(chunk)
+        _log_firmware(chunk)
         if not shown:
             position = output.find(show_from)
             if position < 0:
@@ -571,7 +650,9 @@ def _run_flasher(command: list[str], on_started=None, show_from: bytes | None = 
             except OSError:
                 echo = False
 
+    process.stdout.close()
     return_code = process.wait()
+    _log_firmware(f'\nFlasher exit code: {return_code}')
     syslog.syslog(
         syslog.LOG_WARNING if return_code == 0 else syslog.LOG_ERR,
         f'WWAN firmware flash finished with exit code {return_code}: {" ".join(command)}',
@@ -589,11 +670,11 @@ def _run_firmware_installer(
         raise vyos.opmode.DataUnavailable('No diagnostic port was found for the selected WWAN interface')
 
     if firmware_type == 'uxfp':
-        command = ['uxfp', '--file', str(firmware_path)]
+        command = ['uxfp', '--file', str(firmware_path), '--debug']
         command.extend(['--port', str(diagnostic_port)])
     elif firmware_type == 'tfl':
         command = ['tfl', str(firmware_path)]
-        command.extend(['--port', str(diagnostic_port), '--force'])
+        command.extend(['--port', str(diagnostic_port), '--force', '--debug'])
     else:
         raise vyos.opmode.IncorrectValue(f'Unsupported WWAN firmware type: {firmware_type}')
 
@@ -611,6 +692,7 @@ def _run_firmware_installer(
     if return_code:
         raise vyos.opmode.InternalError(output or (f'WWAN firmware installation failed with exit code {return_code}'))
 
+    _log_firmware('WWAN firmware installation completed successfully.')
     _say('WWAN firmware installation completed successfully.')
 
 
@@ -663,6 +745,7 @@ def _install_firmware_payload(firmware: dict[str, object], interface: str, no_pr
         if not no_prompt and not _confirm('Proceed with firmware installation?', default=False):
             print('Firmware update cancelled.')
             return
+        _log_firmware('Stopping WWAN manager before flashing')
         manager_was_active = _stop_modem_manager_service()
         installer_started = False
 
@@ -693,6 +776,7 @@ def _install_firmware_payload(firmware: dict[str, object], interface: str, no_pr
                 raise vyos.opmode.InternalError(f'{error}\n{FLASH_FAILED_RECOVERY}') from error
             _say(f'\n{FLASH_FAILED_RECOVERY}')
             raise
+        _log_firmware('Firmware flashed. WWAN manager remains stopped; reboot the router.')
         _say('Firmware flashed. WWAN manager remains stopped; reboot the router.')
 
 
@@ -869,11 +953,12 @@ def delete_firmware(interface: str, version: str, no_prompt: bool = False) -> No
 def set_firmware(version: str, interface: str, no_prompt: bool = False) -> None:
     """Download one cataloged archive, validate, flash, and remove transient files."""
     try:
-        with _firmware_update_lock():
+        with _firmware_update_lock(), _firmware_log(interface, version):
             compatible = _get_compatible_firmware(interface, show_progress=True)
             label = compatible['versions'][0] if version == 'latest' else _resolve_igos_version(compatible, version)
             release = {**compatible['releases'][label], 'manufacturer': compatible['manufacturer']}
             version = release['telit_version']
+            _log_firmware('Selected release: ' + json.dumps(release, sort_keys=True))
             running = _running_version(compatible)
             if running == label:
                 print(f'Firmware {version} is already installed.')
@@ -922,21 +1007,22 @@ def set_firmware(version: str, interface: str, no_prompt: bool = False) -> None:
 
 def update_archive(interface: str, archive: str, no_prompt: bool = False) -> None:
     """Authenticate a standalone archive before extraction and compatibility checks."""
-    force_unsigned = False
-    local = Path(archive)
-    signature = Path(f'{archive}.sig')
-    if not urlsplit(archive).scheme and local.is_file() and not signature.exists() and not signature.is_symlink():
-        version = get_version_data()
-        if version.get('build_type') == 'development' and version.get('wwan_firmware_allow_unsigned') is True:
-            print('WARNING: unsigned firmware; publisher authenticity is not verified.')
-            if not _confirm('Would you like to install this unsigned firmware archive?', default=False):
-                return
-            force_unsigned = True
     try:
-        with _firmware_update_lock():
+        with _firmware_update_lock(), _firmware_log(interface, archive):
+            force_unsigned = False
+            local = Path(archive)
+            signature = Path(f'{archive}.sig')
+            if not urlsplit(archive).scheme and local.is_file() and not signature.exists() and not signature.is_symlink():
+                version = get_version_data()
+                if version.get('build_type') == 'development' and version.get('wwan_firmware_allow_unsigned') is True:
+                    print('WARNING: unsigned firmware; publisher authenticity is not verified.')
+                    if not _confirm('Would you like to install this unsigned firmware archive?', default=False):
+                        return
+                    force_unsigned = True
             modem = _get_modem_identity(interface)
             with prepare_standalone(FIRMWARE_ROOT, modem, archive, force_unsigned=force_unsigned) as firmware:
                 manifest = firmware['manifest']
+                _log_firmware('Archive manifest: ' + json.dumps(manifest, sort_keys=True))
                 if _running_version({'modem': modem, 'releases': {'archive': manifest}}) is not None:
                     print(f"Firmware {manifest['telit_version']} is already installed.")
                     if not _confirm('Would you like to force install the same version?', default=False):

@@ -1,5 +1,6 @@
 """Same-version reinstall policy without modem or target-only imports."""
 import ast
+import json
 from contextlib import nullcontext
 from pathlib import Path
 from types import SimpleNamespace
@@ -21,7 +22,8 @@ class TestForceReinstall(unittest.TestCase):
         method = next(n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == name)
         compatible = {'versions': ['1.0'], 'releases': {'1.0': {'telit_version': 'M0V.060001'}}, 'manufacturer': 'Telit',
                       'vendor': 'telit', 'modem': {}, 'installer': 'uxfp', 'hardware_revision': '1.0'}
-        ns = dict(_firmware_update_lock=nullcontext,
+        ns = dict(json=json, _firmware_update_lock=nullcontext, _firmware_log=lambda *args: nullcontext(),
+                  _log_firmware=Mock(),
                   _get_compatible_firmware=Mock(return_value=compatible),
                   _running_version=Mock(return_value='1.0'), version_key=lambda v: tuple(map(int, v.split('.'))),
                   _get_archive_cache=Mock(return_value=None), FIRMWARE_ROOT='/tmp/unused',
@@ -200,7 +202,8 @@ def _script_functions(names, **namespace):
     import re
     tree = ast.parse((ROOT/'src/op_mode/wwan_firmware.py').read_text())
     body = [n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name in names]
-    ns = dict(re=re, Path=Path, print=Mock(), USB_SETTLE_SECONDS=3.0, USB_WAIT_TIMEOUT=30.0,
+    ns = dict(re=re, Path=Path, print=Mock(), _log_firmware=Mock(),
+              shlex=__import__('shlex'), USB_SETTLE_SECONDS=3.0, USB_WAIT_TIMEOUT=30.0,
               USB_POLL_INTERVAL=0.25, MODEMMANAGER_UNIT='ModemManager.service',
               FLASH_FAILED_RECOVERY='Reboot the router to recover it',
               vyos=SimpleNamespace(opmode=SimpleNamespace(
@@ -208,6 +211,7 @@ def _script_functions(names, **namespace):
     ns['_say'] = lambda text: ns['print'](text)
     ns['_confirm'] = lambda question, default=False: ns['ask_yes_no'](question, default=default)
     ns.update(namespace)
+    ns.setdefault('_firmware_command', lambda command: ns['rc_cmd'](command))
     exec(compile(ast.Module(body=body, type_ignores=[]), '<wwan_firmware>', 'exec'), ns)
     return ns
 

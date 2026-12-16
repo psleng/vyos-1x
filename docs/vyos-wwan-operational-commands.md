@@ -955,6 +955,17 @@ back to an older valid cache. No catalog is bundled as a fallback in the image.
 | `/var/cache/vyos/wwan-firmware/` | Optional retained archives and `.sha256` bookkeeping |
 | `/usr/lib/modem/<vendor>/<model>/<hw_rev>/<telit_version>/` | Temporary cataloged-release work directory; version is path-escaped when needed |
 | `/run/lock/igos-wwan-firmware.lock` | Serializes firmware installs and cache deletion |
+| `/config/igos-wwan-wwanN-firmware.log` | Latest firmware update attempt for the selected interface; three previous attempts retained as `.1` through `.3` |
+
+Both catalog and standalone archive updates save a per-interface transcript.
+For example, `wwan0` uses `/config/igos-wwan-wwan0-firmware.log`. Logs include
+the modem identity, target release, diagnostic/validation output, full TFL or
+UXFP debug output, flasher exit code, errors, timestamps, and kernel journal
+events for the attempt. Logs are restricted to root and persist in `/config`.
+Rotation happens before the next attempt, so a run is not split across files.
+Output is written immediately even if the SSH terminal disconnects. A write
+failure is reported without interrupting a running flash. Kernel events after
+the update command finishes are available separately in the system journal.
 
 The root private key stays offline. Leaf private keys and passphrases are needed
 on the signing host, never on the router. Public certificate/CRL sidecars must
