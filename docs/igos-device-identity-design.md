@@ -6,10 +6,13 @@ run on an igOS unit, and the hardware root of trust of the current units does
 not yet make the key unit-bound (section 3.3).
 
 Decided 2026-12-16 for production: units are fused to **HS-SE** by JTAG
-before shipping; the eMMC is preprogrammed; the diagnostics are installed over
-the network **after** fusing; the unit can reach an isolated factory network;
-the EEPROM is 512 bytes with the first 256 used. Section 9 is the production
-flow that follows from this.
+before shipping; the eMMC is preprogrammed with igOS; the diagnostics are
+installed over the network **after** fusing, run **from RAM** and have no TPM
+support, leaving the eMMC image untouched; the unit can reach an isolated
+factory network; the EEPROM is 512 bytes with the first 256 used. Section 9 is
+the production flow that follows from this: after the diagnostics, the unit
+reboots into a short **factory-mode boot of the igOS image on the eMMC** and
+enrolls there (section 9.2, option B).
 
 Scope: give every unit a certificate signed by Perle's own CA, so that
 PerleCLOUD can trust the unit by certificate (mutual TLS), with a private key
@@ -315,8 +318,8 @@ tpm2-abrmd, Python 3.12.
                                                          and tee-supplicant, OP-TEE creates its storage here
  4  EEPROM provisioned (serial number)
  5  diagnostics installed over the network and run       no TPM support in this environment
- 6  identity provisioning (new, sections 9.2-9.3)        in igOS (inside it, or a factory-mode boot), not in the diagnostics
- 7  verify, remove the provisioning bundle, ship
+ 6  identity provisioning (new, sections 9.2-9.3)        reboot into igOS factory mode (eMMC image), enroll there
+ 7  verify (normal boot), ship
 ```
 
 Why this order:
@@ -361,13 +364,44 @@ diagnostics are installed and run:
 | Option | What it is | When it fits | Verdict |
 |---|---|---|---|
 | **A. Diagnostics run inside igOS** (copied onto the eMMC root file system and started there) | The identity script is pushed beside them and runs on the igOS userland | Items 1-5 already exist | Only the script is new |
-| **B. A "factory mode" boot of the igOS image on the eMMC** (recommended if the diagnostics are a separate environment) | After the diagnostics, the unit is told to reboot into a minimal igOS factory target: network, `tee-supplicant`, `tpm2-abrmd`, SSH, nothing else (no configuration commit, so much shorter than a normal boot). The line controller runs the script there, then the unit reboots to normal | The diagnostics are RAM-based or on their own partition, and the igOS image stays on the eMMC | One extra reboot; a small factory target in igOS; a flag set by the diagnostics (for example in the EEPROM or the U-Boot environment). No TPM code in the diagnostics |
+| **B. A "factory mode" boot of the igOS image on the eMMC** (**chosen 2026-12-16**: the diagnostics run from RAM and leave the eMMC image alone) | After the diagnostics, the unit is told to reboot into a minimal igOS factory target: network, `tee-supplicant`, `tpm2-abrmd`, SSH, nothing else (no configuration commit, so much shorter than a normal boot). The line controller runs the script there, then the unit reboots to normal | The diagnostics are RAM-based or on their own partition, and the igOS image stays on the eMMC | One extra reboot; a small factory target in igOS; a flag set by the diagnostics (for example in the EEPROM or the U-Boot environment). No TPM code in the diagnostics |
 | C. Add items 2-5 to the diagnostics environment | Kernel modules, `tee-supplicant`, the TPM tools and the provider; bind the eMMC's `/var/lib/tee` into place | The diagnostics must stay a different OS and a reboot per unit is too slow | Duplicates what igOS already has; the diagnostics then carry a second copy of the TPM stack to keep in step |
 | D. Enroll at first customer use (PIN claim) | The unit enrolls after the customer registers it | No factory step | The CA cannot know the key came from a genuine fused unit: anyone with a PIN and a software TPM can enroll. Fallback only |
 
+#### 9.2.1 Factory mode (option B) in detail
+
+- **The flag.** At the end of step 5 the diagnostics write a "factory boot
+  requested" bit in the EEPROM (they already write the EEPROM) and reboot. U-Boot
+  boots the igOS image from the eMMC as usual.
+- **What igOS does with it.** An early service reads the EEPROM. With the bit
+  set and "identity provisioned" clear, it isolates a small
+  `igos-factory.target`: network on the factory port, `tee-supplicant`,
+  `tpm2-abrmd`, SSH for the line controller. It skips the configuration
+  commit, the cloud agent, the GUI and every customer service, so it is much
+  faster than a normal boot (a normal boot is 3 minutes to the GUI, section 7
+  of `igos-gui-design.md`; the configuration was mounted at 90 s on the
+  2026-12-15 console log, so the factory target should be ready sooner than
+  that: not measured).
+- **Cost per unit.** One extra boot, in parallel across the line's slots. The
+  rest of the step is the TPM operations (section 9.6, item 4).
+- **After the step.** The script clears the flag, sets "identity provisioned"
+  and reports to the line controller, which reboots the unit into a normal
+  boot for the final check, or ships it as is.
+- **Why a flag in customer firmware is acceptable.** The flag only starts a
+  boot target; it grants nothing. A customer with root who sets it gets a unit
+  that offers SSH on its factory port and then fails to enroll, because the
+  factory service enrolls only a serial for which the line controller opened a
+  window (section 9.4). Keep the factory target inert unless the factory service
+  answers, and log its use.
+- **Nothing is written to the eMMC by the diagnostics that igOS needs to
+  tolerate:** the diagnostics run from RAM, so any TPM state they might have
+  touched is lost with the power. If a unit ever runs igOS before fusing, step
+  6 erases `/var/lib/tee` first (section 9.1).
+
 ### 9.3 The step, in order
 
-On the unit (script from the bundle), with the line controller present:
+On the unit in factory mode (the script is part of the igOS image's factory
+target; the line controller starts it), with the line controller present:
 
 1. Read the serial number from the EEPROM. Refuse if the EEPROM already says
    "identity provisioned" (one-shot; rework needs an authorized reset).
@@ -377,7 +411,8 @@ On the unit (script from the bundle), with the line controller present:
    the CSR (section 4, steps 1-5).
 4. Send the serial number, the EK public key, the key's name and the CSR to
    the **factory enrollment service** (below), over TLS to a pinned server
-   certificate that is in the bundle (not in the customer image).
+   certificate that the line controller supplies at run time (not stored in the
+   customer image).
 5. Do the credential activation the service returns (section 4, step 6) and
    send the secret back.
 6. Receive the certificate and the CA chain. Store them (section 9.5).
@@ -428,8 +463,9 @@ A small service on the isolated factory network, next to the CA signing key
    does OP-TEE do with the old encrypted files? (Step 6 erases them either
    way; the test shows whether a unit that skipped the erase would fail
    safely.)
-4. **Time per unit** for step 6 on the fTPM (not measured; the software TPM
-   times are not representative).
+4. **Time per unit** for step 6 on the fTPM, and the time to reach the factory
+   target after the reboot (neither measured; the software TPM times are not
+   representative).
 5. **Rework:** a unit reflashed after enrollment gets a new TPM state and so a
    new EK. The reset and re-enrollment path, who authorizes it, and what the
    roster does with the old row.
@@ -441,9 +477,11 @@ A small service on the isolated factory network, next to the CA signing key
 
 | Piece | Repository / owner | Size |
 |---|---|---|
-| Provisioning script and bundle (steps 1-7), run on the unit | vyos-1x (`src/helpers`) or a factory repository | Small: shell and `openssl`, about 100 lines |
+| Provisioning script (steps 1-7), run on the unit in factory mode | vyos-1x (`src/helpers`) | Small: shell and `openssl`, about 100 lines |
+| `igos-factory.target`, the early service that reads the EEPROM flag, the guards (section 9.2.1) | vyos-1x and vyos-build | Small to medium |
+| Diagnostics: write the EEPROM flag and reboot at the end of step 5 | production test software | Small |
 | Factory enrollment service, roster, HSM signing | factory tooling | Medium |
-| Line-controller step: start the enrollment window, push the bundle, run it, read the result | production test software | Small |
+| Line-controller step: open the enrollment window, give the unit the factory service address and certificate pin, start the script, read the result | production test software | Small |
 | Cloud: trust the CA chain, import the roster, check mutual TLS (`DEVID_MTLS`, cloud design §20.3) | PerleCLOUD | Medium |
 | Agent: use the certificate (section 5) | igos-cloud-proxy | Small |
 
