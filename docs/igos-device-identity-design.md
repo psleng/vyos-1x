@@ -469,7 +469,12 @@ A small service on the isolated factory network, next to the CA signing key
 5. **Rework:** a unit reflashed after enrollment gets a new TPM state and so a
    new EK. The reset and re-enrollment path, who authorizes it, and what the
    roster does with the old row.
-6. **Failure halfway:** the service, the network or the unit fails between
+6. **The EEPROM flag (section 9.2.1):** the diagnostics can write the "factory
+   boot requested" bit and the "identity provisioned" marker (the EEPROM is
+   512 bytes, 256 free), and igOS can read it early enough in the boot to
+   choose the factory target. Where the bits go in the layout, and whether the
+   later write from igOS (clearing the flag) is allowed.
+7. **Failure halfway:** the service, the network or the unit fails between
    steps 3 and 7; the unit must be re-enrollable and the service must not leave
    a half-issued certificate.
 
