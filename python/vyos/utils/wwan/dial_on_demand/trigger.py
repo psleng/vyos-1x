@@ -145,7 +145,7 @@ class NfqueueTrigger:
         logger.info('Dial trigger armed on %s (table inet %s, queue %d)',
                     self.interface, self.table, self.queue_num)
 
-    async def remove(self, drop=False):
+    async def remove(self):
         """Remove the trigger table, release held packets, unbind the queue.
 
         Held packets are accepted unless ``drop`` is True.  Safe to call when
@@ -159,7 +159,7 @@ class NfqueueTrigger:
             # Pull in anything the kernel queued before the table went away so
             # it gets an explicit verdict instead of being dropped on unbind.
             self._drain_socket()
-            self._release_all(accept=not drop)
+            self._release_all(accept=True)
             self._unbind()
             if was_installed:
                 logger.info('Dial trigger removed from %s', self.interface)
