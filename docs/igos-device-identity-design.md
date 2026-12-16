@@ -39,6 +39,41 @@ private key encrypted under a key that exists only inside that TPM. The
 that is root. Only the public key goes to the CA, in a certificate request.
 The cloud never holds a unit secret.
 
+### 2.1 How the blob is made
+
+The blob is made **by the TPM, on the unit, at provisioning time** (section 9,
+step 6). The CA, the factory service and the diagnostics never see it.
+
+1. **The parent.** The TPM holds a secret **seed** that never leaves it (on
+   these units the firmware TPM keeps it in `/var/lib/tee`, encrypted under
+   the chip's root secret, which is unique once the unit is HS-SE).
+   `tpm2_createprimary` derives a storage key from that seed. It is
+   deterministic: the same seed and the same template give the same parent
+   every time, so the parent is **not stored anywhere**; the TPM recreates it
+   on demand.
+2. **The key.** `tpm2_create` (or `openssl genpkey -provider tpm2`) asks the
+   TPM to generate a new key pair with its own random number generator
+   (`sensitivedataorigin`). The private key exists in plain form only inside
+   the TPM, for that moment.
+3. **The wrap.** Before the TPM hands the key out, it encrypts the private
+   part with a key derived from the parent and adds an integrity check. The
+   result is the **private blob** (128 bytes in the test), `devid.priv`. The
+   public part, `devid.pub`, is not secret.
+4. **The file.** `tpm2_encodeobject` (or `genpkey`) packs the public part, the
+   blob and the parent reference into one ASN.1 structure, the `TSS2 PRIVATE
+   KEY` PEM. This is `devid.tss2.pem`. It holds no usable private key.
+5. **Use.** When OpenSSL needs a signature, the provider sends the blob to
+   the TPM (`TPM2_Load`). Only a TPM that can recreate the same parent, so one
+   with the same seed, can unwrap it. The TPM signs and returns the
+   signature; the key never comes out.
+
+So the blob is "a key locked with something only this TPM can rebuild". If
+the seed is lost (the TPM state is erased or the storage is reflashed), the
+parent cannot be rebuilt and the blob is garbage: that is why identity
+survival depends on the TPM's stored state (section 8, item 4), and why a
+copy of the blob alone is useless on another unit but a copy of the blob plus
+the TPM's state, on a unit with the same root secret, is a clone (section 3).
+
 ## 3. What "does not leak" can and cannot mean
 
 ### 3.1 Threats and what holds
