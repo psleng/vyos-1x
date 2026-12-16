@@ -1,12 +1,15 @@
-# igOS GUI (flask-react-web) memory budget
+# igOS GUI backend (flask-react-web): memory, start-up time and gaps
 
-Status: **Draft (2026-12-16)** — the numbers below are measured; the plan is
-not started.
+Status: **Draft (2026-12-16)** — the numbers are measured; the plans are not
+started. Sections 1-6 are the memory budget, section 7 the start-up time and
+section 8 the missing features, still to be discussed.
 
-Scope: how much RAM the web GUI backend (`flask.service`, gunicorn with one
-gevent worker, from the `flask-react-dev` repository) uses, what the small
-igOS designs can give it, and how to close the gap. The React front end is
-static files served by nginx and is not part of this.
+Scope: the web GUI backend (`flask.service`, gunicorn with one gevent worker,
+from the `flask-react-dev` repository): how much RAM it uses and what the
+small igOS designs can give it, why it takes about 40 s to start, and what
+it does not do yet. The React front end is static files served by nginx and
+is not part of this. Related: `igos-feature-requests.md` F3 (web CLI) and F10
+(clock steps), `igos-gui-security-findings.md`.
 
 ---
 
@@ -19,7 +22,8 @@ From the hardware owner (2026-12-16):
 | RAM of the smallest design | 1 GB |
 | Used by the processor itself | about 100 MB |
 | **RAM available to igOS** | **about 900 MB** |
-| Memory the GUI (flask) can have | **100 MB** |
+| Memory the GUI (`flask.service`: gunicorn master and worker) can have | **100 MB** |
+| `ttyd` web shells | Not counted in the 100 MB |
 | Is the GUI required? | Yes, always |
 
 The 1.8 GB test unit (10.10.50.165) has twice the RAM, so it hides problems
@@ -151,21 +155,62 @@ ls /proc/<worker pid>/task | wc -l
 Repeat with `MALLOC_ARENA_MAX=2` (`systemctl edit flask`) and compare. Do the
 page walk as an administrator so every model is built.
 
-## 7. Open questions
+## 7. Start-up time
+
+**Today.** After `systemctl start flask` on 10.10.50.165 (2026-12-15), HTTP
+answers 503 at 15 s and 30 s and 200 by 40-45 s; the worker is CPU-bound
+(60-95 % of a core) while it starts. nginx serves the "starting" 503 until
+`wsgi.py` removes `/run/flask/starting`, which happens after `create_app()`
+returns. The one-shot fetch jobs (about 30 s of VyOS API calls, see the
+comment in `app/__init__.py`) already run in the background after that. An
+`import wsgi` outside gunicorn took 61 s on the same unit; on a development
+PC `import app` takes about 1 s, so the unit's slow cores matter most.
+
+**Where the time probably goes (not yet measured on the unit):**
+
+- loading and unmarshalling about 400 modules (`.pyc` files);
+- creating the 536 pydantic model classes, even though their schemas are
+  deferred (a stack dump of a slow start was inside pydantic class
+  creation);
+- SQLAlchemy model declarations (56 files);
+- `create_app()`: blueprints, scheduler, the database, `celery_init_app`.
+
+Fewer modules and models loaded at start would also lower the memory, so
+this and section 4 share the same work (option 6).
+
+**To measure:** `python -X importtime` of `import wsgi` on the unit, the time
+between `Started` in the journal and `/run/flask/starting` disappearing, and
+the time from there to the first 200.
+
+## 8. Missing features
+
+To be discussed with the owner. Known so far:
+
+- Web CLI in the GUI at the user's level: `igos-feature-requests.md` F3
+  (page built; ttyd and security pieces missing).
+
+Add the rest here, each with who needs it, what exists today and the gap, in
+the form used by `igos-feature-requests.md`; promote a large one to its own
+design document and leave a pointer here.
+
+## 9. Open questions
 
 - What is the real PSS cost of the master and the worker?
 - Does the small design have swap or zram, and may a compressed swap be
   added?
-- Is 100 MB for the worker only, or for the whole service including the
-  master and the `ttyd` web shells?
 - Which GUI pages are used on the small designs? The models of pages that are
   never opened are never built, so a smaller product feature set may fit.
-- Does the budget include the browser-facing nginx (a few MB)?
+- Where does the start-up time go on the unit, and what is the target?
+- Which features are missing (section 8)?
 
 ---
 
 ## Revision notes
 
-- 2026-12-16: Document created. Budget from the hardware owner; footprint
-  measured on 10.10.50.165 (2026-12-15) and on a development PC. Corrects the
-  620 MB start-up figure in `igos-feature-requests.md`.
+- 2026-12-16: Document created as the GUI memory budget. Budget from the
+  hardware owner; footprint measured on 10.10.50.165 (2026-12-15) and on a
+  development PC. Corrects the 620 MB start-up figure in
+  `igos-feature-requests.md`.
+- 2026-12-16: Renamed `igos-gui-memory-design.md` to `igos-gui-design.md` and
+  widened to start-up time and missing features. The 100 MB budget excludes
+  `ttyd`.

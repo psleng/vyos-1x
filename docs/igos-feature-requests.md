@@ -707,7 +707,7 @@ memory of the GUI (flask-react-web). Found 2026-12-15 on 10.10.50.165.
 - Not done: a memory limit for `flask.service`. The worker steadies at about
   154 MB (about 185 MB with the gunicorn master) and the smallest designs
   can give the GUI 100 MB, so the limit is part of the plan in
-  `igos-gui-memory-design.md`. The "stop-sigterm timed out" message is by design in
+  `igos-gui-design.md`. The "stop-sigterm timed out" message is by design in
   `builds/FILES/DEBIAN/flask.service` (`TimeoutStopSec=2s`), not a defect.
 
 ### 11.4 Tests
