@@ -311,10 +311,11 @@ tpm2-abrmd, Python 3.12.
 ```
  1  eMMC preprogrammed (signed boot chain, igOS image)   no TPM state, no identity
  2  JTAG: convert to HS-SE (eFuses)                      the chip's root secret is now unique
- 3  first power-up on the line                           OP-TEE creates its secure storage under that secret
+ 3  first power-up on the line                           whichever Linux boots first; if it runs the TPM driver
+                                                         and tee-supplicant, OP-TEE creates its storage here
  4  EEPROM provisioned (serial number)
- 5  diagnostics installed over the network and run
- 6  identity provisioning (new, section 9.3)             key in the TPM, certificate from the factory CA
+ 5  diagnostics installed over the network and run       no TPM support in this environment
+ 6  identity provisioning (new, sections 9.2-9.3)        in igOS (inside it, or a factory-mode boot), not in the diagnostics
  7  verify, remove the provisioning bundle, ship
 ```
 
@@ -325,7 +326,7 @@ Why this order:
 - **The eMMC image must contain no TPM state and no identity files.** The
   TPM's seeds and key blobs are created on first use. A preprogrammed image
   that already held them would give every unit the same ones.
-- **The unit must not run igOS before fusing,** or the TPM's storage is
+- **The unit must not run a TPM-capable Linux before fusing,** or the TPM's storage is
   created under the shared default secret. Step 6 therefore erases the TEE
   storage (`/var/lib/tee`) and restarts the TPM before it creates anything,
   which is safe because no identity exists yet. Section 9.6 tests what the
@@ -335,19 +336,34 @@ Why this order:
 
 ### 9.2 Where the TPM code runs
 
-The diagnostics have no TPM code, and they need none. The TPM stack is
-already in the production image on the eMMC: the OP-TEE firmware TPM, the
-`tee-supplicant`, `tpm2-abrmd`, `tpm2-tools` and `tpm2-openssl` (to be
-confirmed on a unit, section 9.6). So the identity step is a short script that
-runs **on the unit's igOS userland**, started by the same line controller
-that installs the diagnostics:
+The diagnostics environment has no TPM support (stated 2026-12-16), so the
+identity step cannot simply be added to it. What the step needs, in whatever
+Linux runs it:
 
-| Option | What it is | Verdict |
+| # | Needed | In igOS today |
 |---|---|---|
-| **A. Script on the igOS userland, pushed by the line controller (recommended)** | Delivered with the diagnostics over the factory network and removed afterwards. Uses the tools already in the image. | No change to the diagnostics, no extra boot, nothing in the customer image |
-| B. Provisioning mode in the shipped image | A service that enrolls by itself when the EEPROM says "not provisioned" and a factory service answers | Ships factory code to customers; needs a guard against re-enrollment |
-| C. Add the TPM stack to the diagnostics | Build `tee-supplicant`, the TPM interface and `tpm2-tools` into the diagnostics environment | Duplicates what the image has; only if the diagnostics run outside igOS |
-| D. Enroll at first customer use (PIN claim) | The unit enrolls after the customer registers it with the PIN | No factory step, but the CA cannot know the key came from a genuine fused unit: anyone with a PIN and a software TPM can enroll. Fallback only |
+| 1 | Boot firmware with OP-TEE and the firmware TPM (fTPM) | Built by the BSP build (`ti-bdebstrap/scripts/build_bsp.sh`: `optee_ftpm`, `ms-tpm-20-ref`). Part of the signed boot chain, so every fused unit has it, whatever Linux boots. Whether the fTPM is embedded in OP-TEE or loaded as a file from the root file system is to be checked |
+| 2 | Linux kernel with the OP-TEE driver and the TPM driver, and the device-tree node `microsoft,ftpm` | Yes: `CONFIG_TCG_FTPM_TEE=m`, node in the igOS device tree |
+| 3 | `tee-supplicant` running: OP-TEE's storage daemon | Yes, in the image (confirm it is started in the early boot) |
+| 4 | `tpm2-tools`, `tpm2-openssl`, `openssl`, and for the Python path `tpm2-abrmd` | `tpm2-openssl` is in the image package list; the rest is to be confirmed |
+| 5 | **A persistent `/var/lib/tee` on the eMMC, the same one igOS uses** | Yes in igOS |
+
+Item 5 is the one that is easy to get wrong. OP-TEE keeps the TPM's seeds,
+persistent keys and NV data as encrypted files that `tee-supplicant` writes
+into `/var/lib/tee` of the file system it runs on. If the identity is created
+in an environment that runs from RAM, or whose `/var/lib/tee` is not the
+eMMC directory igOS reads at the next boot, the key disappears at the next
+reboot or is not the key igOS sees.
+
+So there are three ways to get the step done, depending on how the
+diagnostics are installed and run:
+
+| Option | What it is | When it fits | Verdict |
+|---|---|---|---|
+| **A. Diagnostics run inside igOS** (copied onto the eMMC root file system and started there) | The identity script is pushed beside them and runs on the igOS userland | Items 1-5 already exist | Only the script is new |
+| **B. A "factory mode" boot of the igOS image on the eMMC** (recommended if the diagnostics are a separate environment) | After the diagnostics, the unit is told to reboot into a minimal igOS factory target: network, `tee-supplicant`, `tpm2-abrmd`, SSH, nothing else (no configuration commit, so much shorter than a normal boot). The line controller runs the script there, then the unit reboots to normal | The diagnostics are RAM-based or on their own partition, and the igOS image stays on the eMMC | One extra reboot; a small factory target in igOS; a flag set by the diagnostics (for example in the EEPROM or the U-Boot environment). No TPM code in the diagnostics |
+| C. Add items 2-5 to the diagnostics environment | Kernel modules, `tee-supplicant`, the TPM tools and the provider; bind the eMMC's `/var/lib/tee` into place | The diagnostics must stay a different OS and a reboot per unit is too slow | Duplicates what igOS already has; the diagnostics then carry a second copy of the TPM stack to keep in step |
+| D. Enroll at first customer use (PIN claim) | The unit enrolls after the customer registers it | No factory step | The CA cannot know the key came from a genuine fused unit: anyone with a PIN and a software TPM can enroll. Fallback only |
 
 ### 9.3 The step, in order
 
