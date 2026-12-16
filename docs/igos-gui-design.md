@@ -172,13 +172,35 @@ after power-on):
 | 1:19 - 2:42 | the commit runs about 25 conf-mode scripts, 1-5 s each (83 s) |
 | 2:23 | the `service_https` script starts nginx; `flask.service` starts with it |
 | 2:42 | the commit ends |
-| about 3:05 | the worker has finished `create_app()` and the GUI answers |
+| about 3:05 | the worker has finished `create_app()` and the GUI answers (an **estimate**: Flask start plus the 40-45 s measured later on a warm system; the 2026-12-16 measurements below are higher) |
 
 On another boot (the one with the failed container commit) the console shows
 NICs settled at 67 s, the configuration mounted at 90 s and the commit
 finished at 217 s, so the GUI came later still. The first 77 s before the
 commit (kernel, NIC wait, mounting the configuration) is outside this
 document.
+
+#### 7.1.1 Measured 2026-12-16 (image 999.202612160307, build with the clock fixes)
+
+Same unit. Times are seconds after the kernel starts, from the journal; the
+GUI time of the second boot is from polling `https://<unit>/` from another
+machine.
+
+| Event | First boot of the image | Second boot |
+|---|---|---|
+| configuration mounted | 105 s | 90 s |
+| `vyos-configd` `init` (commit starts) | 128 s | not captured |
+| nginx and `flask.service` start | 202 s | 173 s |
+| last commit script | 203.5 s | 174.6 s |
+| nginx answers with the "starting" page (503) | not captured | about 176 s |
+| **GUI answers (HTTP 200)** | **about 345-355 s** (the starting marker was gone between 2:17 and 2:32 after Flask started) | **about 258 s** (286 s after the reboot command, which includes about 28 s of shutdown and firmware) |
+| Flask start to ready | about 150 s | about 85 s |
+
+So the first boot of an image takes about **5 min 50 s** to a usable GUI and
+the second about **4 min 20 s**. Even the second boot is longer than the 40-45 s
+a warm `systemctl start flask` takes, because Flask starts at the end of the
+commit and then shares two cores with the rest of the boot (the HTTP API, the
+cloud agent, the cellular manager).
 
 ### 7.2 What starts Flask
 
@@ -203,7 +225,18 @@ calls) already run in the background after that. An `import wsgi` outside
 gunicorn took 61 s on the same unit; on a development PC `import app` takes
 about 1 s, so the unit's slow cores matter most.
 
-Probably the time goes to (not measured on the unit):
+**The first boot compiles bytecode.** The image contains no compiled
+bytecode for the Flask application (one `.pyc` file under `app/`) or for the
+igOS Python library: `vyos-1x/debian/rules` deletes every `__pycache__`
+directory before installing, and nothing regenerates them. On the first boot
+of the 2026-12-16 image Python wrote **374** `.pyc` files for Flask and
+**149** for the igOS library (compiled when the commit scripts and Flask first
+imported them), into the persistent overlay. On the second boot it wrote
+none. This accounts for about 65 s of Flask start (150 s against 85 s) and
+about 29 s of the commit (the last script at 203.5 s against 174.6 s). It
+repeats on the first boot after every install or upgrade.
+
+After that, the time goes to (not measured in detail on the unit):
 
 - loading and unmarshalling about 400 modules (`.pyc` files);
 - creating the 536 pydantic model classes, even though their schemas are
@@ -216,10 +249,10 @@ Probably the time goes to (not measured on the unit):
 
 | # | Option | Saves | Evidence | Risk |
 |---|---|---|---|---|
-| S1 | Start Flask early, in parallel with the commit: drop `After=` and `WantedBy=nginx.service`, listen only on 127.0.0.1 as today, and let nginx (still started by the commit) put the GUI in front of it | up to the 40-45 s | reasoned from the timeline; not tried | Medium: the fetch jobs run before the API is ready and must retry (the retry jobs exist); Flask and the commit then share two cores |
+| S1 | Start Flask early, in parallel with the commit: drop `After=` and `WantedBy=nginx.service`, listen only on 127.0.0.1 as today, and let nginx (still started by the commit) put the GUI in front of it | most of the 85 s that Flask takes after nginx starts (second boot), less if it then slows the commit | the timeline above; not tried | Medium: the fetch jobs run before the API is ready and must retry (the retry jobs exist); Flask and the commit then share two cores |
 | S2 | Remove `PartOf=nginx.service` so an HTTPS change does not restart Flask | the 40-45 s outage on every nginx restart | reasoned | Low; check that nothing relies on the restart |
 | S3 | Load fewer modules and models at start (memory option 6) | part of the 40-45 s, and RAM | not measured | High: many modules |
-| S4 | Hash-based `.pyc` files built with the package, so nothing is recompiled | unknown; the installed `.pyc` files may be rejected today because the `.py` times are normalised | not measured | Low |
+| S4 | Compile the bytecode at build time (`python3 -m compileall --invalidation-mode checked-hash`, a hook after the packages are installed, for `/opt/flask/flask` and the igOS Python library), so the first boot compiles nothing | about 90 s on the first boot (65 s Flask, 29 s commit); nothing on later boots | **measured 2026-12-16**: first boot wrote 374 + 149 `.pyc` files and ran 90 s slower than the second | Low. Hash-based files do not depend on file times, which the image build normalises; the `.pyc` files add a few MB to the image |
 | S5 | A shorter commit: fewer or faster conf-mode scripts | part of the 83 s | not measured | Outside the GUI |
 
 ### 7.5 To measure on a unit
