@@ -22,6 +22,8 @@ leave a pointer here.
 | F6 | Sign the ISO image catalog, and check the version `add system image latest` actually installs | Updates / security | vyos-1x, ISO catalog publishing | Proposed |
 | F7 | Re-issue the firmware root CRL on a schedule (live CRL expires 2027-01-06 15:33 UTC) | Updates / operations | firmware signing key repository, publishing | **Due before 2027-01-06** |
 | F8 | Size `/tmp` and `/var/tmp` by RAM, keep large temporary data off RAM, and protect the cellular stack under memory pressure | System / reliability | vyos-build, vyos-1x | Proposed |
+| F9 | Clean up the Splunk output (`service monitoring telegraf splunk`): token handling, TLS CA, error text, smoketest | Monitoring | vyos-1x | Proposed — low priority until a Splunk customer needs it |
+| F10 | GUI scheduler survives clock steps: a forward step must not freeze Flask, a backward step must not stall its jobs | GUI / reliability | flask-react-dev | Implemented in flask-jf (`fddefedd`); to be tested on a unit |
 
 ---
 
@@ -568,6 +570,168 @@ Freeing `/var/tmp` recovered the unit.
 
 ---
 
+## 10. F9 — Splunk output clean-up
+
+**Request.** Make the Splunk metrics output safe and tested enough to offer
+to a customer who runs Splunk. Review of 2026-12-11; nothing here has been
+run against a Splunk server.
+
+### 10.1 What exists today
+
+This is unchanged upstream VyOS code, with no igOS-specific parts.
+
+- `service monitoring telegraf splunk url <url> authentication token
+  <token> [authentication insecure]` (`interface-definitions/
+  service_monitoring_telegraf.xml.in`, `vrf` supported).
+- `src/conf_mode/service_monitoring_telegraf.py` requires `url` and `token`.
+- `data/templates/telegraf/telegraf.j2` renders an `[[outputs.http]]`
+  section posting Splunk HTTP Event Collector (HEC) metrics
+  (`data_format = "splunkmetric"`, `splunkmetric_hec_routing = true`).
+- `data/templates/telegraf/syslog_telegraf.j2` widens the syslog feed to
+  `*.info` when Splunk (or Loki) is configured.
+- Logs can also reach Splunk through `system syslog remote` (RFC 5424, TCP,
+  `tls` block).
+
+### 10.2 Gap
+
+- **No test.** `smoketest/scripts/cli/test_service_monitoring_telegraf.py`
+  covers InfluxDB and Loki, not Splunk.
+- **Token written into the config file.** The template inlines
+  `Authorization = "Splunk <token>"`. The InfluxDB output avoids this
+  (`token = "$INFLUX_TOKEN"`, from the environment).
+- **TLS has only an off switch.** `insecure` skips verification entirely;
+  there is no CA file, certificate pinning or client certificate.
+- **Wrong error text.** The check says "Authentication "organization and
+  token" are mandatory!", copied from InfluxDB; Splunk has no organization.
+- **Token reused as the channel ID.** `X-Splunk-Request-Channel` is set to
+  the token; HEC expects a unique GUID per sender.
+- **No routing options.** No CLI setting for index, source or sourcetype.
+- **Metrics only.** No logs or alerts go through HEC (logs need the syslog
+  route), and no igOS-specific metrics (cellular, GPS) are sent.
+- **Post-quantum not covered.** Telegraf is a Go program, so
+  `system openssl tls-groups` does not apply to it. Add it to the exposures
+  table in [igos-post-quantum-design.md](igos-post-quantum-design.md) once
+  the Go version in the image is checked (Go 1.24+ offers `X25519MLKEM768`
+  by default).
+
+### 10.3 Proposed approach
+
+1. Smoketest `test_04_splunk`: set `url` and `token`, commit, check the
+   rendered `outputs.http` section and the headers; missing `url` or
+   `token` refused.
+2. Pass the token through the environment as InfluxDB does, so it is not in
+   `telegraf.conf`.
+3. Fix the error text; generate a per-unit GUID for the channel header.
+4. Add `authentication ca-certificate <pki name>` (and optionally a client
+   certificate) mapped to `tls_ca` / `tls_cert` / `tls_key`; keep
+   `insecure`, and warn when it is set.
+5. Optional `index`, `source` and `sourcetype` leaves.
+6. Optional, if a customer asks: a HEC log/alert output on the alerting
+   dispatcher ([igos-alerting-design.md](igos-alerting-design.md)), instead
+   of relying on remote syslog.
+
+### 10.4 Tests
+
+- Smoketest above, plus a CA-certificate case checking `tls_ca` in the
+  rendered config.
+- Commit refused without `url` or `token`; the message names the Splunk
+  fields.
+- Against a Splunk (or HEC mock) endpoint: metrics arrive in the chosen
+  index; a bad token is refused; a wrong CA is refused.
+- `grep` of `/run/telegraf/telegraf.conf` finds no token.
+
+### 10.5 Open questions
+
+- Is there a Splunk customer, and do they want metrics, logs or alerts?
+- Does the Telegraf in the image ship the `splunkmetric` serializer and
+  which Go version built it?
+- Whether syslog over TLS is enough and the HEC work can be dropped.
+
+---
+
+## 11. F10 — GUI scheduler survives clock steps
+
+**Request.** A step of the system clock must not freeze or exhaust the
+memory of the GUI (flask-react-web). Found 2026-12-15 on 10.10.50.165.
+
+### 11.1 What exists today
+
+- `flask/app/scheduler/__init__.py` registers every background job with
+  `trigger="interval"` (`schedule_jobs`), with `coalesce=True`,
+  `max_instances=1` and a short `misfire_grace_time`. The intervals come from
+  `flask/app/config/scheduler_constants.py` and include 5 s
+  (`refresh_cloud_sessions`) and 10 s (`fetch_os_config`).
+- APScheduler 3.11.0 with Flask-APScheduler 1.13.1; gunicorn runs the app
+  with the gevent worker, so the scheduler thread is a greenlet.
+- A unit starts Flask before NTP has synchronised, with the clock at the
+  saved time or the image build time (`docs/igos-clock-design.md`). The first
+  NTP, GNSS, cellular or HTTPS time then steps the clock forward.
+
+### 11.2 Gap
+
+- **Forward step.** `Job._get_run_times` walks every missed run, one per
+  interval, building a list before `coalesce` collapses it. Reproduced by
+  starting Flask with the clock at 1982 and stepping to the real time: the
+  worker grew about 64 MB every 15 s at 55-75 % CPU and stopped answering
+  HTTP. A stack dump (`SIGSEGV` with `PYTHONFAULTHANDLER=1`) was in
+  `apscheduler/triggers/interval.py:get_next_fire_time`, called from
+  `_get_run_times`. The loop is CPU-bound, so under gevent it blocks the
+  whole worker.
+- **Size of the risk (estimates from the measured rate, not tests).** A step
+  of hours is harmless. About a month freezes the GUI for tens of seconds,
+  three months for about a minute and a few hundred MB, and a year for
+  minutes and about 1 GB, which can exhaust this unit's 1.8 GB. It happens
+  after a long power-off with a dead RTC (the supercap lasts about a day) and
+  on a first boot of an image built months earlier.
+- **Backward step (not tested).** Jobs are scheduled for the old future time,
+  so they probably stop until the clock catches up. With the clock stepped
+  back 90 days on a running Flask, the worker's memory and CPU stayed flat,
+  consistent with jobs not running.
+- Not caused by the clock design itself: a modem time of 1980 (fixed in
+  vyos-1x, `wwan: ignore implausible modem network time`) was only the
+  trigger that exposed it.
+
+### 11.3 Approach (implemented in flask-react-dev, branch flask-jf, `fddefedd`)
+
+- `flask/app/scheduler/clock_step.py` has `ClockStepSafeIntervalTrigger`, an
+  `IntervalTrigger` that, when the previous fire time is more than two
+  intervals behind `now`, jumps to the latest boundary at or before `now`.
+  `coalesce` ran the missed runs once anyway, so nothing is lost. Every
+  interval job uses it: `schedule_jobs` and the four reschedules in
+  `socket_manager.py`.
+- `ClockStepWatchdog` runs in its own thread (a job of the scheduler would be
+  stalled by the same step), every 2 s. When wall-clock time and
+  `time.monotonic()` differ by 2 s or more it logs the step, moves every
+  job's `next_run_time` back by a backward step, and wakes the scheduler. A
+  forward step needs no job moved, since the trigger handles it.
+- Not done: a memory limit for `flask.service`. The worker steadies at about
+  154 MB (about 185 MB with the gunicorn master) and the smallest designs
+  can give the GUI 100 MB, so the limit is part of the plan in
+  `igos-gui-design.md`. The "stop-sigterm timed out" message is by design in
+  `builds/FILES/DEBIAN/flask.service` (`TimeoutStopSec=2s`), not a defect.
+
+### 11.4 Tests
+
+- `flask/app/test/test_clock_step.py` (pytest): the trigger returns a time
+  just after `now` for a previous fire time a year behind, and APScheduler's
+  `_get_run_times` returns one run in well under a second; the watchdog moves
+  jobs back for a backward step, only wakes the scheduler for a forward step,
+  skips paused jobs, and ignores small slews. Run against APScheduler 3.11.0,
+  and they fail with the plain `IntervalTrigger`.
+- Still to do, on a unit: start Flask with the clock set to the build date
+  (and to 1982), step it forward by days, weeks and months, and confirm HTTP
+  stays up and memory stays flat; then step it back and confirm jobs still
+  run (`/var/log/flask-react-web` shows `[job] executed`).
+
+### 11.5 Open questions
+
+- Whether to also delay the first scheduled run until the clock is trusted
+  (`vyos-clock.py status`).
+- Whether other flask-react-dev code keeps its own timers or timestamps that
+  a clock step breaks (web sessions, idle timeouts, cloud session refresh).
+
+---
+
 ## Revision notes
 
 - 2026-11-18: Document created; F1 (OpenVPN certificate-to-user binding)
@@ -584,3 +748,8 @@ Freeing `/var/tmp` recovered the unit.
 - 2026-12-10: F8 (memory-safe temporary filesystems) added, after a large
   `podman load` filled the RAM-backed `/var/tmp` on 10.10.50.165, starved the
   unit and crashed ModemManager.
+- 2026-12-11: F9 (Splunk output clean-up) added, from a review of the
+  existing `service monitoring telegraf splunk` support.
+- 2026-12-15: F10 (GUI scheduler survives clock steps) added, after a forward clock
+  step froze Flask on 10.10.50.165. Implemented the same day in flask-jf
+  (`fddefedd`); on-unit test pending.

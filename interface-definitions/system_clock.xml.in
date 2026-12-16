@@ -9,12 +9,12 @@
         <children>
           <node name="fallback">
             <properties>
-              <help>Time sources used while NTP is unavailable (GNSS, cellular network, HTTPS)</help>
+              <help>Time source used while NTP is unavailable (HTTPS; the cellular network time is set by interfaces wwan network-time)</help>
             </properties>
             <children>
               <leafNode name="disable">
                 <properties>
-                  <help>Do not take the time from GNSS, the cellular network or HTTPS servers</help>
+                  <help>Do not take the time from HTTPS servers</help>
                   <valueless/>
                 </properties>
               </leafNode>

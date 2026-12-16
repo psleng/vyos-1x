@@ -14,6 +14,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+import json
 import os
 import re
 import unittest
@@ -29,6 +30,7 @@ from gzip import GzipFile
 from subprocess import Popen
 from subprocess import PIPE
 
+from vyos import userlevel
 from vyos.configsession import ConfigSessionError
 from vyos.configquery import ConfigTreeQuery
 from vyos.utils.auth import DEFAULT_PASSWORD
@@ -549,6 +551,60 @@ class TestSystemLogin(VyOSUnitTestSHIM.TestCase):
 
         # Remove rendered tac_plus daemon configuration
         shutil.rmtree(tac_plus_config)
+
+    def test_system_login_remote_operator_groups(self):
+        # RADIUS and TACACS+ users below the administrator level log in as
+        # shared accounts (radius_user, tacacsN); vyos-op-run finds their
+        # operator groups under these names
+        group = 'smoketest-remote'
+        operators_file = '/etc/vyos/operators.json'
+
+        def operators():
+            return json.loads(read_file(operators_file))
+
+        self.addCleanup(lambda: (self.cli_delete(base_path + ['operator-group', group]),
+                                 self.cli_commit()))
+        self.cli_set(base_path + ['operator-group', group, 'command-policy', 'allow', 'show version'])
+
+        # nothing configured: the factory groups
+        self.cli_set(base_path + ['radius', 'server', '192.0.2.5', 'key', 'secret'])
+        self.cli_commit()
+        self.assertEqual(operators()['users']['radius_user'], ['default'])
+
+        self.cli_set(base_path + ['radius', 'operator', 'group', group])
+        self.cli_commit()
+        self.assertEqual(operators()['users']['radius_user'], [group])
+        # by uid too: a remote session reports the login name for the account's uid
+        radius_uid = str(userlevel.local_uid('radius_user'))
+        self.assertEqual(operators()['uids'][radius_uid], [group])
+
+        self.cli_delete(base_path + ['radius'])
+        self.cli_set(base_path + ['tacacs', 'server', '192.0.2.6', 'key', 'secret'])
+        self.cli_commit()
+        users = operators()['users']
+        self.assertNotIn('radius_user', users)
+        # nothing configured: 14 is operator+, every other level (0 too) an operator
+        self.assertEqual(users['tacacs14'], ['super-operator'])
+        for level in (0, 1, 7, 13):
+            self.assertEqual(users[f'tacacs{level}'], ['default'], level)
+        # 15 is the administrator: never mapped
+        self.assertNotIn('tacacs15', users)
+
+        # a configured level replaces only its own default
+        self.cli_set(base_path + ['tacacs', 'operator', 'privilege-level', '5', 'group', group])
+        self.cli_commit()
+        users = operators()['users']
+        self.assertEqual(users['tacacs5'], [group])
+        self.assertEqual(users['tacacs6'], ['default'])
+        self.assertEqual(users['tacacs14'], ['super-operator'])
+
+        # level 15 cannot be mapped, groups must exist
+        with self.assertRaises(ConfigSessionError):
+            self.cli_set(base_path + ['tacacs', 'operator', 'privilege-level', '15', 'group', group])
+        self.cli_set(base_path + ['tacacs', 'operator', 'privilege-level', '6', 'group', 'missing'])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+        self.cli_discard()
 
     def test_delete_current_user(self):
         current_user = get_current_user()

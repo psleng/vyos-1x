@@ -1,7 +1,9 @@
 # igOS PerleCLOUD Connectivity — Design Sketch
 
 Status: design draft (no implementation yet). Two approaches: Option 1 patches
-what exists (§18); Option 2 is the full solution (§2–§16, §19).
+what exists (§18); Option 2 is the full solution (§2–§16, §19). They can run
+together on one firmware, each device moving to Option 2 features as the cloud
+announces them (§20).
 Scope: define how an igOS unit configured for PerleCLOUD **calls out to the
 cloud, establishes a session, stays connected while work is pending, and
 recovers from failures** — and make the configuration, status, and failure
@@ -18,7 +20,8 @@ Whether it can adopt the asks in §10 is an open decision (§13).
 
 Also covered: how information moves today (§0.6), device-originated alerts
 (§15), remote access to the router and connected devices (§16), and a
-hand-off checklist for the cloud and GUI teams (§17).
+hand-off checklist for the cloud and GUI teams (§17), and how today's cloud and
+the new one coexist during migration (§20).
 
 ---
 
@@ -42,6 +45,9 @@ This document offers two approaches. Both start from the same findings (§0,
 | PerleCLOUD effort | **Small** (a few optional fields; status display) | **Large** (relay, browser clients, store-and-forward) |
 | Device effort | Small–medium | Medium–large |
 
+**The two can run together on one firmware**, each device moving to Option 2
+features when the cloud announces them (§20).
+
 **Option 1 is not wasted work for Option 2.** Its fixes, truthful status,
 `egress` control, capability reporting, unknown-command handling and role
 passing are all needed by Option 2 (§18.4).
@@ -58,6 +64,7 @@ Section map:
 | §16 Remote access | — (HTTP-only LAN access via GUI tunnel, §18.3) | ✔ |
 | §17 Hand-off | Option 1 rows (§18.6) | ✔ |
 | §19 Wire protocol details | — | ✔ |
+| §20 Coexistence and migration | ✔ (gates) | ✔ |
 
 ---
 
@@ -325,6 +332,8 @@ Notes:
 The cloud agent may reach PerleCLOUD over **any** interface. How it behaves is
 decided by the **class of the link the cloud traffic egresses on**, not by an
 operator-selected mode:
+(subject to the gates in §20: the duty cycle starts only when the cloud
+supports it)
 
 | Egress link | Behavior |
 | --- | --- |
@@ -630,7 +639,10 @@ service cloud
 ```
 
 There is intentionally **no** `connection-mode` knob: behavior follows the
-egress link class.
+egress link class, except that the metered duty cycle runs only when the cloud
+announces store-and-forward and short polls, or `check-in-interval` is set
+(§20.4). `service cloud protocol-version <1|2>` is a manual override of the
+cloud's announcement (§20.2).
 
 **Keeping cloud traffic off a link (`egress`).** Before every cloud connection
 — command channel, registration, GUI tunnel (`proxyUri`), remote-access relay
@@ -674,7 +686,8 @@ Options available today, without code (operator-configured):
     interfaces exist, timer sanity (`linger-timeout < max-connected-time`);
   - **`verify()` enforces the product constraint**: with `service cloud
     enable`, every `wwanN` that is metered (default rule or `link-class`) must
-    have `connection-mode dial-on-demand`, else `ConfigError`. Because
+    have `connection-mode dial-on-demand`, else `ConfigError` when
+    `check-in-interval` is configured (a warning otherwise, §20.4). Because
     `interfaces wwan` and `service cloud` can change in one commit, the same
     check is needed from the wwan side — add `service cloud` to the wwan
     conf-mode dependency (`data/config-mode-dependencies/`), or check from
@@ -751,7 +764,23 @@ Proposal:
 
 ### 11.1 Device identity toward the cloud
 
-- **Target**: DevID mTLS per TPM-PKI §3.11; `deviceSecretUID` retired.
+- **Target**: DevID mTLS per TPM-PKI §3.11; `deviceSecretUID` retired. The
+  enrollment recipe, the CA and the open problems are in
+  `igos-device-identity-design.md`. In short (proposal, 2026-12-16):
+  - Perle runs its own CA (an offline root and an issuing CA). Every unit gets
+    a `clientAuth` certificate with its serial number, signed by it. The cloud
+    trusts the CA and a serial in its roster.
+  - The private key is created inside the unit's TPM and never leaves it
+    (a wrapped blob only that TPM can use). The CA sees only the public key.
+  - Units are fused to HS-SE (the TPM's root secret becomes unique to the
+    unit) and only then enrolled, on the production line: after the
+    diagnostics, the unit reboots into a short factory mode of the igOS image,
+    creates the key, and gets the certificate from a factory enrollment
+    service on the isolated factory network. The service proves the key is in
+    the TPM whose endorsement key was recorded, and enrolls a serial only
+    while the line controller has opened a window for it.
+  - The cloud accepts the certificate beside the bearer token (§20.3,
+    `DEVID_MTLS`); a unit keeps the token until the cloud turns it off.
 - **Interim**: keep serial-based registration, but refuse to register with
   the shared `000-000000M00000` fallback in release builds (`UNPROVISIONED`,
   reason `invalid_serial`).
@@ -962,6 +991,17 @@ for this change.
 13. **Capability exchange** (§10.1) — fields and where they travel
     (registration, first poll, every poll); can PerleCLOUD store and honor
     them?
+14. **Cloud announcement** (§20.2) — can PerleCLOUD add the `cloud` block to
+    the registration response and the first poll reply? Is
+    `service cloud protocol-version` enough until it can?
+15. **Duty cycle gate** (§20.4) — start only on the cloud's announcement or an
+    explicit `check-in-interval`; is a warning, not an error, right for
+    `verify()` on existing `connect-on-demand` units?
+16. **Unknown `device` field** (§20.6) — does the current cloud ignore it?
+17. **Device certificates** (§11.1) — can PerleCLOUD validate a client
+    certificate against Perle's CA, keep the roster, and run certificate and
+    token side by side? Certificate lifetime (10 years proposed) against
+    renewal.
 
 ---
 
@@ -1440,6 +1480,10 @@ What each team needs from this document, and what is still open. Rows marked
 | **O1** Restore confirmation | §18.8 item 5 | Reproduce; router reports whether a confirmation is pending; cloud treats "nothing pending" after an unchanged load as success |
 | **O1** Reboot acknowledgement | §18.8 item 6 | Router answers before rebooting; cloud confirms by reconnect |
 | **O1** Base MAC from the router | §18.8 item 2 | Router reports it; cloud stops reading eth0 |
+| **O1** Cloud announcement (`cloud` block) | §20.2 | Proposed. Without it a unit can only follow the manual `protocol-version` override |
+| Device certificates (mutual TLS) | `igos-device-identity-design.md` §6, §9.4 | Proposed. Trust the Perle root and issuing CA; accept a client certificate (`clientAuth`) whose serial is in the roster; accept it beside the bearer token and announce `DEVID_MTLS` (§20.3) |
+| Roster import | `igos-device-identity-design.md` §9.4 | Proposed. The factory exports serial, endorsement-key hash and certificate serial to the cloud |
+| Duplicate and revoked certificates | `igos-device-identity-design.md` §6 | Proposed. Refuse a certificate presented from two places at once (a clone); block by serial or key; a CRL from the issuing CA as backstop |
 | `EXECUTE_VYOS_COMMAND` | §18.8 item 10 | Proposed; agent accepts both forms during the transition |
 
 ### 17.3 GUI (flask-react-dev) team
@@ -2072,6 +2116,165 @@ it.
 
 **Compatibility.** None needed: PerleCLOUD has not used the gateway yet (only
 the agent's built-in routes), so no cloud request ever carried a key.
+
+---
+
+## 20. Coexistence and migration (today's PerleCLOUD and the new one)
+
+Status: proposed. Option 1 and Option 2 are not alternatives for a fielded
+fleet: the same firmware has to work with today's PerleCLOUD unchanged and
+with a PerleCLOUD that has adopted Option 2 features, and each device must
+move over when the cloud is ready for it, with no flag day and a way back.
+
+### 20.1 Rules
+
+1. **The default is today's behaviour.** A unit whose cloud announces nothing
+   behaves as protocol version 1: persistent long-poll on every link, the GUI
+   tunnel (`PROXY_CONNECT`), the gateway, no new message type sent.
+2. **A feature is on only when three things agree:** the firmware has it (it
+   advertises the capability, §19.1), the cloud has it (it announces the
+   capability, §20.2) and the configuration allows it.
+3. **Nothing the cloud lacks can break what exists.** An unknown command gets
+   `UNSUPPORTED_COMMAND` and polling continues without backoff (§10.1); an
+   unknown field is ignored on both sides.
+4. **Each feature moves on its own** (section 20.3), so the cloud team can
+   adopt them in any order, per device.
+5. **Either side can be upgraded first.** Firmware first: the unit stays in
+   protocol 1 behaviour. Cloud first: it sees no `device` block and treats the
+   unit as version 1.
+6. **The way back is one announcement.** When the cloud stops announcing a
+   capability (or the unit loses a feature), the unit returns to the
+   protocol 1 behaviour at its next poll, with no restart.
+
+### 20.2 Cloud announcement (cloud to unit, new)
+
+§19.1 only carries capabilities from the unit to the cloud. The unit also
+needs to know what the cloud can do, instead of finding out from a `501` or a
+timeout. The cloud adds a `cloud` block to the `messageParams` of the
+`REGISTER_ROUTER_RESPONSE` and of the reply to the first `GET_NEXT_COMMAND`
+after each registration or reconnect:
+
+```json
+"cloud": {
+  "protocolVersion": 2,
+  "capabilities": ["STORE_AND_FORWARD", "SHORT_POLL", "DEVICE_EVENT",
+                   "TUNNEL_OPEN", "PROXY_CONNECT_ROLE"]
+}
+```
+
+- No `cloud` block means protocol version 1: no capabilities.
+- The unit keeps the last announcement in memory (and shows it in `show cloud
+  status`, section 20.5); it asks again after every reconnect, so a change is
+  seen at the next poll.
+- **Manual override**, for a cloud that cannot add the block yet, or for
+  trials: `service cloud protocol-version <1|2>` (default: use the
+  announcement). Version 2 means "treat the cloud as announcing the
+  capabilities of protocol 2". An operator who knows a device's cloud
+  account has the new features can migrate that unit alone, without any cloud
+  change.
+
+### 20.3 Gates, feature by feature
+
+| Feature | Unit has it | Cloud announces | Configuration | Otherwise |
+| --- | --- | --- | --- | --- |
+| Truthful status, `egress`, unknown-command reply, local API socket (§18.1-§18.3, §18.7) | always | not needed | `egress` defaults to allow | n/a: device-only, no cloud dependency |
+| Capability report (`device` block) | always | not needed (the cloud may ignore it; to confirm, §20.6) | none | n/a |
+| `role` in `PROXY_CONNECT` | always | `PROXY_CONNECT_ROLE` | none | absent role means administrator, as today |
+| Poll slowing on metered links (`nextPollDelay`) | always | the cloud sends the field | none | today's poll rate |
+| Alerts read by the cloud (§15.1) | always | the cloud calls the gateway | alerting configured | n/a |
+| Alert push (`DEVICE_EVENT`, §15.3) | `DEVICE_EVENT` | `DEVICE_EVENT` | cloud channel enabled | history read only (§15.1); the `501` reply stops pushing |
+| Stream tunnel for LAN devices (§16, phases 1a-1b) | `TUNNEL_OPEN` | `TUNNEL_OPEN` | `remote-access` enabled | the cloud never sends `TUNNEL_OPEN`; the feature is absent from the cloud's UI |
+| Router GUI and web CLI over the tunnel (§16.8 phase 2) | `TUNNEL_OPEN` | `TUNNEL_OPEN` | `remote-access` enabled | `PROXY_CONNECT` as today |
+| Device certificate (mutual TLS, `igos-device-identity-design.md`) | `DEVID_MTLS` | `DEVID_MTLS` | certificate provisioned | bearer token from the PIN registration, as today |
+| **Metered duty cycle (§5)** | `METERED_DUTY_CYCLE` | `STORE_AND_FORWARD` **and** `SHORT_POLL` | `check-in-interval` set, or the cloud announces both | persistent mode on every link (§6), as today |
+
+Why the last row matters: it is the only part of Option 2 that changes how an
+existing unit connects. Against a cloud with no store-and-forward, queued
+commands would be lost and the unit would show offline between check-ins
+(§10, last paragraph). It therefore never starts by itself while the cloud
+announces nothing.
+
+### 20.4 Changes to earlier sections
+
+- **§2 and §9 ("no `connection-mode` knob").** The class of the egress link
+  still decides whether a link is metered, but a metered link runs the duty
+  cycle only when the cloud announces `STORE_AND_FORWARD` and `SHORT_POLL`, or
+  the operator sets `service cloud metered check-in-interval`. Otherwise it
+  stays in persistent mode. No new mode knob is needed; the existing
+  `egress metered deny` and the cloud's `nextPollDelay` are the controls for
+  an old cloud.
+- **An explicit `check-in-interval` against a cloud that does not announce
+  store-and-forward** is accepted, with a commit warning: "the cloud does not
+  announce store-and-forward; this unit may show offline between check-ins".
+- **The dial-on-demand constraint in `verify()` (§9)** is a hard `ConfigError`
+  only when `check-in-interval` is configured. Otherwise it is a warning:
+  `verify()` runs at commit time and cannot know what the cloud will
+  announce, and existing units (the test unit has `connection-mode
+  "connect-on-demand"`) would otherwise fail to commit after an upgrade.
+  When the cloud later announces the duty cycle and a metered WWAN is not
+  dial-on-demand, the agent stays in persistent mode and reports `reason:
+  wwan-not-dial-on-demand`.
+- **Leaving the duty cycle.** The supervisor (§7) returns to persistent mode
+  when the announcement disappears or the link stops being metered, and
+  re-enters the duty cycle when both hold again.
+
+### 20.5 Status and operator view
+
+`show cloud status` (and the GUI widget) gain:
+
+| Field | Meaning |
+| --- | --- |
+| `cloud protocol` | `1 (compatibility)`, `2`, or `2 (manual: protocol-version)` |
+| `cloud capabilities` | what the cloud announced |
+| `features` | each feature in §20.3 as `on`, or `off: cloud`, `off: device`, `off: config` |
+
+A unit that is "waiting for the cloud" is therefore visible, and so is the
+reason a feature is not running.
+
+### 20.6 Version skew
+
+| Firmware | PerleCLOUD | Result |
+| --- | --- | --- |
+| today's | today's | as today |
+| new (Option 1 and Option 2 code) | today's | Option 1 benefits (status, `egress`, role when sent, local socket), nothing else; persistent mode; no new message types |
+| today's | new | the cloud sees no `device` block and treats the unit as version 1 |
+| new | new | features negotiated one by one (§20.3) |
+
+**To confirm with the PerleCLOUD team before the firmware ships:** the
+current cloud ignores an unknown `messageParams.device` field in
+`REGISTER_ROUTER_REQUEST` and `GET_NEXT_COMMAND` (§17.2 O1). If it rejects
+the field, ship the firmware with the `device` block off by default and turn
+it on with `service cloud protocol-version 2` on units whose cloud accepts
+it. (The fallback in §19.1, a separate `DEVICE_INFO` message after the cloud
+advertises support, needs an announcement the cloud cannot yet make, so the
+manual switch is the practical fallback.)
+
+### 20.7 Tests
+
+- **Compatibility:** run the agent against a stub that speaks only today's
+  wire format (recorded fixtures of `REGISTER_ROUTER`, `GET_NEXT_COMMAND`,
+  `EMPTY_COMMAND`, `PROXY_CONNECT`, gateway calls). It must send no new
+  message type, keep persistent mode on a link marked metered, and show
+  `cloud protocol 1 (compatibility)`.
+- **Unknown field:** against PerleCLOUD staging, the `device` block is
+  ignored (the §20.6 confirmation).
+- **Feature flip at runtime:** the stub starts announcing, then stops
+  announcing, `STORE_AND_FORWARD` and `SHORT_POLL`; the unit enters and
+  leaves the duty cycle without a restart and without losing a command.
+- **Each gate:** every row of §20.3 with each of the three conditions
+  missing in turn; the feature is off and the status says why.
+- **Commit:** a configuration with `connect-on-demand` on a WWAN commits with
+  `service cloud enable` (warning only), and fails when `check-in-interval`
+  is also set.
+
+### 20.8 Changes by repository
+
+| Repo | Work |
+| --- | --- |
+| igos-cloud-proxy | Read the `cloud` block; per-feature gates (§20.3); leave and re-enter the duty cycle at run time; `service cloud protocol-version` override; status fields (§20.5) |
+| vyos-1x | `service cloud protocol-version` (XML, `verify()`, render); the `verify()` change in §20.4; `show cloud status` fields; this section and §13 |
+| flask-react-dev | Show the new status fields; hide UI for features that are off |
+| PerleCLOUD | Add the `cloud` block to `REGISTER_ROUTER_RESPONSE` and the first poll reply; ignore the `device` block (to confirm); adopt features one at a time, per device |
 
 ---
 

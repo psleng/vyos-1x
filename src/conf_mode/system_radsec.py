@@ -41,6 +41,9 @@ def get_config(config=None):
                                   with_recursive_defaults=True,
                                   with_pki=True)
     radsec['consumers'] = radsec_util.consumers(conf)
+    radsec['consumer_sources'] = {
+        instance: radsec_util.consumer_source_addresses(conf, instance)
+        for instance in radsec['consumers']}
     if fips.fips_enabled(conf):
         radsec['fips'] = {}
     for instance in radsec['consumers']:
@@ -59,8 +62,14 @@ def verify(radsec):
 
     for name, server in servers.items():
         radsec_util.verify_server(name, server, radsec.get('pki', {}),
-                                  radsec.get('source_address'),
                                   fips_mode='fips' in radsec)
+
+    # A consumer may use its own source-address instead of the one here
+    for instance, names in radsec['consumers'].items():
+        sources = radsec_util.source_addresses(
+            radsec, radsec['consumer_sources'].get(instance))
+        for name in names:
+            radsec_util.verify_source_family(name, servers[name], sources)
 
 
 def generate(radsec):

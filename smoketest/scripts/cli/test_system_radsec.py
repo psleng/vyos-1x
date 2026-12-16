@@ -14,6 +14,7 @@
 # You should have received a copy of the GNU General Public License
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
+import json
 import os
 import tempfile
 import unittest
@@ -32,6 +33,8 @@ cert_name = 'smoketest-radsec-client'
 unit = 'vyos-radsecproxy@login.service'
 instance_conf = '/run/radsecproxy/login/radsecproxy.conf'
 pam_conf = '/etc/pam_radius_auth.conf'
+op_script = '/usr/libexec/vyos/op_mode/radsec.py'
+op_wrapper = '/opt/vyatta/bin/vyatta-op-cmd-wrapper'
 
 
 def pki_body(path):
@@ -127,6 +130,65 @@ class TestSystemRadsec(VyOSUnitTestSHIM.TestCase):
         rs2 = cmd(f'sudo cat {instance_conf}').split('server rs2 {')[1].split('}')[0]
         self.assertIn('StatusServer on', rs2)
         self.assertIn('IdleTimeout 300', rs2)
+
+    def test_login_source_address_and_timeout(self):
+        self.set_server('rs1', '192.0.2.10')
+        self.cli_set(login_radius + ['radsec-server', 'rs1'])
+        self.cli_set(login_radius + ['source-address', '127.0.0.1'])
+        self.cli_set(login_radius + ['timeout', '9'])
+        # the shared source-address is not used while login has its own
+        self.cli_set(base_path + ['source-address', '2001:db8::1'])
+        self.cli_set(base_path + ['timeout', '7'])
+        self.cli_commit()
+
+        tmp = cmd(f'sudo cat {instance_conf}')
+        self.assertIn('SourceTLS 127.0.0.1\n', tmp)
+        self.assertNotIn('2001:db8::1', tmp)
+        self.assertRegex(cmd(f'sudo cat {pam_conf}'),
+                         r'\n127\.0\.0\.1:18120 [0-9a-f]{48}\s+9\n')
+
+        # without its own source-address, login uses the shared one, which
+        # must suit the server's IP version
+        self.cli_delete(login_radius + ['source-address'])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+        self.cli_discard()
+        self.cli_delete(base_path + ['source-address'])
+        self.cli_delete(login_radius + ['timeout'])
+        self.cli_commit()
+        self.assertRegex(cmd(f'sudo cat {pam_conf}'),
+                         r'\n127\.0\.0\.1:18120 [0-9a-f]{48}\s+7\n')
+
+        # timeout belongs to radsec-server only
+        self.cli_delete(login_radius + ['radsec-server'])
+        self.cli_set(login_radius + ['server', '192.0.2.5', 'key', 'secret'])
+        self.cli_set(login_radius + ['timeout', '9'])
+        with self.assertRaises(ConfigSessionError):
+            self.cli_commit()
+        self.cli_discard()
+
+    def test_show_servers(self):
+        self.set_server('rs1', '192.0.2.10')
+        self.cli_set(login_radius + ['radsec-server', 'rs1'])
+        self.cli_commit()
+
+        # nothing listens on 192.0.2.10: connecting or failed, never connected
+        raw = json.loads(cmd(f'{op_script} show_servers --raw'))
+        login = raw['consumers'][0]
+        self.assertEqual(login['consumer'], 'login')
+        self.assertEqual(login['proxy']['state'], 'active')
+        server = login['servers'][0]
+        self.assertEqual((server['name'], server['address'], server['port']),
+                         ('rs1', '192.0.2.10', 2083))
+        self.assertIn(server['state'], ('connecting', 'failed'))
+        self.assertEqual(server['ca_certificate']['name'], ca_name)
+        self.assertEqual(server['certificate']['name'], cert_name)
+        self.assertGreater(server['certificate']['days_left'], 0)
+
+        for command in ('show system radsec', 'show system radsec consumer login'):
+            out = cmd(f'{op_wrapper} {command}')
+            self.assertIn('Consumer: login', out)
+            self.assertIn('rs1', out)
 
     def test_verify(self):
         self.cli_set(base_path + ['server', 'rs1', 'address', '192.0.2.10'])

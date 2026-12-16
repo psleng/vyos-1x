@@ -26,6 +26,7 @@
 "openvpn.py",
 "otp.py",
 "qos.py",
+"radsec.py",
 "reset_vpn.py",
 "load-balancing_haproxy.py",
 "route.py",

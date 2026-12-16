@@ -1,0 +1,28 @@
+#!/usr/bin/env python3
+#
+# Copyright (C) 2026 Perle Systems Limited
+#
+# This program is free software; you can redistribute it and/or modify
+# it under the terms of the GNU General Public License version 2 or later as
+# published by the Free Software Foundation.
+#
+# This program is distributed in the hope that it will be useful,
+# but WITHOUT ANY WARRANTY; without even the implied warranty of
+# MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the
+# GNU General Public License for more details.
+#
+# You should have received a copy of the GNU General Public License
+# along with this program.  If not, see <http://www.gnu.org/licenses/>.
+#
+# The factory operator group "super-operator" is the operator+ level: its
+# members may reset the passwords of operator users. The level is now read from
+# the router's configuration (vyos.userlevel), where operator+ is an operator
+# group with password-reset, so the factory group gets it. TACACS+ level 14 and
+# SAML super-operator users map to this group by default.
+
+group = ['system', 'login', 'operator-group', 'super-operator']
+
+
+def migrate(config) -> None:
+    if config.exists(group) and not config.exists(group + ['password-reset']):
+        config.set(group + ['password-reset'])

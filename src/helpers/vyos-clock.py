@@ -37,20 +37,18 @@ os.environ['PATH'] = '/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/b
 
 
 def fallback_config():
-    """system clock fallback: (enabled, extra HTTPS servers, use cellular).
-    With a wwan interface configured, cellular time is the wwan manager's
-    (interfaces wwan <if> network-time: it follows NITZ updates and records
-    the setting itself, or is disabled there)."""
+    """system clock fallback: (enabled, extra HTTPS servers). Cellular network
+    time is not read here: the wwan manager knows the modems; it sets the clock
+    (interfaces wwan <if> network-time) and records the source itself."""
     try:
         from vyos.configquery import ConfigTreeQuery
         config = ConfigTreeQuery()
         base = ['system', 'clock', 'fallback']
         if config.exists(base + ['disable']):
-            return False, [], False
-        wwan = config.exists(['interfaces', 'wwan'])
-        return True, config.values(base + ['https-server']) or [], not wwan
+            return False, []
+        return True, config.values(base + ['https-server']) or []
     except Exception:
-        return True, [], True
+        return True, []
 
 
 def show(state):
@@ -64,14 +62,14 @@ def show(state):
     if state.get('set_at') and state['source'] != 'ntp':
         print(f'Set at:   {when(state["set_at"])}')
     if not state['ntp_synchronised']:
-        enabled, servers, cellular = fallback_config()
+        enabled, servers = fallback_config()
         if not enabled:
-            print('Fallback: disabled (system clock fallback disable)')
+            print('Fallback: HTTPS disabled (system clock fallback disable)')
         else:
             servers = clock.https_servers(servers)
-            print('Fallback: GNSS, cellular network'
-                  + ('' if cellular else ' (interfaces wwan network-time)')
-                  + (f', HTTPS ({", ".join(servers)})' if servers else ''))
+            print('Fallback: HTTPS' + (f' ({", ".join(servers)})' if servers else '')
+                  + '; cellular network time is set by the wwan manager'
+                  ' (interfaces wwan network-time)')
 
 
 def main():
@@ -99,13 +97,13 @@ def main():
             syslog.syslog(syslog.LOG_WARNING,
                           f'Hardware clock lost: clock moved forward {clock.floor_time() - before} s '
                           f'to the {"last saved time" if source == "saved" else "image build time"}; '
-                          'the time is an estimate until NTP, GNSS, cellular or HTTPS sets it')
+                          'the time is an estimate until NTP, the cellular network or HTTPS sets it')
     elif args.command == 'save':
         clock.save()
     elif args.command == 'tick':
         def get_config():
-            enabled, servers, cellular = fallback_config()
-            return enabled, clock.https_servers(servers) if enabled else [], cellular
+            enabled, servers = fallback_config()
+            return enabled, clock.https_servers(servers) if enabled else []
 
         message = clock.tick(get_config)
         if message:
