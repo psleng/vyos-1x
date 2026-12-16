@@ -766,7 +766,21 @@ Proposal:
 
 - **Target**: DevID mTLS per TPM-PKI §3.11; `deviceSecretUID` retired. The
   enrollment recipe, the CA and the open problems are in
-  `igos-device-identity-design.md`.
+  `igos-device-identity-design.md`. In short (proposal, 2026-12-16):
+  - Perle runs its own CA (an offline root and an issuing CA). Every unit gets
+    a `clientAuth` certificate with its serial number, signed by it. The cloud
+    trusts the CA and a serial in its roster.
+  - The private key is created inside the unit's TPM and never leaves it
+    (a wrapped blob only that TPM can use). The CA sees only the public key.
+  - Units are fused to HS-SE (the TPM's root secret becomes unique to the
+    unit) and only then enrolled, on the production line: after the
+    diagnostics, the unit reboots into a short factory mode of the igOS image,
+    creates the key, and gets the certificate from a factory enrollment
+    service on the isolated factory network. The service proves the key is in
+    the TPM whose endorsement key was recorded, and enrolls a serial only
+    while the line controller has opened a window for it.
+  - The cloud accepts the certificate beside the bearer token (§20.3,
+    `DEVID_MTLS`); a unit keeps the token until the cloud turns it off.
 - **Interim**: keep serial-based registration, but refuse to register with
   the shared `000-000000M00000` fallback in release builds (`UNPROVISIONED`,
   reason `invalid_serial`).
@@ -984,6 +998,10 @@ for this change.
     explicit `check-in-interval`; is a warning, not an error, right for
     `verify()` on existing `connect-on-demand` units?
 16. **Unknown `device` field** (§20.6) — does the current cloud ignore it?
+17. **Device certificates** (§11.1) — can PerleCLOUD validate a client
+    certificate against Perle's CA, keep the roster, and run certificate and
+    token side by side? Certificate lifetime (10 years proposed) against
+    renewal.
 
 ---
 
@@ -1463,6 +1481,9 @@ What each team needs from this document, and what is still open. Rows marked
 | **O1** Reboot acknowledgement | §18.8 item 6 | Router answers before rebooting; cloud confirms by reconnect |
 | **O1** Base MAC from the router | §18.8 item 2 | Router reports it; cloud stops reading eth0 |
 | **O1** Cloud announcement (`cloud` block) | §20.2 | Proposed. Without it a unit can only follow the manual `protocol-version` override |
+| Device certificates (mutual TLS) | `igos-device-identity-design.md` §6, §9.4 | Proposed. Trust the Perle root and issuing CA; accept a client certificate (`clientAuth`) whose serial is in the roster; accept it beside the bearer token and announce `DEVID_MTLS` (§20.3) |
+| Roster import | `igos-device-identity-design.md` §9.4 | Proposed. The factory exports serial, endorsement-key hash and certificate serial to the cloud |
+| Duplicate and revoked certificates | `igos-device-identity-design.md` §6 | Proposed. Refuse a certificate presented from two places at once (a clone); block by serial or key; a CRL from the issuing CA as backstop |
 | `EXECUTE_VYOS_COMMAND` | §18.8 item 10 | Proposed; agent accepts both forms during the transition |
 
 ### 17.3 GUI (flask-react-dev) team
