@@ -1,0 +1,580 @@
+# igOS default firewall — closed by default
+
+Status: design, options under review (started 2026-12-17). Addresses Z2 and
+Z3 of [igos-zero-trust-design.md](igos-zero-trust-design.md).
+
+Evidence comes from the code (vyos-1x, vyos-build, flask-react-web) and
+from 10.10.200.6 (IOLAN SDX4, image 999.202612161802) on 2026-12-17,
+unless stated otherwise.
+
+## 1. Problem
+
+An igOS unit ships with no firewall. Everything that listens is reachable,
+on IPv4 and IPv6, on every interface:
+
+| Port | Owner | Why it listens | Wanted |
+|---|---|---|---|
+| tcp 22 | sshd | `service ssh` | yes |
+| tcp 80, 443 | nginx | `service https` (+ `enable-http-redirect`) | yes |
+| udp 123 | chronyd | `service ntp` (`allow-client` limits who is served) | when serving NTP |
+| tcp/udp 111 | rpcbind | `rpcbind.socket` + `.service`, enabled by Debian, pulled in by `nfs-common` (vyos-1x Depends) | no |
+| udp 162 | systemd (`snmptrapd.socket`) | Debian enables the socket; `snmpd` pulls in `snmptrapd` | no |
+| udp 3784, 4784, 7784 | FRR bfdd | `bfdd=yes` in `/etc/frr/daemons`; opens sockets with no BFD configured | no |
+
+On 10.10.200.6:
+
+- `firewall` is empty; no `vyos_filter` table; every hook chain has
+  `policy accept`.
+- `nat source rule 10` masquerades out `eth0`, the only interface. NAT only
+  rewrites addresses; it does not filter traffic to the unit (§4.1).
+- `eth0` has a SLAAC address (`fd12:3456:789a:0:280:baff:fe00:150`), so all
+  of the above also answers on a routable IPv6 address.
+
+None of the 43 model `default-config` files in vyos-build
+(`data/models/*/*/default-config`) has a `firewall` section.
+
+Customers use igOS units as edge routers and expect firewall behavior:
+closed by default, they open what they need. Cisco ASA/Firepower, Fortinet,
+Juniper SRX, Ubiquiti EdgeOS and MikroTik ship that way; plain VyOS (and
+Cisco IOS routers) do not.
+
+## 2. Options
+
+| Option | What it is | When |
+|---|---|---|
+| **R. Rules-based** (§5) | Factory input/forward rules, with interface groups and port groups the customer edits | Phase 1 candidate |
+| **Z. Zone-based** (§6) | Factory VyOS zones (LAN, WAN, UPLINK, LOCAL) and zone-to-zone rulesets | Phase 1 candidate |
+| **A. Auto-open** (§7) | Configuring a service opens its port, scoped by the service's own options (Cisco ASA / Fortinet / SRX behavior) | Future; layers on top of R or Z |
+
+R and Z are alternatives for the factory default; the choice can differ
+per product line (for example Z on IRG edge routers, R on IOLAN device
+servers). §8 compares them. Everything in §4 applies to both.
+
+## 3. Decisions
+
+Taken:
+
+| Question | Decision |
+|---|---|
+| Closed by default | Yes, input and forward, IPv4 and IPv6 |
+| Edge models (WAN + LAN) | Management from LAN only; WAN closed |
+| Device servers (one or two Ethernet ports) | GUI and SSH stay reachable on the Ethernet port(s); nothing routed by default, routing back out the same port one step away |
+| Existing units | Migrate: add the default firewall to units that have none |
+| Stray sockets | Mask rpcbind and snmptrapd in the image |
+| Auto-open | Keep as a future option (§7) |
+
+Pending:
+
+- R or Z, per product line (§8).
+- Open questions (§11).
+
+## 4. Common to both options
+
+### 4.1 Why NAT is not a firewall
+
+`nat source ... translation address masquerade` rewrites the source address
+of connections leaving an interface. It never sees traffic addressed to the
+unit itself (input hook), so it closes nothing on the unit. It only hides
+hosts *behind* the unit, as a side effect (no mapping for unsolicited
+inbound), and even that breaks if someone routes to the inside subnet
+through the unit, because there is no forward filter.
+
+### 4.2 Product profiles
+
+Three profiles cover every model's factory interface layout:
+
+| Profile | Models | Interfaces in `default-config` | Roles |
+|---|---|---|---|
+| **Edge** | IRG-1000, IRG-1A00, IRG-4000, IRG-5611[-C], IRG-5612[-C], IRG-7610[-C] | `br1` 192.168.1.1/24 (DHCP server, DNS), `wwan0` (cellular, source NAT out) | LAN = `br1`; WAN = `wwan0` |
+| **Device server** | IOLAN-1000, -2A00, -2B00, -2C00, -3000, -4000, SDX1[-T], SDX2[-T], SDX4[-T], SDM2/SDM4 (all variants) | `eth0` (+ `eth1`), DHCP | UPLINK = `eth0`, `eth1` (management and serial data) |
+| **Device server + Wi-Fi AP** | IOLAN-2D00, -2E00, -2F00, SDW2/SDW4 (all variants) | `eth0`, `eth1` DHCP; `br1` 192.168.1.1/24 over `wlanN` (DHCP server, DNS) | UPLINK = `eth0`, `eth1`; LAN = `br1` |
+
+EVM boards (`am64x-evm/evm`, `j7200/evm`) are development boards with no
+interfaces in their default config; they get the device-server profile
+(open question 7).
+
+What each profile allows, whichever option implements it:
+
+| From → to | Edge | Device server | Device server + Wi-Fi |
+|---|---|---|---|
+| LAN → router | all | — | all |
+| UPLINK → router | — | SSH, HTTP(S), serial ports, ping | SSH, HTTP(S), serial ports, ping |
+| WAN → router | only ports the customer opens | — | — |
+| LAN → WAN / UPLINK | all | — | all (source NAT out `eth0`) |
+| WAN / UPLINK → LAN | port forwards only | — | port forwards only |
+| UPLINK → UPLINK (routed back out) | — | off; one step to enable (§4.4) | off; one step to enable |
+| Router → anywhere | all | all | all |
+| Always | established/related, loopback, DHCP / DHCPv6 client replies, ICMPv6 (§4.3) | same | same |
+
+### 4.3 IPv6
+
+- ICMPv6 must be accepted from every interface, or neighbor discovery and
+  SLAAC break (eth0 on 10.10.200.6 now uses SLAAC).
+- DHCPv6 client replies: udp 547 → 546.
+- Every IPv4 rule set needs its IPv6 twin (`firewall ipv6 ...` for R,
+  `ipv6-name` for Z).
+- IPv6 forwarding stays on; SLAAC works because vyos-1x sets
+  `accept_ra = 2` for `ipv6 address autoconf` (verified on 10.10.200.6).
+- IRG `wwan0 ipv6-bridging br1` passes IPv6 through a bridge, not the inet
+  forward hook, so IPv6 to LAN hosts behind an IRG is not filtered by
+  either option. Covering it needs `firewall bridge` rules (open
+  question 6).
+
+### 4.4 Device servers and routing
+
+A device server is normally an endpoint: with one Ethernet port a forwarded
+packet can only go back out the port it came in on; with two (SDM, both
+DHCP) they are two attachments, not an inside and an outside. But routing
+back out the same port is a real use:
+
+- router on a stick: VLAN sub-interfaces `eth0.10`, `eth0.20` routed
+  between each other;
+- two IP subnets on one segment (secondary address on `eth0`), the unit as
+  gateway between them;
+- VPN gateway: LAN hosts reach a WireGuard / IPsec tunnel through the unit
+  (in `eth0`, out the tunnel).
+
+So the kernel keeps forwarding on (as today), the firewall routes nothing
+by default, and a ready-made "route via uplink" policy ships switched off
+(§5.4, §6.4). Not `system ip/ipv6 disable-forwarding`: that would make the
+uses above a two-step change.
+
+When hosts and the gateway share one subnet, the kernel sends ICMP
+redirects so hosts go direct next time; `set firewall global-options
+send-redirects disable` stops that if unwanted. The factory
+`nat source rule 10` (masquerade out `eth0`) stays: it matches nothing
+until routing is enabled (open question 9).
+
+### 4.5 Stray listeners (Z3)
+
+New vyos-build live-build hook (`data/live-build-config/hooks/live/`):
+
+- `systemctl mask rpcbind.socket rpcbind.service`
+- `systemctl mask snmptrapd.socket` (`snmptrapd.service` stays available
+  for when a trap receiver is configured)
+
+Needed with either option: both trust the LAN fully (edge, Wi-Fi LAN), so
+without masking those listeners stay reachable from inside, and a customer
+rule that accepts everything would expose them again. bfdd stays (VyOS
+manages FRR daemons); the firewall drops it outside the LAN.
+
+### 4.6 Where the defaults live
+
+- **New installs and factory reset:** each model's
+  `data/models/<platform>/<model>/default-config` (vyos-build) gets the
+  `firewall { ... }` section of its profile, in the chosen option.
+  `vyos-router` copies it to `config.boot.default` at boot.
+- To keep 43 files consistent, each profile's section lives once in
+  vyos-build (proposed `data/models/firewall/<option>-<profile>.conf`) and a
+  build step or CI check makes sure each model's `default-config` contains
+  its profile verbatim (open question 8).
+
+### 4.7 Migration of existing units
+
+New igOS migration script `src/migration-scripts/igos/3-to-4`
+(vyos-1x; bump `include/version/igos-version.xml.i` to 4). Runs once, at
+the first boot of the new image, on the saved config:
+
+1. If the config has **any** `firewall` node, do nothing. A customer who
+   configured a firewall keeps it untouched.
+2. Resolve the unit's model (`vyos.system.model.find_model()`) and read the
+   `firewall` subtree of that model's `default-config`, so migration and
+   factory defaults come from the same file.
+3. Fit it to the unit's actual interfaces (option-specific: §5.5, §6.5).
+4. **Routing guard (device servers):** if the existing config has
+   interfaces that may be routed today (VLAN sub-interfaces, a second
+   address on the uplink, VPN or tunnel interfaces), switch the "route via
+   uplink" policy on, so the unit keeps routing after upgrade.
+5. **Lockout guard (edge units):** a migrated IRG may be managed today over
+   the cellular WAN. Migration therefore also opens 22, 80 and 443 on WAN,
+   marked `migrated: remove to close WAN management`. New installs don't
+   get this (open question 3).
+6. Log what was added.
+
+Units with no matching model (no EEPROM identity) are skipped and logged.
+
+### 4.8 GUI today (flask-react-web)
+
+- **IPv4 and IPv6 rule tabs** are implemented: rules with an interface
+  `name` match, `global-options` (state policy, all-ping, log-martians),
+  backed by parser/generator code with tests
+  (`flask/app/core/security/parser/firewall.py`).
+- **No firewall groups:** nothing reads or writes `interface-group`,
+  `port-group` or `address-group`.
+- **Zone-Based Firewall tab is a mock-up:**
+  `react/src/components/firewall/ZoneBasedFirewallVisual.tsx` shows
+  hard-coded zones ("Zone 1" with ETH0/ETH1), and the backend
+  `update_firewall_zone()` (`flask/app/core/security/service/firewall.py`)
+  is `pass`; the `zoneBasedFirewall` field is accepted and ignored.
+- **Risk to verify before shipping either option:** the GUI save computes a
+  diff between its model (`global-options`, `ipv4`, `ipv6`) and the
+  current firewall (`compare_configs()`), and turns keys missing from its
+  model into deletes. If the firewall read includes `group` or `zone`, a
+  GUI save could delete the factory groups or zones. Test on a unit with
+  each option's factory firewall.
+
+So both options need GUI work: R needs group support (and must round-trip
+group matches in rules); Z needs the zone tab implemented.
+
+## 5. Option R: rules-based
+
+### 5.1 Building blocks
+
+Ordinary VyOS groups, so the customer (and the GUI) changes behavior by
+editing a group, not rules:
+
+| Group | Type | Contents | Profiles |
+|---|---|---|---|
+| `LAN` | interface-group | trusted inside interfaces | edge, Wi-Fi |
+| `WAN` | interface-group | untrusted outside interfaces | edge |
+| `UPLINK` | interface-group | `eth0*`, `eth1*` (wildcards also match VLAN sub-interfaces) | device server, Wi-Fi |
+| `MGMT-PORTS` | port-group | 22, 80, 443 | device server, Wi-Fi |
+| `WAN-OPEN` | port-group | empty; customer adds ports to open on WAN | edge |
+| `SERIAL-PORTS` | port-group | serial line TCP ports (open question 2) | device server, Wi-Fi |
+
+Rule numbers below 100 are factory rules; customer rules go from 100 up
+(open question 1). Factory rules are evaluated first.
+
+### 5.2 Common rules
+
+```
+set firewall global-options state-policy established action accept
+set firewall global-options state-policy related action accept
+set firewall global-options state-policy invalid action drop
+
+set firewall ipv4 input filter default-action drop
+set firewall ipv4 input filter rule 10 description 'loopback'
+set firewall ipv4 input filter rule 10 action accept
+set firewall ipv4 input filter rule 10 inbound-interface name lo
+set firewall ipv4 input filter rule 20 description 'DHCP client replies'
+set firewall ipv4 input filter rule 20 action accept
+set firewall ipv4 input filter rule 20 protocol udp
+set firewall ipv4 input filter rule 20 source port 67
+set firewall ipv4 input filter rule 20 destination port 68
+
+set firewall ipv4 forward filter default-action drop
+
+# IPv6: same, plus
+set firewall ipv6 input filter rule 15 description 'ICMPv6 (ND, RA, errors)'
+set firewall ipv6 input filter rule 15 action accept
+set firewall ipv6 input filter rule 15 protocol ipv6-icmp
+# rule 20: udp 547 -> 546
+```
+
+The output chain is left alone: the router's own traffic is not filtered.
+
+### 5.3 Edge (IRG)
+
+```
+set firewall group interface-group LAN interface br1
+set firewall group interface-group WAN interface wwan0
+
+set firewall ipv4 input filter rule 30 description 'LAN to router'
+set firewall ipv4 input filter rule 30 action accept
+set firewall ipv4 input filter rule 30 inbound-interface group LAN
+set firewall ipv4 input filter rule 40 description 'customer-opened ports on WAN'
+set firewall ipv4 input filter rule 40 action accept
+set firewall ipv4 input filter rule 40 inbound-interface group WAN
+set firewall ipv4 input filter rule 40 protocol tcp_udp
+set firewall ipv4 input filter rule 40 destination group port-group WAN-OPEN
+
+set firewall ipv4 forward filter rule 10 description 'LAN to anywhere'
+set firewall ipv4 forward filter rule 10 action accept
+set firewall ipv4 forward filter rule 10 inbound-interface group LAN
+set firewall ipv4 forward filter rule 20 description 'port forwards (nat destination)'
+set firewall ipv4 forward filter rule 20 action accept
+set firewall ipv4 forward filter rule 20 connection-status nat destination
+```
+
+GUI, SSH, DHCP, DNS and NTP work from the LAN; nothing answers on the
+cellular WAN (no ping either, open question 4). PerleCLOUD keeps working:
+the agent connects out and replies match `established`.
+
+### 5.4 Device server, and device server + Wi-Fi
+
+```
+set firewall group interface-group UPLINK interface 'eth0*'
+set firewall group interface-group UPLINK interface 'eth1*'   # dual-port models only
+set firewall group port-group MGMT-PORTS port 22
+set firewall group port-group MGMT-PORTS port 80
+set firewall group port-group MGMT-PORTS port 443
+
+set firewall ipv4 input filter rule 30 description 'management on uplink'
+set firewall ipv4 input filter rule 30 action accept
+set firewall ipv4 input filter rule 30 inbound-interface group UPLINK
+set firewall ipv4 input filter rule 30 protocol tcp
+set firewall ipv4 input filter rule 30 destination group port-group MGMT-PORTS
+set firewall ipv4 input filter rule 40 description 'serial line ports'
+set firewall ipv4 input filter rule 40 action accept
+set firewall ipv4 input filter rule 40 inbound-interface group UPLINK
+set firewall ipv4 input filter rule 40 protocol tcp_udp
+set firewall ipv4 input filter rule 40 destination group port-group SERIAL-PORTS
+set firewall ipv4 input filter rule 50 description 'ping'
+set firewall ipv4 input filter rule 50 action accept
+set firewall ipv4 input filter rule 50 protocol icmp
+set firewall ipv4 input filter rule 50 icmp type-name echo-request
+
+# routing back out the uplink (§4.4): off until 'disable' is deleted
+set firewall ipv4 forward filter rule 30 description 'route via uplink (delete "disable" to enable)'
+set firewall ipv4 forward filter rule 30 action accept
+set firewall ipv4 forward filter rule 30 inbound-interface group UPLINK
+set firewall ipv4 forward filter rule 30 disable
+```
+
+Device server + Wi-Fi adds the Wi-Fi LAN:
+
+```
+set firewall group interface-group LAN interface br1
+set firewall ipv4 input filter rule 60 description 'Wi-Fi LAN to device'
+set firewall ipv4 input filter rule 60 action accept
+set firewall ipv4 input filter rule 60 inbound-interface group LAN
+set firewall ipv4 forward filter rule 10 description 'Wi-Fi LAN to uplink'
+set firewall ipv4 forward filter rule 10 action accept
+set firewall ipv4 forward filter rule 10 inbound-interface group LAN
+set firewall ipv4 forward filter rule 20 description 'port forwards (nat destination)'
+set firewall ipv4 forward filter rule 20 action accept
+set firewall ipv4 forward filter rule 20 connection-status nat destination
+```
+
+On 10.10.200.6 this closes 111, 123, 162 and BFD, keeps 22, 80, 443, and
+routes nothing until rule 30 is enabled.
+
+### 5.5 Migration specifics
+
+Drop group members that don't exist in the config; add every configured
+`ethernet ethN` to `UPLINK` (as `ethN*`); lockout guard adds 22/80/443 to
+`WAN-OPEN`; routing guard deletes `disable` on forward rule 30.
+
+## 6. Option Z: zone-based
+
+### 6.1 How VyOS zones work (vyos-1x, verified in code)
+
+From `interface-definitions/firewall.xml.in`, `src/conf_mode/firewall.py`
+and `data/templates/firewall/nftables-zone.j2`:
+
+- `firewall zone <Z> member interface <if>` (or `member vrf`); an interface
+  can be in one zone only.
+- One zone may be `local-zone`: the router itself (Cisco "self" zone). It
+  can't have members.
+- `firewall zone <Z> from <Y> firewall name <ruleset>` (and `ipv6-name`):
+  what may enter zone Z from zone Y; the ruleset is a `firewall ipv4 name`
+  (and `ipv6 name`). `default-firewall` gives a ruleset for every source
+  zone without its own `from`.
+- `default-action` (drop or reject; **default drop**) for anything else
+  entering the zone.
+- Rendered as separate base chains at priority 1 on the forward, input and
+  output hooks (`VYOS_ZONE_FORWARD`, `VYOS_ZONE_LOCAL`,
+  `VYOS_ZONE_OUTPUT`), in the same `vyos_filter` table as the
+  `ipv4 input|forward filter` chains (priority 0). A packet must pass
+  both, so with zones the `input|forward filter` chains stay unconfigured
+  (accept).
+- `global-options state-policy` is applied first in the zone chains.
+
+Behaviors that matter for defaults:
+
+| Case | Result |
+|---|---|
+| Traffic to the router from an interface in no zone | Dropped (local zone default-action) |
+| Router's own traffic out to a zone without `from LOCAL` | **Dropped** (local zone out chain default). Every zone needs `from LOCAL`, or DNS, NTP and PerleCLOUD from the router break |
+| Forwarded traffic whose **outbound** interface is in no zone | Not zone-filtered (accepted) |
+| Traffic between interfaces of the same zone | Accepted unless `intra-zone-filtering` is set |
+| New interface (VLAN, WireGuard, OpenVPN) | Must be added to a zone by name (wildcard support for `member interface`: to verify) |
+
+### 6.2 Common pieces
+
+```
+set firewall global-options state-policy established action accept
+set firewall global-options state-policy related action accept
+set firewall global-options state-policy invalid action drop
+
+set firewall ipv4 name ACCEPT-ALL default-action accept
+set firewall ipv6 name ACCEPT-ALL default-action accept
+
+set firewall zone LOCAL local-zone
+set firewall zone LOCAL default-action drop
+```
+
+Every zone gets `from LOCAL firewall name ACCEPT-ALL` (and `ipv6-name`),
+so the router's own traffic is not blocked (same as option R, which leaves
+output alone). Rulesets into LOCAL always start with the common rules:
+DHCP / DHCPv6 client replies and, for IPv6, ICMPv6.
+
+### 6.3 Edge (IRG)
+
+```
+set firewall zone LAN member interface br1
+set firewall zone LAN default-action drop
+set firewall zone LAN from LOCAL firewall name ACCEPT-ALL
+set firewall zone LAN from WAN firewall name WAN-TO-LAN
+
+set firewall zone WAN member interface wwan0
+set firewall zone WAN default-action drop
+set firewall zone WAN from LOCAL firewall name ACCEPT-ALL
+set firewall zone WAN from LAN firewall name ACCEPT-ALL
+
+set firewall zone LOCAL from LAN firewall name LAN-TO-LOCAL
+set firewall zone LOCAL from WAN firewall name WAN-TO-LOCAL
+
+# LAN-TO-LOCAL: accept all (DHCP, DNS, GUI, SSH, NTP)
+set firewall ipv4 name LAN-TO-LOCAL default-action accept
+# WAN-TO-LOCAL: drop, except DHCP client replies and ports the customer opens
+set firewall ipv4 name WAN-TO-LOCAL default-action drop
+set firewall ipv4 name WAN-TO-LOCAL rule 20 ...   # DHCP client replies
+set firewall ipv4 name WAN-TO-LOCAL rule 40 destination group port-group WAN-OPEN ...
+# WAN-TO-LAN: port forwards only
+set firewall ipv4 name WAN-TO-LAN default-action drop
+set firewall ipv4 name WAN-TO-LAN rule 20 connection-status nat destination
+set firewall ipv4 name WAN-TO-LAN rule 20 action accept
+# + ipv6-name twins (ICMPv6 accepted in *-TO-LOCAL)
+```
+
+`show firewall zone-policy` shows the matrix: LAN → WAN allowed, WAN → LAN
+port forwards only, LAN → router all, WAN → router `WAN-OPEN` only.
+
+### 6.4 Device server, and device server + Wi-Fi
+
+```
+set firewall zone UPLINK member interface eth0
+set firewall zone UPLINK member interface eth1     # dual-port models only
+set firewall zone UPLINK default-action drop
+set firewall zone UPLINK from LOCAL firewall name ACCEPT-ALL
+# routing back out the uplink (§4.4): intra-zone traffic is accepted by
+# default, so the factory config sets it off; delete to enable
+set firewall zone UPLINK intra-zone-filtering action drop
+
+set firewall zone LOCAL from UPLINK firewall name UPLINK-TO-LOCAL
+# UPLINK-TO-LOCAL: DHCP client replies, MGMT-PORTS (22/80/443),
+# SERIAL-PORTS, ping; default-action drop
+```
+
+VLAN sub-interfaces and tunnels must be added to `UPLINK` (or their own
+zone) by name before they pass anything (§6.1).
+
+Device server + Wi-Fi adds:
+
+```
+set firewall zone LAN member interface br1
+set firewall zone LAN from LOCAL firewall name ACCEPT-ALL
+set firewall zone LAN from UPLINK firewall name UPLINK-TO-LAN   # port forwards only
+set firewall zone UPLINK from LAN firewall name ACCEPT-ALL      # Wi-Fi clients out
+set firewall zone LOCAL from LAN firewall name ACCEPT-ALL       # Wi-Fi LAN to device
+```
+
+### 6.5 Migration specifics
+
+Zone members must exist: drop members not in the config, put every
+configured `ethernet ethN` and its VLANs in `UPLINK` (device server), and
+put any other interface (tunnels, extra bridges) in a zone or leave it
+unzoned with a logged warning (unzoned: no access to the router, forwarded
+traffic to it not filtered). Lockout guard adds 22/80/443 to `WAN-OPEN`;
+routing guard deletes `intra-zone-filtering` on `UPLINK`.
+
+## 7. Option A: services open their own ports (future)
+
+Outline, to design in detail later:
+
+- `src/conf_mode/firewall.py` derives "auto" rules from service config at
+  commit (`python/vyos/firewall_auto.py` provider registry: one function
+  per service returning family/protocol/ports and any
+  `listen-address` / `interface` / `allow-from` restriction). This is the
+  Cisco ASA (`ssh <net> inside`), Fortinet (per-interface admin access) and
+  SRX (`host-inbound-traffic`) model: the service's own settings say where
+  it is reachable.
+- On top of R: rendered into `VYOS_INPUT_filter` after the customer's
+  rules, before `default-action`. On top of Z: rendered into a chain that
+  the `*-TO-LOCAL` rulesets jump to. Not a separate nftables table: every
+  base chain on a hook must accept, so a separate default-deny table would
+  override the customer's accepts.
+- Services trigger a firewall re-render through
+  `data/config-mode-dependencies/vyos-1x.json` + `set_dependents('firewall',
+  conf)` (the mechanism `nat.py` uses for `conntrack`).
+- First provider: serial lines (`service serial device <tty> ...` server
+  `port`, required per line, no fixed default), which replaces the manual
+  `SERIAL-PORTS` group. Then ssh, https, snmp, dns forwarding, dhcp-server,
+  routing protocols, VPN.
+- `show firewall` needs an op-mode change to show auto rules
+  (`get_nftables_details()` in `src/op_mode/firewall.py` matches nft lines
+  to config rules by a `<priority>-<rule id>` comment).
+
+## 8. Comparing R and Z
+
+| | R. Rules-based | Z. Zone-based |
+|---|---|---|
+| Mental model | Rule lists per hook plus groups | "LAN may reach WAN, WAN may not reach LAN, management from LAN"; familiar from Cisco ZBFW, Fortinet, SRX |
+| Seeing the policy | Read input and forward rule lists | `show firewall zone-policy` matrix |
+| Open a port on WAN | Add port to `WAN-OPEN` (1 command) | Same, `WAN-OPEN` referenced from `WAN-TO-LOCAL` (1 command) |
+| Add a VLAN / new LAN interface | Often nothing (`eth0*` wildcard); else add to group (1) | Add to a zone (1); forgetting it cuts the interface off from the router |
+| Add an isolated guest network | New group + input and forward rules (several, error-prone) | New zone + its `from` policies (clearer; grows per zone pair: 3 zones = 6 pairs, 5 = 20) |
+| Router's own traffic | Not filtered | Filtered; needs `from LOCAL` on every zone (shipped, but a trap for customers who rebuild zones) |
+| IPv4 + IPv6 | Rules twice | Rulesets twice (`name` + `ipv6-name`) |
+| Segmentation later (Z10: LAN, guest, VPN, WAN) | Needs rework | Natural fit |
+| Single-network device servers | Simple | Overhead (UPLINK + LOCAL for one network) |
+| GUI today | Rules tabs work; groups missing | Zone tab is a mock-up; backend missing |
+| GUI later | Group editor + "open a port" | Zone matrix (rows from, columns to); the easiest firewall UI to understand |
+
+Rule of thumb: zones fit products where customers think in several
+networks (edge routers, Wi-Fi AP models); rules fit single-network device
+servers. Mixing per product line works but means two styles to document,
+test and support.
+
+## 9. Testing
+
+- Per profile and option, on a unit with the factory config (fresh
+  install):
+  - `sudo nft list ruleset` shows the expected chains, default drop.
+  - From another host on IPv4 and on the SLAAC address:
+    `nmap -sT -p 22,80,111,443` and `nmap -sU -p 111,123,162,3784`
+    → only the profile's ports open.
+  - DHCP renew, SLAAC, PerleCLOUD connection, NTP client, DNS from the
+    router still work (Z: proves `from LOCAL`).
+  - Edge: LAN client gets DHCP/DNS, reaches internet over wwan0; GUI from
+    LAN works, from WAN doesn't.
+  - Device server: a host using the unit as gateway is not routed; after
+    enabling "route via uplink" it is (same subnet, VLAN to VLAN, to a
+    WireGuard peer); serial line port in `SERIAL-PORTS` reachable.
+- GUI: open the firewall page and save a change on each option's factory
+  firewall; groups / zones must survive (§4.8 risk).
+- Migration: config without firewall → firewall added, fitted to the
+  unit's interfaces, edge unit still reachable on WAN 22/443; config with
+  any firewall → unchanged.
+- Image: `systemctl is-enabled rpcbind.socket snmptrapd.socket` → masked;
+  `ss -tulpn` shows no 111/162.
+
+## 10. Work breakdown
+
+| Repo | Item | R | Z |
+|---|---|---|---|
+| vyos-build | Profile sections; add to every model `default-config`; consistency check | ✓ | ✓ |
+| vyos-build | Hook masking rpcbind and snmptrapd sockets | ✓ | ✓ |
+| vyos-1x | igOS migration 3-to-4 (+ version bump), lockout and routing guards | ✓ | ✓ |
+| flask-react-web | Fix save so it never deletes firewall nodes it doesn't model | ✓ | ✓ |
+| flask-react-web | Group editor; rules with group matches; "open a port" | ✓ | |
+| flask-react-web | Zone tab: real zones, members, zone matrix, rulesets | | ✓ |
+| vyos-1x | Docs: zero trust tracker Z2/Z3 status | ✓ | ✓ |
+| later | Option A (§7) | | |
+
+## 11. Open questions
+
+1. R: factory rules 10–99, customer rules 100+. OK?
+2. `SERIAL-PORTS` default contents: empty (customer adds each line's port)
+   or a conventional range pre-opened (e.g. 10001–10016)? Does VyOS accept
+   a rule that references an empty port-group (to verify)?
+3. Migration lockout guard: keep 22/80/443 open on WAN for migrated edge
+   units (current proposal), or close and rely on PerleCLOUD / LAN access?
+4. Ping on edge WAN: drop (stealth) or allow rate-limited?
+5. tcp 80 in `MGMT-PORTS` (only redirects to 443): keep or drop?
+6. Bridge filtering for IRG IPv6 pass-through: now or follow-up?
+7. EVM boards: which profile and interfaces?
+8. Where profile sections live and how model files are kept in sync
+   (generate `default-config` at build, or CI check)?
+9. Device servers: keep the factory masquerade out `eth0` once routing is
+   enabled (hosts see the unit's address), or remove it so routed traffic
+   keeps its source address (needs return routes on the network)?
+10. Z: does `member interface` accept wildcards (`eth0*`) for VLANs?
+11. R or Z per product line (§8).
+
+## 12. Change log
+
+| Date | Change |
+|---|---|
+| 2026-12-17 | Document started (auto-open design). Same day, after review: per-model factory defaults (profiles edge / device server / device server + Wi-Fi), migration of existing units, management LAN-only on edge models, GUI/SSH kept on device-server Ethernet ports; device servers route nothing by default with a one-step switch to route back out the same port. Restructured into option R (rules), option Z (zones) and option A (auto-open, future); GUI state recorded (zone tab is a mock-up, no group support). |

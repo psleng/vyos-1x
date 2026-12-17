@@ -30,8 +30,8 @@ Severity uses the same scale as the GUI findings document.
 | ID | Pillar | Hole | Severity | Status |
 |---|---|---|---|---|
 | Z1 | Identity | Units whose NVMEM "sticker" password isn't programmed fall back to the shared `igos` / `igos` login; the installer accepts `igos` with a warning; no forced change at first login | **Critical** for unprogrammed units, otherwise Low | Open (§2.1) |
-| Z2 | Networks | No firewall in the factory configuration; once interfaces are set up, the GUI (443, 80) and SSH (when enabled) answer on every interface, including WAN and cellular | **High** | Open (§2.2) |
-| Z3 | Networks | Services nobody configured listen on every interface: `rpcbind` (111 TCP/UDP), `snmptrapd` socket (162/UDP), `bfdd` (3784, 4784, 7784/UDP) | **High** | Open (§2.3) |
+| Z2 | Networks | No firewall in the factory configuration; once interfaces are set up, the GUI (443, 80) and SSH (when enabled) answer on every interface, including WAN and cellular | **High** | Open, design: [igos-default-firewall-design.md](igos-default-firewall-design.md) (§2.2) |
+| Z3 | Networks | Services nobody configured listen on every interface: `rpcbind` (111 TCP/UDP), `snmptrapd` socket (162/UDP), `bfdd` (3784, 4784, 7784/UDP) | **High** | Open, design: [igos-default-firewall-design.md](igos-default-firewall-design.md) (§2.3) |
 | Z4 | Identity | SSH allows passwords with no second factor by default; no brute-force protection by default | Medium | Open (§2.4) |
 | Z5 | Identity | MFA is available (PAM OTP, used by SSH and the GUI) but never required, not even for administrators | Medium | Open (§2.4) |
 | Z6 | Identity | Factory operator groups `default` and `super-operator` both allow `*`: every operator can run every operational command | Medium | Open (§2.5) |
@@ -306,3 +306,4 @@ ls -l /run/api-local.sock /config/igos/igos-cloud-proxy/
 |---|---|
 | 2026-12-08 | Document started: holes Z1–Z15 from code review and 10.10.50.165. |
 | 2026-12-09 | Z1 corrected: per-device NVMEM sticker password exists; shared `igos` only when the cell isn't programmed (or x86, or chosen at install). |
+| 2026-12-17 | Z2, Z3: design started in [igos-default-firewall-design.md](igos-default-firewall-design.md) (per-model factory firewall, rules-based or zone-based, profiles edge / device server / device server + Wi-Fi; migration for existing units; mask rpcbind/snmptrapd; auto-open ports later); also seen on 10.10.200.6. |
