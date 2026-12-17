@@ -18,14 +18,18 @@
 # VyOS. If not, see <https://www.gnu.org/licenses/>.
 
 from argparse import ArgumentParser, Namespace
+from ctypes import CDLL, get_errno
+from functools import wraps
+from os import strerror, sync
 from pathlib import Path
 from shutil import copy, copytree, disk_usage, rmtree
 from sys import exit
 from typing import Optional, Literal, TypeAlias, get_args
 
-from vyos.flavor import get_image_dm_verity
+from vyos.flavor import get_image_dm_verity, get_image_secure_grub
 from vyos.system import disk, grub, image, compat
 from vyos.utils.io import ask_yes_no, select_entry
+from vyos.utils.process import rc_cmd
 
 SET_IMAGE_LIST_MSG: str = 'The following images are available:'
 SET_IMAGE_PROMPT_MSG: str = 'Select an image to set as default:'
@@ -36,8 +40,65 @@ MSG_DELETE_IMAGE_DEFAULT: str = 'Default image cannot be deleted; set another im
 FACTORY_IMAGE_NAME: str = 'default-firmware'
 SET_FACTORY_LIST_MSG: str = 'The following images are available:'
 SET_FACTORY_PROMPT_MSG: str = 'Select an image to copy as the factory-default image:'
+# Same key the enforcing GRUB core embeds (vyos-build 25-igos-grub-core.chroot)
+BOOT_SIGNING_PUBKEY: str = '/gpgkeys/perle.pubkey.bin'
+AT_FDCWD: int = -100
+RENAME_EXCHANGE: int = 2
 
 ConsoleType: TypeAlias = Literal['tty', 'ttyS', 'ttyAMA']
+
+
+def exchange_paths(path_a: Path, path_b: Path) -> None:
+    """Atomically swap two existing paths (renameat2 RENAME_EXCHANGE).
+
+    A power cut leaves either the old or the new layout on disk, never a state
+    where one of them is missing.
+    """
+    libc = CDLL(None, use_errno=True)
+    if libc.renameat2(AT_FDCWD, bytes(path_a), AT_FDCWD, bytes(path_b),
+                      RENAME_EXCHANGE) != 0:
+        errno = get_errno()
+        raise OSError(errno, strerror(errno), str(path_a), None, str(path_b))
+
+
+def sync_after(func):
+    """Flush all writes to disk after func returns or exits.
+
+    Placed outside @compat.grub_cfg_update so the grub.cfg it may render is
+    flushed too. A unit power-cycled before the kernel writes back the page
+    cache (up to ~30 s) can otherwise be left with empty boot files.
+    """
+    @wraps(func)
+    def wrapper(*args, **kwargs):
+        try:
+            return func(*args, **kwargs)
+        finally:
+            sync()
+    return wrapper
+
+
+def verify_boot_signatures(image_dir: Path) -> None:
+    """Check the detached signatures GRUB enforces on secure_grub images.
+
+    The enforcing GRUB refuses to load a kernel, initrd or dtb whose .sig does
+    not verify, so a factory image that fails here would not boot.
+
+    Raises:
+        RuntimeError: on a missing or bad signature, or a missing trusted key
+    """
+    if not Path(BOOT_SIGNING_PUBKEY).is_file():
+        raise RuntimeError(f'trusted boot key {BOOT_SIGNING_PUBKEY} not found')
+    artifacts: list[Path] = [image_dir / 'vmlinuz', image_dir / 'initrd.img']
+    artifacts += sorted((image_dir / 'dtb').glob('*.dtb'))
+    for artifact in artifacts:
+        signature: Path = artifact.with_name(f'{artifact.name}.sig')
+        if not artifact.is_file() or not signature.is_file():
+            raise RuntimeError(f'{artifact.name} or its signature is missing')
+        rc, _ = rc_cmd(['gpgv', '--keyring', BOOT_SIGNING_PUBKEY,
+                        signature.as_posix(), artifact.as_posix()])
+        if rc != 0:
+            raise RuntimeError(f'bad signature on {artifact.name}')
+
 
 def annotate_list(images_list: list[str]) -> list[str]:
     """Annotate list of images with additional info
@@ -152,6 +213,7 @@ def set_image(image_name: Optional[str] = None,
         exit(f'Unable to set default image "{image_name}": {err}')
 
 
+@sync_after
 @compat.grub_cfg_update
 def set_factory_image(image_name: Optional[str] = None,
                       no_prompt: bool = False) -> None:
@@ -207,6 +269,7 @@ def set_factory_image(image_name: Optional[str] = None,
         source_dm_verity = image.image_dm_verity(source_squashfs.as_posix())
 
     factory_dir: Path = Path(f'{persistence_storage}/boot/{FACTORY_IMAGE_NAME}')
+    # A leftover from a power cut is removed at boot by vyos-router.
     staging_dir: Path = Path(
         f'{persistence_storage}/boot/.{FACTORY_IMAGE_NAME}.new')
 
@@ -235,10 +298,20 @@ def set_factory_image(image_name: Optional[str] = None,
             copytree(source_dtb.as_posix(),
                      (staging_dir / 'dtb').as_posix(),
                      dirs_exist_ok=True, symlinks=True)
-        # Swap into place: drop the old factory image, promote the staged copy.
+        # Refuse a copy the enforcing GRUB would reject, while the current
+        # factory image is still intact.
+        if get_image_secure_grub():
+            verify_boot_signatures(staging_dir)
+        # The new copy must be on disk before it replaces the factory image.
+        print('Writing the factory-default image to disk...')
+        sync()
         if factory_dir.exists():
-            rmtree(factory_dir)
-        staging_dir.rename(factory_dir)
+            # Staging now holds the old factory image.
+            exchange_paths(staging_dir, factory_dir)
+        else:
+            staging_dir.rename(factory_dir)
+        sync()
+        rmtree(staging_dir, ignore_errors=True)
     except Exception as err:
         rmtree(staging_dir, ignore_errors=True)
         exit(f'Unable to build the factory-default image: {err}')
