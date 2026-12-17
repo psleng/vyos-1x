@@ -132,6 +132,8 @@ class RetrieveModel(ApiModel):
     path: List[StrictStr]
     configFormat: StrictStr = None
     withDefaults: Optional[StrictBool] = False
+    # Full raw config only: add the version footer, as `save` writes it
+    withVersion: Optional[StrictBool] = False
 
     class Config:
         json_schema_extra = {
@@ -141,6 +143,7 @@ class RetrieveModel(ApiModel):
                 'path': ['config', 'mode', 'path'],
                 'configFormat': 'json (default) | json_ast | raw',
                 'withDefaults': 'false (default) | true',
+                'withVersion': 'false (default) | true',
             }
         }
 

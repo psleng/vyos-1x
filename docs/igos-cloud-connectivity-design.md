@@ -1476,7 +1476,7 @@ What each team needs from this document, and what is still open. Rows marked
 | **O1** Audit link (router log ↔ cloud audit) | §19.9 | Open (decided 2026-12-03). The router never learns which cloud user acted; instead it records the cloud's request id so a router log line can be found in PerleCLOUD's per-user audit. Gateway calls already carry `taskId`; GUI tunnel sessions carry `proxyId` (already logged by the agent). Cloud side: keep `taskId`/`proxyId` in the audit record of each user action and make them searchable. Router side (agent + vyos-1x): pass `taskId` to the API with the acting identity and record it in the commit log (e.g. `by PerleCLOUD via cloud, task <taskId>`) and in the agent journal |
 | **O1** Software update timeout | §18.8 | Device side done 2026-12-04 (background install, `/image` `timeout` up to 86400 s). Cloud: send a long enough `timeout` and poll the task that long, slowly |
 | **O1** Retired routes | §18.8 | Done 2026-12-04: `…/system` and `…/easyport/interfaces/all` return `404` |
-| **O1** Configuration backup with version string | §18.8 item 4 | Router operation returning the exact `config.boot` to be designed; then the cloud stores it unchanged and drops its release-match check |
+| **O1** Configuration backup with version string | §18.8 item 4 | Device side done 2026-12-17 (`/retrieve` `showConfig` raw `withVersion`). Cloud: back up that way, store it unchanged, fall back to today's handling when the answer has no footer (older firmware), drop the release comment and release-match check otherwise; secrets policy still open |
 | **O1** Restore confirmation | §18.8 item 5 | Reproduce; router reports whether a confirmation is pending; cloud treats "nothing pending" after an unchanged load as success |
 | **O1** Reboot acknowledgement | §18.8 item 6 | Router answers before rebooting; cloud confirms by reconnect |
 | **O1** Base MAC from the router | §18.8 item 2 | Router reports it; cloud stops reading eth0 |
@@ -1706,15 +1706,72 @@ API items (2–9) apply to both options.
    an unrestricted command channel; `/show`, `/generate` and GraphQL through
    the gateway are structured and audited.
 4. **Configuration backup with its version string (highest priority).**
-   `/retrieve` returns the configuration without the
-   `// vyos-config-version: "…"` footer, so a backup cannot be migrated after
-   a software update; the release comment the cloud appends does not help the
-   router's migration. Add a router operation that returns the saved
-   `/config/config.boot` exactly, footer included (via `/config-file` or
-   `/retrieve`). Decide whether backups keep secrets (needed for a complete
-   restore) or mask them (then a restore is not complete). With the footer,
-   the router migrates the file itself on load, so restores work across
-   updates and the cloud's release-match check can go.
+   Plain `/retrieve` `showConfig` returns the configuration without the
+   `// vyos-config-version: "…"` footer. When such a file is loaded, the
+   router's migration treats every component as version 0 and runs every
+   migration script on a configuration that is already current: the load
+   fails ("incomplete migration") or silently changes the configuration,
+   even on the release the backup came from. The release comment the cloud
+   appends (from `/info`) does not help: migration goes by the per-component
+   versions (`bgp@6:broadcast-relay@1:…`), not the release.
+
+   **Router side done 2026-12-17** (vyos-1x, `/retrieve`). The cloud's side:
+
+   - **Back up** with `showConfig`, `configFormat: "raw"`, an empty `path`
+     and `withVersion: true`. Through the gateway (§19.9):
+
+     ```json
+     {
+       "restCommandUri": "/api/v1.1/managed-devices/vyos",
+       "requestMethod": "POST",
+       "taskId": "cloud-request-124",
+       "commandBody": "{\"endpoint\":\"/retrieve\",\"body\":{\"data\":{\"op\":\"showConfig\",\"path\":[],\"configFormat\":\"raw\",\"withVersion\":true}}}"
+     }
+     ```
+
+     The answer's `data` is the running configuration followed by the
+     footer, exactly as `save` writes `config.boot`:
+
+     ```text
+     interfaces {
+         …
+     }
+     system {
+         …
+     }
+     // Warning: Do not remove the following line.
+     // vyos-config-version: "bgp@6:broadcast-relay@1:cluster@2:…"
+     // Release version: 999.202612161802
+     ```
+
+     `withVersion` with any other format, a non-empty `path` or
+     `withDefaults` is refused with `400`: the footer only describes the
+     whole configuration.
+   - **Store it unchanged.** Do not append the release comment; the release
+     is already in the footer's last line, if the cloud wants to show it.
+   - **Check for the footer.** Firmware before 2026-12-17 ignores
+     `withVersion` and answers with the plain configuration (no error). If
+     `data` has no `// vyos-config-version:` line, the backup came from older
+     firmware: keep today's behavior for it (release comment and
+     release-match check before a restore).
+   - **Restore** with `/config-file` `load` and the stored text in `string`
+     (optionally `confirm_time`, item 5):
+
+     ```json
+     {"endpoint": "/config-file", "body": {"data": {"op": "load", "string": "<stored backup>"}}}
+     ```
+
+     The router runs only the migrations needed to reach its own release, so
+     a backup restores after a software update; the release-match check can
+     go for backups that carry the footer.
+
+   Verified on 10.10.50.165: the configuration part is identical to the
+   unit's `config.boot`, and loading it needs no migration; the plain `raw`
+   answer loads as needing every migration.
+
+   Still open: whether backups keep secrets (needed for a complete restore;
+   they are returned unmasked today, as with any `showConfig`) or mask them
+   (then a restore is not complete).
 5. **Configuration restore: "no confirmation pending" — reproduce first.**
    `/config-file` `load` with `confirm_time` runs commit-confirm, but only if
    the load changed something. Likely causes:
