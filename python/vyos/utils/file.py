@@ -270,6 +270,17 @@ def write_file_atomic(file_path, data: str, mode='w'):
         cleanup()
         raise OSError(f'rename {e}')
 
+    # Persist the rename itself; otherwise a power cut before the next ext4
+    # journal commit (~5 s) brings back the previous file.
+    try:
+        fd = os.open(file_dir, os.O_DIRECTORY | os.O_RDONLY)
+        try:
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+    except OSError as e:
+        raise OSError(f'directory fsync {e}')
+
 def copy_recursive(src: str, dst: str, overwrite: bool = False):
     """
     Recursively copy files from `src` to `dst`.

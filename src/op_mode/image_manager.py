@@ -126,6 +126,7 @@ def define_format(images):
         return annotated[image_name]
     return format_selection
 
+@sync_after
 @compat.grub_cfg_update
 def delete_image(image_name: Optional[str] = None,
                  no_prompt: bool = False) -> None:
@@ -178,6 +179,7 @@ def delete_image(image_name: Optional[str] = None,
             exit(f'Unable to remove the encrypted config for "{image_name}": {err}')
 
 
+@sync_after
 @compat.grub_cfg_update
 def set_image(image_name: Optional[str] = None,
               prompt: bool = True) -> None:
@@ -329,6 +331,7 @@ def set_factory_image(image_name: Optional[str] = None,
     print(f'"{image_name}" is now the factory-default image')
 
 
+@sync_after
 @compat.grub_cfg_update
 def rename_image(name_old: str, name_new: str) -> None:
     """Rename installed image
@@ -386,6 +389,7 @@ def rename_image(name_old: str, name_new: str) -> None:
             exit(f'Unable to rename the encrypted config for "{name_old}" to "{name_new}": {err}')
 
 
+@sync_after
 @compat.grub_cfg_update
 def set_console_type(console_type: ConsoleType) -> None:
     console_choice = get_args(ConsoleType)
