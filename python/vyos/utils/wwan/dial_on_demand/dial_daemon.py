@@ -285,7 +285,6 @@ class DemandDaemon:
             # and can idle it when there is no traffic (§6).
             await self._acquire_lease('adopt')
         else:
-            logger.info("what is status: (%s)", status)
             await self._fire(DemandEvent.DISCONNECTED)
 
     async def _run_active(self):
