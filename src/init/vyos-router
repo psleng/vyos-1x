@@ -375,6 +375,18 @@ bind_mount_boot ()
     fi
 }
 
+# Remove a partial factory-default copy left by a power cut during
+# "set system image factory-default" (image_manager.py). The live factory image
+# is swapped in atomically, so the staging copy is never needed to boot.
+cleanup_factory_staging ()
+{
+    persist_path=$(/opt/vyatta/sbin/vyos-persistpath) || return
+    if [ -n "$persist_path" ] && [ -d "$persist_path/boot/.default-firmware.new" ]; then
+        log_action_msg "Removing incomplete factory-default image copy"
+        rm -rf "$persist_path/boot/.default-firmware.new"
+    fi
+}
+
 # this is called before migration and bind_mount_slash_config to check for
 # upgrade data installed by legacy image update tools
 copy_legacy_config_path ()
@@ -694,6 +706,8 @@ start ()
     done
 
     bind_mount_boot
+
+    cleanup_factory_staging
 
     disabled bind_mount_slash_config || bind_mount_slash_config
 
