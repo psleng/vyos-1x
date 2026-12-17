@@ -1558,8 +1558,8 @@ and mostly optional.
 
 **Status 2026-12-02:** GUI-only target, router cookie only on GUI responses
 (and accepted by the GUI only through the tunnel), cloud level in
-`PROXY_CONNECT`, and binary request bodies are done (igos-cloud-proxy
-`dev/jf-fips-cryptography`, flask-react-dev `flask-jf`). Optional LAN access
+`PROXY_CONNECT`, and binary request bodies are done (igos-cloud-proxy and
+flask-react-dev `main`; in the running image). Optional LAN access
 waits for `service cloud remote-access` (§16.5). Poll retry delay and the
 `PROXY_CONNECT` audit log are done too (2026-12-02/03).
 
@@ -1639,7 +1639,7 @@ and is small:
   `body.key` (§19.9). The GUI session level arrives as an optional `role` in
   `PROXY_CONNECT`; absent → `administrator` (today's effective behavior) until
   the cloud sends it.
-  **Done 2026-12-01** (branch `dev/jf-fips-cryptography`).
+  **Done 2026-12-01** (igos-cloud-proxy `main`; in the running image).
 - flask-react-dev: call the API over the local socket instead of
   `https://127.0.0.1:443`; drop `VYOS_APIKEY` from `.env`; send the acting
   GUI user.
@@ -1796,9 +1796,10 @@ Changes the cloud team suggested, and where each stands:
      a backup restores after a software update; the release-match check can
      go for backups that carry the footer.
 
-   Verified on 10.10.50.165: the configuration part is identical to the
-   unit's `config.boot`, and loading it needs no migration; the plain `raw`
-   answer loads as needing every migration.
+   Verified on 10.10.50.165 from a test copy of the API (not in the running
+   image yet): the configuration part is identical to the unit's
+   `config.boot`, and loading it needs no migration; the plain `raw` answer
+   loads as needing every migration.
 
    Still open: whether backups keep secrets (needed for a complete restore;
    they are returned unmasked today, as with any `showConfig`) or mask them
@@ -2412,8 +2413,8 @@ manual switch is the practical fallback.)
 
 ## Appendix A — Defects to fix alongside (igos-cloud-proxy)
 
-Status 2026-12-02: the items below are fixed in igos-cloud-proxy
-(`dev/jf-fips-cryptography`) unless noted.
+Status 2026-12-17: the items below are fixed in igos-cloud-proxy `main`, and
+in the running image, unless noted.
 
 - ~~`EmptyCommand.execute` raises `AttributeError` when `keepAlive` /
   `nextPollDelay` are omitted~~ — fixed.
