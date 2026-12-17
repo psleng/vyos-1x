@@ -1477,7 +1477,7 @@ What each team needs from this document, and what is still open. Rows marked
 | **O1** Software update timeout | §18.8 | Device side done 2026-12-04 (background install, `/image` `timeout` up to 86400 s). Cloud: send a long enough `timeout` and poll the task that long, slowly |
 | **O1** Retired routes | §18.8 | Done 2026-12-04: `…/system` and `…/easyport/interfaces/all` return `404` |
 | **O1** Configuration backup with version string | §18.8 item 4 | Device side done 2026-12-17 (`/retrieve` `showConfig` raw `withVersion`). Cloud: back up that way, store it unchanged, fall back to today's handling when the answer has no footer (older firmware), drop the release comment and release-match check otherwise; secrets policy still open |
-| **O1** Restore confirmation | §18.8 item 5 | Reproduce; router reports whether a confirmation is pending; cloud treats "nothing pending" after an unchanged load as success |
+| **O1** Restore confirmation | §18.8 item 5 | Reproduced 2026-12-17: the confirm timer is not armed when the field is not spelled `confirm_time` (unknown fields are ignored). Cloud: send `confirm_time`, check the load answer for `Initialized commit-confirm`, confirm before saving. Router: refuse unknown fields |
 | **O1** Reboot acknowledgement | §18.8 item 6 | Router answers before rebooting; cloud confirms by reconnect |
 | **O1** Base MAC from the router | §18.8 item 2 | Router reports it; cloud stops reading eth0 |
 | **O1** Cloud announcement (`cloud` block) | §20.2 | Proposed. Without it a unit can only follow the manual `protocol-version` override |
@@ -1772,18 +1772,62 @@ API items (2–9) apply to both options.
    Still open: whether backups keep secrets (needed for a complete restore;
    they are returned unmasked today, as with any `showConfig`) or mask them
    (then a restore is not complete).
-5. **Configuration restore: "no confirmation pending" — reproduce first.**
-   `/config-file` `load` with `confirm_time` runs commit-confirm, but only if
-   the load changed something. Likely causes:
-   - The restored configuration equals the running one: nothing is
-     committed, so nothing waits for confirmation.
-   - The configuration changes `service https`: the router commits after its
-     reply (deferred), so an immediate `confirm` can arrive before the
-     confirm timer exists.
+5. **Configuration restore: "no confirmation pending" — most likely the
+   field name.** The cloud's Configuration Restore task loads, confirms and
+   saves through `/config-file`. It reports that the `confirm` answer says no
+   confirmation was pending, although the `load` carried a confirm time. The
+   expectation is right: with a confirm time, the router reverts on its own
+   if no `confirm` arrives, so a bad restore cannot cut the unit off. Before
+   loading, the task compares the device's release with the one in the file
+   and fails on a mismatch (item 4 removes the need for that check).
 
-   Router: report in the `load` answer whether a confirmation is pending.
-   Cloud: treat "nothing pending" after a load that changed nothing as
-   success.
+   **Reproduced on 10.10.50.165 (2026-12-17)**, loading the unit's own
+   `config.boot` through the API:
+
+   | `load` sent with | `load` answer `data` | Revert timer | `confirm` answer |
+   |---|---|---|---|
+   | `"confirm_time": 1` | `Initialized commit-confirm; 1 minutes to confirm before reboot` | running | `Reboot timer stopped` |
+   | `"confirm-time": 1` or `"confirmTime": 1` | empty | none | `No confirm pending` |
+
+   The field must be spelled `confirm_time`. The router ignores unknown
+   fields without an error, so a misspelled one turns the load into a plain
+   commit with no safety net; that matches what the cloud sees. A load that
+   changes nothing still starts the timer, so that is not the cause.
+
+   **Cloud:**
+   - Send `confirm_time` (integer minutes) inside `data`:
+
+     ```json
+     {"endpoint": "/config-file", "body": {"data": {"op": "load", "string": "<stored backup>", "confirm_time": 5}}}
+     ```
+
+   - Check that the `load` answer contains `Initialized commit-confirm`; if
+     it does not, no revert is armed, so report that rather than carrying on
+     as if it were.
+   - Keep the order load → confirm → save, and never save before the
+     confirm. On a timeout the router's default action
+     (`system config-management commit-confirm action`, default `reboot`)
+     reboots into the **saved** `config.boot`; saving the restored
+     configuration first would make the "revert" boot into it. With action
+     `reload` the router reloads the previous configuration instead of
+     rebooting.
+   - Pick a confirm time that covers the reconnect after the new
+     configuration is applied, plus the reboot if the timer fires (the
+     unit is then offline for the length of a boot).
+   - A restore that changes `service https` is committed after the router
+     answers (the answer says so). A `confirm` sent at once can arrive before
+     the timer exists and get `No confirm pending`; wait a few seconds and
+     retry the `confirm` in that case.
+
+   **Router (open):**
+   - Refuse unknown fields in `/config-file` (and the other endpoints) with
+     `400`, so a misspelled `confirm_time` fails the task instead of
+     silently dropping the safety net.
+   - The `confirm` answer carries a stray
+     `_read_tmp_log_entry: … /tmp/commit-rev-entry` message before
+     `Reboot timer stopped` (seen with `commit-revisions` configured). The
+     confirm works; the commit-log entry for the confirmed commit may be
+     missing. Investigate.
 6. **Reboot: acknowledge, then reboot.** `/reboot` `now` reboots before its
    answer gets back, so the cloud reads a timeout as success. The router
    should answer "rebooting" and reboot a few seconds later; the cloud can
