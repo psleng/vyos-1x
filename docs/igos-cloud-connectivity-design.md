@@ -1654,6 +1654,37 @@ long-poll); they do **not** cover moving to the stream tunnel (Option 2,
 delivery and message format) together with the Option 2 protocol; the router
 API items (2–9) apply to both options.
 
+**Cloud team's route inventory (2026-11-16).** Every built-in route the cloud
+sends as `restCommandUri` in `EXECUTE_REST_COMMAND`, with the cloud team's
+notes and where each is decided:
+
+| Route | Cloud uses it for | Cloud team's notes | Outcome |
+|---|---|---|---|
+| `/api/v1.1/managed-devices/system` | Hostname, model, base MAC and software version on the Devices page | All available through the VyOS API; the base MAC would mean filtering interfaces, error-prone | Retired 2026-12-04 (`404`), the cloud no longer calls it. Base MAC: item 2 (router reports it) |
+| `…/services/cloud-services/status` | Address and role of the interface carrying the cloud connection (e.g. `192.168.0.100`, `LAN`). The address is shown on the Devices page; role `WAN` is treated as metered | Hard for the cloud to work out: it would need the route table, and with more than one route to the internet it cannot tell which one reaches the cloud | Kept on the device (below). Real state instead of a fixed `connected`: §18.1. Role `WAN` on cellular verified 2026-12-04 |
+| `…/easyport/interfaces/all` | Ports on the Remote Management page | igOS returns an empty list | Retired 2026-12-04 (`404`) |
+| `…/cli` | `{"show":"show tech-support"}` for Diag. Info; `{"exec":"archive download-sw https://…/file.iso"}` for SCRX software update tasks | igOS ignores the body and always returns the tech-support bundle (config, version, memory, storage, log), all of which the VyOS API also provides | Item 3: keep the bundle on the device under an honest name; do not run arbitrary CLI. igOS software update goes through `/image`, never `archive download-sw` |
+| `…/vyos` | The VyOS API gateway (Refresh and all tasks) | `commandBody` fields: `action` (usually `request`), `endpoint` (e.g. `/retrieve`), `method` (`POST`/`GET`), `bodyType` (`form`, `json`, `none`; also `multipart`), `timeout` (seconds), `body` | Field reference: igos-cloud-proxy `docs/vyos-gateway.md`. `timeout` limit is 1800 s, raised to 86400 s for `/image` (2026-12-04). No key: §19.9 |
+
+Changes the cloud team suggested, and where each stands:
+
+- **Remove `…/easyport`.** Done 2026-12-04.
+- **Rename the `/api/v1.1/managed-devices` prefix.** Cosmetic; not worth a
+  coordinated change (item 10).
+- **Remove `…/system` and `…/services/cloud-services/status` and let the
+  cloud work it out.** `…/system` is gone. Keep the status route: only the
+  device knows which interface its cloud connection actually uses (with
+  failover or several default routes the route table alone does not say),
+  so it reports the address, role and link class itself (§18.1). The base
+  MAC is the same case: the device reads it from its identity data
+  (item 2).
+- **Make `…/cli` run real CLI commands; optionally add a tech-support
+  route.** Add the tech-support route; do not turn `…/cli` into an
+  unrestricted command channel (item 3).
+- **New `EXECUTE_VYOS_COMMAND` message type** with the gateway fields directly
+  in `messageParams`, instead of PerleCLOUD message → `messageParams` →
+  `commandBody` string → `body` → fields. Worth doing (item 10).
+
 **Done (2026-12-04):**
 
 - **Retired routes removed.** `/api/v1.1/managed-devices/system` and
