@@ -216,6 +216,81 @@ Units with no matching model (no EEPROM identity) are skipped and logged.
 So both options need GUI work: R needs group support (and must round-trip
 group matches in rules); Z needs the zone tab implemented.
 
+### 4.9 Containers
+
+From code (`src/conf_mode/container.py`, `data/templates/https/nginx.default.j2`)
+and nftables behavior; not yet tested on a unit.
+
+How the firewall sees a container depends on its network mode:
+
+| Mode | Interface | Path through the firewall | Result with §5 / §6 as written |
+|---|---|---|---|
+| `container network <net>` (bridge, usual) | `pod-<net>`; the unit is the prefix's first address (or `gateway`) | container → unit: input; container ↔ outside: forward; published ports: DNAT, then forward | **All dropped**: `pod-*` is in no group or zone. That includes the container's DNS (aardvark-dns on the bridge address, port 53) |
+| `allow-host-networks` | the unit's own | the unit's own traffic: output, not filtered | Outbound works; ports it listens on are closed like any service |
+| `network <net> type macvlan parent ethN` | own MAC on `ethN` | bypasses the unit's IP stack | Not filtered at all; it can't reach the unit's own addresses on `ethN` (macvlan limitation) |
+
+Podman (netavark) adds its own accept and NAT rules, but in nftables a drop
+in any base chain on a hook is final, so the VyOS chains decide.
+
+API calls from a container. nginx serves the API paths only to `127.0.0.1`
+and to `service https allow-client` addresses (IPv4 or IPv6 addresses and
+prefixes), and a caller through nginx needs an API key:
+
+- Bridge network: the container calls the unit's address on `pod-<net>`
+  (`https://172.20.0.1/`, `https://[fd00:c0::1]/`), from its own address. Add
+  the network's prefix to `allow-client`. IPv6-only networks work the same
+  way: nginx listens on `[::]:443`.
+- Host network (and programs on the unit itself): `https://127.0.0.1/`
+  works, and so do `https://[::1]/` and `https://localhost/` (`nginx.default.j2`
+  allows `::1` next to `127.0.0.1`; before 2026-12-18 they got 403, because
+  `/etc/hosts` maps `localhost` to both and `getaddrinfo` prefers `::1`).
+
+Proposal: containers are trusted outbound like a LAN; inbound only through
+published ports; container → unit only DNS by default.
+
+Option R, in every profile (the group matches nothing until a container
+network exists):
+
+```
+set firewall group interface-group CONTAINERS interface 'pod-*'
+
+set firewall ipv4 input filter rule 70 description 'container DNS (aardvark-dns)'
+set firewall ipv4 input filter rule 70 action accept
+set firewall ipv4 input filter rule 70 inbound-interface group CONTAINERS
+set firewall ipv4 input filter rule 70 protocol tcp_udp
+set firewall ipv4 input filter rule 70 destination port 53
+
+set firewall ipv4 forward filter rule 40 description 'containers to anywhere'
+set firewall ipv4 forward filter rule 40 action accept
+set firewall ipv4 forward filter rule 40 inbound-interface group CONTAINERS
+
+# device server: add rule 20 (already in edge and Wi-Fi) for published ports
+set firewall ipv4 forward filter rule 20 description 'port forwards (nat destination)'
+set firewall ipv4 forward filter rule 20 action accept
+set firewall ipv4 forward filter rule 20 connection-status nat destination
+
+# + IPv6 twins; ICMPv6 (rule 15) already covers neighbor discovery on pod-*
+```
+
+Containers that call the API also need 443 from `CONTAINERS` (customer adds
+it, with the prefix in `allow-client`).
+
+Option Z: network names are chosen by the customer, so the factory config
+can't name the members (unless `member interface` takes wildcards, open
+question 10). The customer adds, per container network:
+
+```
+set firewall zone CONTAINERS member interface pod-<net>
+set firewall zone CONTAINERS from LOCAL firewall name ACCEPT-ALL
+set firewall zone CONTAINERS from UPLINK firewall name UPLINK-TO-LAN      # published ports only (edge: from WAN, WAN-TO-LAN)
+set firewall zone UPLINK from CONTAINERS firewall name ACCEPT-ALL         # (edge: WAN)
+set firewall zone LOCAL from CONTAINERS firewall name CONTAINERS-TO-LOCAL # DNS 53, default drop
+```
+
+With Z, `container.py` should warn on commit when a `pod-<net>` interface is
+in no zone. With R nothing is needed: the `pod-*` wildcard covers new
+networks.
+
 ## 5. Option R: rules-based
 
 ### 5.1 Building blocks
@@ -231,6 +306,7 @@ editing a group, not rules:
 | `MGMT-PORTS` | port-group | 22, 80, 443 | device server, Wi-Fi |
 | `WAN-OPEN` | port-group | empty; customer adds ports to open on WAN | edge |
 | `SERIAL-PORTS` | port-group | serial line TCP ports (open question 2) | device server, Wi-Fi |
+| `CONTAINERS` | interface-group | `pod-*` (container bridge networks, §4.9) | all |
 
 Rule numbers below 100 are factory rules; customer rules go from 100 up
 (open question 1). Factory rules are evaluated first.
@@ -532,6 +608,12 @@ test and support.
   - Device server: a host using the unit as gateway is not routed; after
     enabling "route via uplink" it is (same subnet, VLAN to VLAN, to a
     WireGuard peer); serial line port in `SERIAL-PORTS` reachable.
+- Containers (§4.9), on IPv4 and on an IPv6-only container network: inside
+  the container, name resolution and outbound traffic work; a published
+  port is reachable from the uplink; `curl -k https://<gateway>/info` is
+  refused until the prefix is in `allow-client` and 443 is opened from
+  `CONTAINERS`. On the unit, `curl -k https://localhost/info` reaches the
+  API (smoketest `test_api_ipv6_localhost` covers `[::1]`).
 - GUI: open the firewall page and save a change on each option's factory
   firewall; groups / zones must survive (§4.8 risk).
 - Migration: config without firewall → firewall added, fitted to the
@@ -551,6 +633,9 @@ test and support.
 | flask-react-web | Group editor; rules with group matches; "open a port" | ✓ | |
 | flask-react-web | Zone tab: real zones, members, zone matrix, rulesets | | ✓ |
 | vyos-1x | Docs: zero trust tracker Z2/Z3 status | ✓ | ✓ |
+| vyos-build | `CONTAINERS` group and rules in every profile (§4.9) | ✓ | |
+| vyos-1x | nginx: `allow ::1` for the API (§4.9) — done 2026-12-18 | ✓ | ✓ |
+| vyos-1x | `container.py`: warn when `pod-<net>` is in no zone | | ✓ |
 | later | Option A (§7) | | |
 
 ## 11. Open questions
@@ -572,9 +657,12 @@ test and support.
    keeps its source address (needs return routes on the network)?
 10. Z: does `member interface` accept wildcards (`eth0*`) for VLANs?
 11. R or Z per product line (§8).
+12. Containers (§4.9): trusted outbound like a LAN, with only DNS to the
+    unit by default? Or closed until the customer opens them?
 
 ## 12. Change log
 
 | Date | Change |
 |---|---|
 | 2026-12-17 | Document started (auto-open design). Same day, after review: per-model factory defaults (profiles edge / device server / device server + Wi-Fi), migration of existing units, management LAN-only on edge models, GUI/SSH kept on device-server Ethernet ports; device servers route nothing by default with a one-step switch to route back out the same port. Restructured into option R (rules), option Z (zones) and option A (auto-open, future); GUI state recorded (zone tab is a mock-up, no group support). |
+| 2026-12-18 | Added §4.9 containers: bridge networks are dropped by the defaults as written; `CONTAINERS` group (R) or zone (Z); API access from containers over IPv4 and IPv6. Open question 12. nginx now allows the API from `::1`, so `https://localhost/` works on the unit. |
