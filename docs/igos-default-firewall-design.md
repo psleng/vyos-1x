@@ -58,10 +58,12 @@ Taken:
 |---|---|
 | Closed by default | Yes, input and forward, IPv4 and IPv6 |
 | Edge models (WAN + LAN) | Management from LAN only; WAN closed |
-| Device servers (one or two Ethernet ports) | GUI and SSH stay reachable on the Ethernet port(s); nothing routed by default, routing back out the same port one step away |
+| Device servers (one or two Ethernet ports) | GUI and SSH (when enabled) stay reachable on the Ethernet port(s); nothing routed by default, routing back out the same port one step away |
+| SSH service on device servers | Off in the factory config (as on every model today); port 22 stays open in the firewall; the GUI offers it at first setup and turns on `dynamic-protection` with it (§4.10) |
 | Existing units | Migrate: add the default firewall to units that have none |
 | Stray sockets | Mask rpcbind and snmptrapd in the image |
-| Auto-open | Keep as a future option (§7) |
+| Auto-open | Keep as a future option (§7). First provider would be serial lines, which would replace the manual `SERIAL-PORTS` group; **future item**, not part of the current defaults (2026-12-18) |
+| Serial ports (IOLAN SDX1/2/4) | Factory config has no `service serial`: ports stay off (the board powers the transceivers off at boot until a port is configured) and `SERIAL-PORTS` stays empty. No port is exposed until the customer configures it and opens its TCP port. Decided 2026-12-18; the usual customer use case is not known yet |
 
 Pending:
 
@@ -149,9 +151,24 @@ until routing is enabled (open question 9).
 
 New vyos-build live-build hook (`data/live-build-config/hooks/live/`):
 
-- `systemctl mask rpcbind.socket rpcbind.service`
+- `systemctl mask rpcbind.socket rpcbind.service` — **on hold**, see below
 - `systemctl mask snmptrapd.socket` (`snmptrapd.service` stays available
-  for when a trap receiver is configured)
+  for when a trap receiver is configured). Nothing in vyos-1x receives
+  traps (`service snmp trap-target` only sends), so there is no downside.
+
+Status (2026-12-18): the hook is not written yet. Until it is, the sockets
+exist and only the firewall keeps them closed (R device-server profile,
+default drop on input).
+
+**rpcbind caveat.** vyos-1x Depends on `nfs-common` for the serial NFS
+remote port buffer (`debian/control`; `serial.py` sets `port_buffer_remote`
+for `nfs.server.address`; `iolan_apps` does the mount, source not in
+vyos-build). An NFSv3 mount without `-o nolock` needs a local `rpc.statd`,
+which needs rpcbind, so masking it would break the buffer. NFSv4 and
+`nolock` mounts don't need it. Before masking rpcbind, check how
+`iolan_apps` mounts (version, `nolock`) or test a serial buffer to an NFS
+server on a unit. If it can't be masked, leave it and rely on the firewall.
+Also note: masking only affects units that install the new image.
 
 Needed with either option: both trust the LAN fully (edge, Wi-Fi LAN), so
 without masking those listeners stay reachable from inside, and a customer
@@ -252,6 +269,7 @@ Option R, in every profile (the group matches nothing until a container
 network exists):
 
 ```
+# NOT YET SHIPPABLE: interface-group members reject the 'pod-*' wildcard (open question 13)
 set firewall group interface-group CONTAINERS interface 'pod-*'
 
 set firewall ipv4 input filter rule 70 description 'container DNS (aardvark-dns)'
@@ -291,6 +309,33 @@ With Z, `container.py` should warn on commit when a `pod-<net>` interface is
 in no zone. With R nothing is needed: the `pod-*` wildcard covers new
 networks.
 
+### 4.10 SSH off by default
+
+No model's `default-config` has `service ssh`, and the factory `igos` user
+has a locked password (`encrypted-password '!'`), so SSH at first boot
+would only add a listener that can't accept a login. Device servers keep
+it that way:
+
+- **Service off, port open.** Port 22 stays in `MGMT-PORTS` (R) or
+  `UPLINK-TO-LOCAL` (Z), so turning SSH on needs no firewall change. Whether
+  the service runs is the control.
+- **Why off:** less attack surface (sshd has had pre-login flaws such as
+  CVE-2024-6387); secure-by-default and least-functionality expectations
+  (EU Cyber Resilience Act, IEC 62443-4-2) that device-server customers
+  check against.
+- **One step to turn on.** The GUI's first-time setup offers an unchecked
+  "Enable SSH" box next to the password step; the SSH page can turn it on
+  later.
+- **Brute-force blocking with it.** When the GUI turns SSH on it also sets
+  `service ssh dynamic-protection` (sshguard). sshguard reads sshd's log and
+  blocks an address through its own nftables table, so it works alongside
+  this firewall. VyOS defaults: `threshold` 30 (about 3 failed logins at 10
+  points each), `block-time` 120 s (×1.5 for each repeat block),
+  `detect-time` 1800 s (score forgotten after 30 minutes), `allow-from`
+  for addresses never blocked. It covers SSH only, not the GUI login.
+- **Recovery without SSH:** the `ttyS0` console or the push-button factory
+  reset, if the GUI fails on a unit whose owner never turned SSH on.
+
 ## 5. Option R: rules-based
 
 ### 5.1 Building blocks
@@ -302,7 +347,7 @@ editing a group, not rules:
 |---|---|---|---|
 | `LAN` | interface-group | trusted inside interfaces | edge, Wi-Fi |
 | `WAN` | interface-group | untrusted outside interfaces | edge |
-| `UPLINK` | interface-group | `eth0*`, `eth1*` (wildcards also match VLAN sub-interfaces) | device server, Wi-Fi |
+| `UPLINK` | interface-group | `eth0`, `eth1` (dual-port models only). `interface-group` members don't accept wildcards (`eth0*`, `pod-*` fail validation); a VLAN sub-interface (`eth0.10`) is added by name | device server, Wi-Fi |
 | `MGMT-PORTS` | port-group | 22, 80, 443 | device server, Wi-Fi |
 | `WAN-OPEN` | port-group | empty; customer adds ports to open on WAN | edge |
 | `SERIAL-PORTS` | port-group | serial line TCP ports (open question 2) | device server, Wi-Fi |
@@ -369,8 +414,8 @@ the agent connects out and replies match `established`.
 ### 5.4 Device server, and device server + Wi-Fi
 
 ```
-set firewall group interface-group UPLINK interface 'eth0*'
-set firewall group interface-group UPLINK interface 'eth1*'   # dual-port models only
+set firewall group interface-group UPLINK interface eth0
+set firewall group interface-group UPLINK interface eth1      # dual-port models only (not the SDX)
 set firewall group port-group MGMT-PORTS port 22
 set firewall group port-group MGMT-PORTS port 80
 set firewall group port-group MGMT-PORTS port 443
@@ -547,6 +592,9 @@ routing guard deletes `intra-zone-filtering` on `UPLINK`.
 
 ## 7. Option A: services open their own ports (future)
 
+Status (2026-12-18): **future item**; the serial-line provider below is the
+first candidate. Until then `SERIAL-PORTS` is edited by hand.
+
 Outline, to design in detail later:
 
 - `src/conf_mode/firewall.py` derives "auto" rules from service config at
@@ -579,7 +627,7 @@ Outline, to design in detail later:
 | Mental model | Rule lists per hook plus groups | "LAN may reach WAN, WAN may not reach LAN, management from LAN"; familiar from Cisco ZBFW, Fortinet, SRX |
 | Seeing the policy | Read input and forward rule lists | `show firewall zone-policy` matrix |
 | Open a port on WAN | Add port to `WAN-OPEN` (1 command) | Same, `WAN-OPEN` referenced from `WAN-TO-LOCAL` (1 command) |
-| Add a VLAN / new LAN interface | Often nothing (`eth0*` wildcard); else add to group (1) | Add to a zone (1); forgetting it cuts the interface off from the router |
+| Add a VLAN / new LAN interface | Add to the group by name (1) | Add to a zone (1); forgetting it cuts the interface off from the router |
 | Add an isolated guest network | New group + input and forward rules (several, error-prone) | New zone + its `from` policies (clearer; grows per zone pair: 3 zones = 6 pairs, 5 = 20) |
 | Router's own traffic | Not filtered | Filtered; needs `from LOCAL` on every zone (shipped, but a trap for customers who rebuild zones) |
 | IPv4 + IPv6 | Rules twice | Rulesets twice (`name` + `ipv6-name`) |
@@ -636,14 +684,18 @@ test and support.
 | vyos-build | `CONTAINERS` group and rules in every profile (§4.9) | ✓ | |
 | vyos-1x | nginx: `allow ::1` for the API (§4.9) — done 2026-12-18 | ✓ | ✓ |
 | vyos-1x | `container.py`: warn when `pod-<net>` is in no zone | | ✓ |
+| flask-react-web | First-time setup: unchecked "Enable SSH" box; turning SSH on also sets `dynamic-protection` (§4.10) | ✓ | ✓ |
 | later | Option A (§7) | | |
 
 ## 11. Open questions
 
 1. R: factory rules 10–99, customer rules 100+. OK?
-2. `SERIAL-PORTS` default contents: empty (customer adds each line's port)
-   or a conventional range pre-opened (e.g. 10001–10016)? Does VyOS accept
-   a rule that references an empty port-group (to verify)?
+2. `SERIAL-PORTS` default contents: **decided 2026-12-18: empty**, and no
+   serial service in the factory config (customer adds each line's port).
+   Empty port-group verified in code (renders an empty nft set; only a
+   warning), not yet on a unit. Still open: what the usual customer setup
+   is (raw TCP, Telnet, SSH or TLS), which decides what the GUI and the
+   future auto-open (§7) should offer first.
 3. Migration lockout guard: keep 22/80/443 open on WAN for migrated edge
    units (current proposal), or close and rely on PerleCLOUD / LAN access?
 4. Ping on edge WAN: drop (stealth) or allow rate-limited?
@@ -659,6 +711,17 @@ test and support.
 11. R or Z per product line (§8).
 12. Containers (§4.9): trusted outbound like a LAN, with only DNS to the
     unit by default? Or closed until the customer opens them?
+13. `CONTAINERS` with `pod-*`: `interface-group` members and
+    `inbound-interface name` both reject it (`name` doesn't list `pod`
+    either). Allow the wildcard in the XML, or have `container.py` add each
+    `pod-<net>` to the group?
+14. Mask rpcbind? Depends on how `iolan_apps` mounts the serial NFS
+    buffer (§4.5). snmptrapd can be masked regardless.
+15. Remaining gaps after the SDX defaults (2026-12-18): migration `3-to-4`
+    not written (existing units get no firewall); masking hook not written;
+    `SERIAL-PORTS` empty, so serial-over-network is blocked until ports are
+    added; GUI save may delete the `group` nodes (§4.8); nothing tested on a
+    unit yet (§9).
 
 ## 12. Change log
 
@@ -666,3 +729,6 @@ test and support.
 |---|---|
 | 2026-12-17 | Document started (auto-open design). Same day, after review: per-model factory defaults (profiles edge / device server / device server + Wi-Fi), migration of existing units, management LAN-only on edge models, GUI/SSH kept on device-server Ethernet ports; device servers route nothing by default with a one-step switch to route back out the same port. Restructured into option R (rules), option Z (zones) and option A (auto-open, future); GUI state recorded (zone tab is a mock-up, no group support). |
 | 2026-12-18 | Added §4.9 containers: bridge networks are dropped by the defaults as written; `CONTAINERS` group (R) or zone (Z); API access from containers over IPv4 and IPv6. Open question 12. nginx now allows the API from `::1`, so `https://localhost/` works on the unit. |
+| 2026-12-18 | Option R device-server profile written into the vyos-build `default-config` of IOLAN SDX1, SDX2, SDX4 (and -T): `UPLINK` = `eth0`, empty `SERIAL-PORTS`, no `CONTAINERS` (wildcards not accepted, open question 13). The factory `service ntp allow-client` list is removed on these models: NTP client only, no udp 123 server. Same day: NTS servers replace the NTP pool (zero-trust Z8), `super-operator` gets `password-reset`, and the redundant `graphql authentication type key` is dropped. |
+| 2026-12-18 | Decided: SSH stays off by default on device servers, port 22 stays open in the firewall; GUI first-time setup offers SSH and turns on `dynamic-protection` with it (§3, §4.10). |
+| 2026-12-18 | Decided: IOLAN SDX1/2/4 ship no serial configuration (ports off, `SERIAL-PORTS` empty); auto-open of serial ports (§7) recorded as a future item (§3, §7, open question 2). |

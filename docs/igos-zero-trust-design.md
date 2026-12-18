@@ -36,7 +36,7 @@ Severity uses the same scale as the GUI findings document.
 | Z5 | Identity | MFA is available (PAM OTP, used by SSH and the GUI) but never required, not even for administrators | Medium | Open (§2.4) |
 | Z6 | Identity | Factory operator groups `default` and `super-operator` both allow `*`: every operator can run every operational command | Medium | Open (§2.5) |
 | Z7 | Devices | Unit identity to PerleCLOUD is a bearer token (TPM-sealed), not a device certificate; registration PIN file is world-readable; strength of TPM sealing on unfused (HS-FS) parts unconfirmed | Medium | Open (§2.6) |
-| Z8 | Devices | Time is unauthenticated (NTP pool, no NTS), yet certificates, temporary-account expiry, OTP and logs depend on it | Medium | Open (§2.7) |
+| Z8 | Devices | Time is unauthenticated (NTP pool, no NTS), yet certificates, temporary-account expiry, OTP and logs depend on it | Medium | In progress: NTS servers in the IOLAN SDX1/2/4 factory configs (2026-12-18); other models and existing units open (§2.7) |
 | Z9 | Devices | Secure boot, dm-verity and signed images depend on build flags and fused parts; no attestation of boot state to PerleCLOUD | Medium | Partial (§2.8) |
 | Z10 | Networks | The router's own LAN, VPN and Wi-Fi networks are flat by default: any device or VPN user reaches every host | Medium | Open (§2.9) |
 | Z11 | Applications | Loopback is trusted: Flask (127.0.0.1:5000, plain HTTP), Redis (no password) and FRR vty ports are reachable by any local process | Low | Open (§2.10) |
@@ -159,6 +159,17 @@ whether it answers there.
   servers by default (for example `time.cloudflare.com`, `nts.netnod.se`),
   keeping the clock floor and fallback sources from
   [igos-clock-design.md](igos-clock-design.md).
+- **Done for IOLAN SDX1/2/4 (2026-12-18):** the factory config uses
+  `time.cloudflare.com`, `nts.netnod.se` and `ptbtime1.ptb.de` (all with
+  `nts`; three independent operators so chrony can outvote one bad source;
+  NTS-KE on tcp 4460 checked from the workstation). The pool is dropped:
+  `pool.ntp.org` has no NTS, and an unauthenticated source next to NTS ones
+  would let an on-path attacker still move the clock. Cost: a network that
+  blocks tcp 4460 or udp 123 gets no NTP, and the unit falls back to the
+  HTTPS time source of the clock design. NTS checks certificate dates, so a
+  unit whose clock is wrong (flat supercap) needs that HTTPS time first;
+  chrony's `nocerttimecheck` is not exposed in `service ntp` yet. Not tested
+  on a unit; other models and existing units still ship the pool.
 
 ### 2.8 Z9: boot integrity and attestation (Devices, Medium, partial)
 
