@@ -397,6 +397,12 @@ class ModemEvent(str, Enum):
     SIM_SWITCH_COMPLETE = "sim_switch_complete"
     ENTER_IDLE = "enter_idle"  # Transition to REGISTERED_IDLE (connect-on-demand)
 
+
+def _hostsd_dns_tags(interface_name):
+    """vyos-hostsd name-server tags the carrier DNS servers are registered under."""
+    return [interface_name, f'dhcp-{interface_name}', f'dhcpv6-{interface_name}']
+
+
 class ModemStateMachine:
     modem_state_machines = {}
 
@@ -1693,13 +1699,7 @@ class ModemStateMachine:
                     # SLAAC address on the downstream host the entire time
                     # the modem is gone (and through any subsequent v4-only
                     # bearer if the deprecation path never re-runs).
-                    try:
-                        if self._passthrough.cfg.is_active():
-                            await self._passthrough.teardown()
-                    except Exception as pt_err:
-                        logger.warning("IP passthrough teardown failed during SIM switch: %s",
-                                      pt_err,
-                                      extra={'interface_number': self.interface_number})
+                    await self._passthrough_bearer_lost('SIM switch')
                     # Invalidate the proxy — it points to a stale D-Bus path
                     self.proxy = None
                     self.modem_path = None
@@ -1740,13 +1740,7 @@ class ModemStateMachine:
                 # at the end of this handler when the modem is gone — so
                 # without an explicit teardown here the LAN host keeps
                 # SLAAC'ing the dead carrier prefix for hours.
-                try:
-                    if self._passthrough.cfg.is_active():
-                        await self._passthrough.teardown()
-                except Exception as pt_err:
-                    logger.warning("IP passthrough teardown failed on modem removal: %s",
-                                  pt_err,
-                                  extra={'interface_number': self.interface_number})
+                await self._passthrough_bearer_lost('modem removal')
 
                 # Clean up current modem references
                 self.proxy = None
@@ -11575,7 +11569,11 @@ class ModemStateMachine:
                 if hasattr(self, '_bridging_applied') else []
             target_changed = bool(applied_ifaces) and (new_iface not in applied_ifaces)
             if applied_ifaces and (not enabled or target_changed):
-                await self._bridging_remove_all()
+                await self._bridging_remove_all(permanent=not enabled)
+            elif not enabled:
+                # Nothing applied (bearer down), but ULA advertisements may run.
+                await self._bridging_radvd.stop()
+            await self._bridging_refresh_lan_ra()
         except Exception as e:
             logger.warning("IPv6 bridging reconcile failed: %s", e,
                            extra={'interface_number': self.interface_number})
@@ -15954,6 +15952,11 @@ class ModemStateMachine:
                 await asyncio.sleep(check_interval)
                 state = (self.machine.current_state
                          if getattr(self, 'machine', None) else None)
+                # Every state, airplane mode included: bridged-LAN ULA
+                # advertisements and the ip-passthrough management address /
+                # no-carrier lease do not depend on the modem.
+                await self._bridging_refresh_lan_ra()
+                await self._passthrough_ensure_no_carrier()
                 if getattr(self, '_admin_disabled', False):
                     # Admin-disable deliberately leaves the FSM object/state
                     # in place for later re-enable while its dedicated path
@@ -16821,8 +16824,11 @@ class ModemStateMachine:
             # Tear down every downstream artifact (passthrough,
             # ipv6-bridging, FSM MSS clamp, link DOWN).  Done BEFORE we
             # power the modem off so that any feature whose teardown
-            # needs working network/DBus state can still complete.
-            await self._teardown_downstream_features(remove_default_route=True)
+            # needs working network/DBus state can still complete.  The
+            # wwan stays configured, so the LAN keeps its management
+            # reachability (ULA advertisements, passthrough mgmt address).
+            await self._teardown_downstream_features(remove_default_route=True,
+                                                     keep_lan_management=True)
 
             # Drive modem into airplane mode (RF off) — this is the real
             # "off" the user expects when they `set ... disable`.  If the
@@ -16839,14 +16845,19 @@ class ModemStateMachine:
             logger.error(f"Error during admin disable: {e}",
                        extra={'interface_number': self.interface_number})
 
-    async def _teardown_downstream_features(self, remove_default_route=False):
+    async def _teardown_downstream_features(self, remove_default_route=False,
+                                            keep_lan_management=False):
         """Tear down every FSM-installed downstream artifact.
 
         Used by both ``shutdown()`` (interface deleted) and
-        ``_admin_disable()`` (interface administratively disabled) so the
+        ``_admin_disable()`` (airplane mode) so the
         operator sees a clean slate on the LAN side regardless of which
         path was taken.  Idempotent — each sub-teardown is gated on
-        whether the feature was actually active.
+        whether the feature was actually active.  With
+        *keep_lan_management* (airplane mode: the interface stays
+        configured) the LAN keeps its management reachability: bridged-LAN
+        ULA advertisements and the passthrough management address and
+        no-carrier lease.
 
         Cleans up:
           * IP passthrough (dnsmasq, policy routes, conntrack rules)
@@ -16876,7 +16887,11 @@ class ModemStateMachine:
         # active.  teardown() is itself idempotent but this avoids log noise.
         try:
             if hasattr(self, '_passthrough') and self._passthrough.cfg.is_active():
-                await self._passthrough.teardown()
+                if keep_lan_management:
+                    await self._passthrough.teardown(keep_mgmt=True)
+                    await self._passthrough.ensure_mgmt_only()
+                else:
+                    await self._passthrough.teardown()
                 logger.info("IP passthrough torn down",
                            extra={'interface_number': self.interface_number})
         except Exception as e:
@@ -16884,10 +16899,12 @@ class ModemStateMachine:
                           extra={'interface_number': self.interface_number})
 
         # IPv6 bridging — remove bridged /64, proxy-NDP, stop radvd,
-        # cancel background netlink watcher.
+        # cancel background netlink watcher.  radvd may run (LAN ULA
+        # advertisements) even when no carrier prefix was ever applied.
         try:
-            if (hasattr(self, '_bridging_applied') and self._bridging_applied):
-                await self._bridging_remove_all()
+            had_prefix = bool(getattr(self, '_bridging_applied', None))
+            await self._bridging_remove_all(permanent=not keep_lan_management)
+            if had_prefix:
                 logger.info("IPv6 bridging torn down",
                            extra={'interface_number': self.interface_number})
         except Exception as e:
@@ -18883,7 +18900,7 @@ class ModemStateMachine:
             import vyos.hostsd_client
             hc = vyos.hostsd_client.Client()
             hc.delete_name_server_tags_system([interface_name])
-            hc.delete_name_servers([interface_name])
+            hc.delete_name_servers(_hostsd_dns_tags(interface_name))
             hc.apply()
         except Exception:
             pass  # hostsd may not be running; non-fatal
@@ -19006,12 +19023,7 @@ class ModemStateMachine:
 
             # Tear down IP passthrough so no stale lease is advertised to the
             # downstream device while the bearer is gone.
-            try:
-                if self._passthrough.cfg.is_active():
-                    await self._passthrough.teardown()
-            except Exception as pt_err:
-                logger.warning("IP passthrough teardown failed: %s", pt_err,
-                              extra={'interface_number': self.interface_number})
+            await self._passthrough_bearer_lost('bearer disconnect')
 
             # Clear timer
             self._bearer_disconnect_timer = None
@@ -19964,6 +19976,61 @@ class ModemStateMachine:
                    len(self._bridging_applied), len(self._bridging_pending),
                    extra={'interface_number': self.interface_number})
 
+    async def _bridging_refresh_lan_ra(self):
+        """Keep the bridged LAN's router advertisements in step with config.
+
+        Ensures the radvd unit advertises the LAN's ULA prefixes whenever
+        ipv6-bridging is configured, bearer or not, and picks up ULA address
+        changes on the LAN (a change to `interfaces ethernet <lan> address`
+        does not re-run the wwan conf script).  Cheap and idempotent: radvd
+        is only reloaded when the rendered conf changes.
+        """
+        lan = self._bridging_target_interface()
+        if not lan:
+            return
+        cfg = self._bridging_config
+        try:
+            await self._bridging_radvd.refresh(
+                lan,
+                min_interval=int(cfg.get('ra_min_interval', 3)),
+                max_interval=int(cfg.get('ra_max_interval', 10)),
+                preferred_lft=int(cfg.get('ra_preferred_lifetime', 1800)),
+                valid_lft=int(cfg.get('ra_valid_lifetime', 3600)),
+            )
+        except Exception as e:
+            logger.debug("IPv6 bridging LAN RA refresh failed: %s", e,
+                        extra={'interface_number': self.interface_number})
+
+    async def _passthrough_ensure_no_carrier(self):
+        """ip-passthrough without a carrier: keep the management address and
+        the no-carrier lease for the downstream device.  No-op while the
+        bearer is up (the bearer-IP apply path owns the LAN port then)."""
+        pt = getattr(self, '_passthrough', None)
+        if pt is None or not pt.cfg.is_active():
+            return
+        if self.machine.current_state == ModemState.CONNECTED.value:
+            return
+        try:
+            await pt.ensure_mgmt_only()
+        except Exception as e:
+            logger.debug("Passthrough no-carrier ensure failed: %s", e,
+                         extra={'interface_number': self.interface_number})
+
+    async def _passthrough_bearer_lost(self, reason):
+        """Bearer gone: drop the carrier handoff, keep the router reachable.
+
+        The management address stays on the LAN port and the downstream
+        device gets a short no-carrier lease until the bearer returns.
+        """
+        try:
+            if self._passthrough.cfg.is_active():
+                await self._passthrough.teardown(keep_mgmt=True)
+                await self._passthrough.ensure_mgmt_only()
+        except Exception as pt_err:
+            logger.warning("IP passthrough teardown failed (%s): %s",
+                           reason, pt_err,
+                           extra={'interface_number': self.interface_number})
+
     async def _bridging_apply_radvd(self):
         """Start or reload the FSM-owned radvd for the bridged LAN.
 
@@ -19997,8 +20064,14 @@ class ModemStateMachine:
             logger.error("IPv6 bridging radvd apply failed: %s", e,
                         extra={'interface_number': self.interface_number})
 
-    async def _bridging_remove_all(self):
-        """Remove the bridged prefix from the downstream interface and reset state."""
+    async def _bridging_remove_all(self, permanent=False):
+        """Remove the bridged prefix from the downstream interface and reset state.
+
+        On a bearer loss the LAN keeps its router advertisements for the
+        configured ULA prefixes (the carrier prefix is deprecated and
+        withdrawn).  *permanent* (feature removed, interface deleted or
+        disabled) stops them as well.
+        """
         # Stop background tasks first so they don't race with cleanup.
         self._bridging_stop_background_tasks()
         # Remove the NPTv6 prefix map (no-op unless translate mode installed it).
@@ -20007,12 +20080,14 @@ class ModemStateMachine:
         except Exception as e:
             logger.debug("IPv6 NPTv6 remove failed: %s", e,
                         extra={'interface_number': self.interface_number})
-        # Stop the FSM-owned radvd so it doesn't keep advertising a
-        # prefix we no longer hold.
+        # Stop advertising the prefix we no longer hold.
         try:
-            await self._bridging_radvd.stop()
+            if permanent:
+                await self._bridging_radvd.stop()
+            else:
+                await self._bridging_radvd.clear_carrier()
         except Exception as e:
-            logger.debug("IPv6 bridging radvd stop failed: %s", e,
+            logger.debug("IPv6 bridging radvd withdraw failed: %s", e,
                         extra={'interface_number': self.interface_number})
         # Flush any proxy-NDP entries we installed on the wwan side.
         await self._bridging_flush_proxy_entries()
@@ -21265,8 +21340,16 @@ class ModemStateMachine:
                 try:
                     import vyos.hostsd_client
                     hc = vyos.hostsd_client.Client()
-                    hc.delete_name_servers([interface_name])
-                    hc.add_name_servers({interface_name: all_dns})
+                    hc.delete_name_servers(_hostsd_dns_tags(interface_name))
+                    # The '<iface>' tag feeds the router's own resolv.conf;
+                    # 'dhcp-'/'dhcpv6-<iface>' are what `service dns
+                    # forwarding dhcp <iface>` forwards LAN queries to.
+                    servers = {interface_name: all_dns}
+                    if bearer_ips.get('ipv4_dns'):
+                        servers[f'dhcp-{interface_name}'] = bearer_ips['ipv4_dns']
+                    if bearer_ips.get('ipv6_dns'):
+                        servers[f'dhcpv6-{interface_name}'] = bearer_ips['ipv6_dns']
+                    hc.add_name_servers(servers)
                     hc.add_name_server_tags_system([interface_name])
                     hc.apply()
                     logger.info(f"Registered carrier DNS servers with VyOS: {', '.join(all_dns)}",
@@ -21513,7 +21596,7 @@ class ModemStateMachine:
             import vyos.hostsd_client
             hc = vyos.hostsd_client.Client()
             hc.delete_name_server_tags_system([interface_name])
-            hc.delete_name_servers([interface_name])
+            hc.delete_name_servers(_hostsd_dns_tags(interface_name))
             hc.apply()
         except Exception:
             pass  # hostsd may not be running; non-fatal
