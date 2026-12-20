@@ -64,6 +64,11 @@ Taken:
 | Stray sockets | Mask rpcbind and snmptrapd in the image |
 | Auto-open | Keep as a future option (§7). First provider would be serial lines, which would replace the manual `SERIAL-PORTS` group; **future item**, not part of the current defaults (2026-12-18) |
 | Serial ports (IOLAN SDX1/2/4) | Factory config has no `service serial`: ports stay off (the board powers the transceivers off at boot until a port is configured) and `SERIAL-PORTS` stays empty. No port is exposed until the customer configures it and opens its TCP port. Decided 2026-12-18; the usual customer use case is not known yet |
+| Edge LAN interface (IRG) | `eth0` directly, no bridge: every IRG model has one Ethernet port and no Wi-Fi (`model.conf`: `ethernet = 1`, `wifi = false`). Decided 2026-12-20 |
+| Edge IPv4 / IPv6 (IRG) | IPv4: `eth0` 192.168.1.1/24, DHCP server and DNS (forwarded to the carrier's DNS servers: `service dns forwarding dhcp wwan0`), masquerade out `wwan0`. IPv6: the carrier /64 on `eth0` (`wwan0 ipv6-bridging interface eth0`), plus ULA `fd08::1/64` for management. GUI reachable from `eth0` over both. Decided 2026-12-20 |
+| Serial ports on edge (IRG) | Same as the SDX: no serial config, `SERIAL-PORTS` empty; a port added to it opens on the WAN (LAN reaches everything anyway). Decided 2026-12-20 |
+| Ping on edge WAN | Dropped, IPv4 and IPv6 (stealth). Decided 2026-12-20 |
+| PerleCLOUD | Already on by default on every model without config: the igos-cloud-proxy package enables its systemd unit, and `service_cloud.py` only stops it when `service cloud` is configured and then removed. It connects out, so no firewall rule is needed |
 
 Pending:
 
@@ -87,7 +92,7 @@ Three profiles cover every model's factory interface layout:
 
 | Profile | Models | Interfaces in `default-config` | Roles |
 |---|---|---|---|
-| **Edge** | IRG-1000, IRG-1A00, IRG-4000, IRG-5611[-C], IRG-5612[-C], IRG-7610[-C] | `br1` 192.168.1.1/24 (DHCP server, DNS), `wwan0` (cellular, source NAT out) | LAN = `br1`; WAN = `wwan0` |
+| **Edge** | IRG-1000, IRG-1A00, IRG-4000, IRG-5611[-C], IRG-5612[-C], IRG-7610[-C] | `eth0` 192.168.1.1/24 + `fd08::1/64` (DHCP server, DNS) and the carrier /64 (`ipv6-bridging`); `wwan0` (cellular, source NAT out) | LAN = `eth0`; WAN = `wwan0` |
 | **Device server** | IOLAN-1000, -2A00, -2B00, -2C00, -3000, -4000, SDX1[-T], SDX2[-T], SDX4[-T], SDM2/SDM4 (all variants) | `eth0` (+ `eth1`), DHCP | UPLINK = `eth0`, `eth1` (management and serial data) |
 | **Device server + Wi-Fi AP** | IOLAN-2D00, -2E00, -2F00, SDW2/SDW4 (all variants) | `eth0`, `eth1` DHCP; `br1` 192.168.1.1/24 over `wlanN` (DHCP server, DNS) | UPLINK = `eth0`, `eth1`; LAN = `br1` |
 
@@ -101,7 +106,7 @@ What each profile allows, whichever option implements it:
 |---|---|---|---|
 | LAN → router | all | — | all |
 | UPLINK → router | — | SSH, HTTP(S), serial ports, ping | SSH, HTTP(S), serial ports, ping |
-| WAN → router | only ports the customer opens | — | — |
+| WAN → router | only ports the customer opens (`WAN-OPEN`, `SERIAL-PORTS`) | — | — |
 | LAN → WAN / UPLINK | all | — | all (source NAT out `eth0`) |
 | WAN / UPLINK → LAN | port forwards only | — | port forwards only |
 | UPLINK → UPLINK (routed back out) | — | off; one step to enable (§4.4) | off; one step to enable |
@@ -117,10 +122,24 @@ What each profile allows, whichever option implements it:
   `ipv6-name` for Z).
 - IPv6 forwarding stays on; SLAAC works because vyos-1x sets
   `accept_ra = 2` for `ipv6 address autoconf` (verified on 10.10.200.6).
-- IRG `wwan0 ipv6-bridging br1` passes IPv6 through a bridge, not the inet
-  forward hook, so IPv6 to LAN hosts behind an IRG is not filtered by
-  either option. Covering it needs `firewall bridge` rules (open
-  question 6).
+- IRG `wwan0 ipv6-bridging interface eth0` routes, despite its name: the
+  wwan FSM puts the carrier /64 on `eth0`, turns on forwarding and
+  proxy-NDP on `wwan0`, and runs its own radvd on `eth0`
+  (`interfaces_wwan_state_machine.py`, `docs/vyos-wwan-set-commands.md`).
+  LAN IPv6 traffic therefore passes the inet forward hook, and the normal
+  `firewall ipv6 forward` rules filter it; no bridge rules are needed.
+- With `ipv6-bridging translate-prefix` (NPTv6, not in the factory config)
+  the FSM DNATs **every** inbound packet for the carrier /64 to the
+  internal /64 (table `ip6 wwanN_nptv6`). A forward rule matching
+  `connection-status nat destination` would then accept all inbound IPv6
+  to the whole LAN, so the edge IPv6 forward chain has no such rule.
+- The ULA `fd08::1/64` on `eth0` is the router's address. Every ULA /64 on
+  the bridged LAN is advertised for SLAAC whether or not the bearer is up
+  (router lifetime 0 without it), by `igos-wwan-lan-radvd@wwan0.service`,
+  which keeps running when the wwan manager stops or crashes. So
+  `fd08::1` is reachable over IPv6 from the LAN, IPv6-only hosts
+  included, with the cellular link down (decided 2026-12-20, open
+  question 16).
 
 ### 4.4 Device servers and routing
 
@@ -350,7 +369,7 @@ editing a group, not rules:
 | `UPLINK` | interface-group | `eth0`, `eth1` (dual-port models only). `interface-group` members don't accept wildcards (`eth0*`, `pod-*` fail validation); a VLAN sub-interface (`eth0.10`) is added by name | device server, Wi-Fi |
 | `MGMT-PORTS` | port-group | 22, 80, 443 | device server, Wi-Fi |
 | `WAN-OPEN` | port-group | empty; customer adds ports to open on WAN | edge |
-| `SERIAL-PORTS` | port-group | serial line TCP ports (open question 2) | device server, Wi-Fi |
+| `SERIAL-PORTS` | port-group | serial line TCP ports (open question 2); opened on `UPLINK` (device server, Wi-Fi) or `WAN` (edge) | all |
 | `CONTAINERS` | interface-group | `pod-*` (container bridge networks, §4.9) | all |
 
 Rule numbers below 100 are factory rules; customer rules go from 100 up
@@ -387,7 +406,7 @@ The output chain is left alone: the router's own traffic is not filtered.
 ### 5.3 Edge (IRG)
 
 ```
-set firewall group interface-group LAN interface br1
+set firewall group interface-group LAN interface eth0
 set firewall group interface-group WAN interface wwan0
 
 set firewall ipv4 input filter rule 30 description 'LAN to router'
@@ -398,6 +417,11 @@ set firewall ipv4 input filter rule 40 action accept
 set firewall ipv4 input filter rule 40 inbound-interface group WAN
 set firewall ipv4 input filter rule 40 protocol tcp_udp
 set firewall ipv4 input filter rule 40 destination group port-group WAN-OPEN
+set firewall ipv4 input filter rule 50 description 'serial line ports'
+set firewall ipv4 input filter rule 50 action accept
+set firewall ipv4 input filter rule 50 inbound-interface group WAN
+set firewall ipv4 input filter rule 50 protocol tcp_udp
+set firewall ipv4 input filter rule 50 destination group port-group SERIAL-PORTS
 
 set firewall ipv4 forward filter rule 10 description 'LAN to anywhere'
 set firewall ipv4 forward filter rule 10 action accept
@@ -405,11 +429,29 @@ set firewall ipv4 forward filter rule 10 inbound-interface group LAN
 set firewall ipv4 forward filter rule 20 description 'port forwards (nat destination)'
 set firewall ipv4 forward filter rule 20 action accept
 set firewall ipv4 forward filter rule 20 connection-status nat destination
+
+# IPv6: input rules 30-50 twinned; ICMPv6 echo from WAN dropped before rule 15
+set firewall ipv6 input filter rule 14 description 'no ping from WAN'
+set firewall ipv6 input filter rule 14 action drop
+set firewall ipv6 input filter rule 14 inbound-interface group WAN
+set firewall ipv6 input filter rule 14 protocol ipv6-icmp
+set firewall ipv6 input filter rule 14 icmpv6 type-name echo-request
+# IPv6 forward: rule 10 only, no 'nat destination' rule (§4.3, NPTv6)
+set firewall ipv6 forward filter rule 10 description 'LAN to anywhere'
+set firewall ipv6 forward filter rule 10 action accept
+set firewall ipv6 forward filter rule 10 inbound-interface group LAN
 ```
 
-GUI, SSH, DHCP, DNS and NTP work from the LAN; nothing answers on the
-cellular WAN (no ping either, open question 4). PerleCLOUD keeps working:
-the agent connects out and replies match `established`.
+GUI, SSH, DHCP, DNS and NTP work from the LAN, over IPv4 and IPv6; nothing
+answers on the cellular WAN, ping included, until the customer adds a port
+to `WAN-OPEN` or `SERIAL-PORTS`. LAN hosts with carrier IPv6 addresses get
+RFC 6092 simple security: outbound allowed, inbound only replies.
+PerleCLOUD keeps working: the agent connects out and replies match
+`established`.
+
+Status (2026-12-20): written into the vyos-build `default-config` of all
+nine IRG models, with `eth0` as the LAN (the `br1` bridge with `eth0` as its
+only member is gone).
 
 ### 5.4 Device server, and device server + Wi-Fi
 
@@ -523,7 +565,7 @@ DHCP / DHCPv6 client replies and, for IPv6, ICMPv6.
 ### 6.3 Edge (IRG)
 
 ```
-set firewall zone LAN member interface br1
+set firewall zone LAN member interface eth0
 set firewall zone LAN default-action drop
 set firewall zone LAN from LOCAL firewall name ACCEPT-ALL
 set firewall zone LAN from WAN firewall name WAN-TO-LAN
@@ -542,11 +584,13 @@ set firewall ipv4 name LAN-TO-LOCAL default-action accept
 set firewall ipv4 name WAN-TO-LOCAL default-action drop
 set firewall ipv4 name WAN-TO-LOCAL rule 20 ...   # DHCP client replies
 set firewall ipv4 name WAN-TO-LOCAL rule 40 destination group port-group WAN-OPEN ...
+set firewall ipv4 name WAN-TO-LOCAL rule 50 destination group port-group SERIAL-PORTS ...
 # WAN-TO-LAN: port forwards only
 set firewall ipv4 name WAN-TO-LAN default-action drop
 set firewall ipv4 name WAN-TO-LAN rule 20 connection-status nat destination
 set firewall ipv4 name WAN-TO-LAN rule 20 action accept
-# + ipv6-name twins (ICMPv6 accepted in *-TO-LOCAL)
+# + ipv6-name twins (ICMPv6 accepted in *-TO-LOCAL, except echo-request
+#   from WAN); the IPv6 WAN-TO-LAN has no 'nat destination' rule (§4.3)
 ```
 
 `show firewall zone-policy` shows the matrix: LAN → WAN allowed, WAN → LAN
@@ -652,7 +696,10 @@ test and support.
   - DHCP renew, SLAAC, PerleCLOUD connection, NTP client, DNS from the
     router still work (Z: proves `from LOCAL`).
   - Edge: LAN client gets DHCP/DNS, reaches internet over wwan0; GUI from
-    LAN works, from WAN doesn't.
+    LAN works (192.168.1.1, `fd08::1`, the carrier-prefix address), from
+    WAN doesn't; a LAN host with a carrier IPv6 address reaches the
+    internet and is not reachable from outside (`nmap -6` from a host on
+    another carrier); ping from WAN unanswered on IPv4 and IPv6.
   - Device server: a host using the unit as gateway is not routed; after
     enabling "route via uplink" it is (same subnet, VLAN to VLAN, to a
     WireGuard peer); serial line port in `SERIAL-PORTS` reachable.
@@ -698,9 +745,10 @@ test and support.
    future auto-open (§7) should offer first.
 3. Migration lockout guard: keep 22/80/443 open on WAN for migrated edge
    units (current proposal), or close and rely on PerleCLOUD / LAN access?
-4. Ping on edge WAN: drop (stealth) or allow rate-limited?
+4. Ping on edge WAN: **decided 2026-12-20: dropped**, IPv4 and IPv6.
 5. tcp 80 in `MGMT-PORTS` (only redirects to 443): keep or drop?
-6. Bridge filtering for IRG IPv6 pass-through: now or follow-up?
+6. Bridge filtering for IRG IPv6 pass-through: **closed 2026-12-20**,
+   `ipv6-bridging` routes, so the IPv6 forward chain filters it (§4.3).
 7. EVM boards: which profile and interfaces?
 8. Where profile sections live and how model files are kept in sync
    (generate `default-config` at build, or CI check)?
@@ -721,7 +769,14 @@ test and support.
     not written (existing units get no firewall); masking hook not written;
     `SERIAL-PORTS` empty, so serial-over-network is blocked until ports are
     added; GUI save may delete the `group` nodes (§4.8); nothing tested on a
-    unit yet (§9).
+    unit yet (§9). Edge (IRG) defaults written 2026-12-20; the other device
+    servers (iolan-*, SDM, SDW) wait on the dual-port layout decision (both
+    uplink, one WAN + one LAN, or bridged).
+16. Edge IPv6 management when the cellular link is down: **done
+    2026-12-20**. The LAN's ULA /64s are advertised in every state by a
+    radvd unit outside the wwan manager; ip-passthrough also keeps its
+    management address across bearer loss and gives the device a
+    no-carrier lease (`docs/vyos-wwan-set-commands.md`).
 
 ## 12. Change log
 
@@ -732,3 +787,7 @@ test and support.
 | 2026-12-18 | Option R device-server profile written into the vyos-build `default-config` of IOLAN SDX1, SDX2, SDX4 (and -T): `UPLINK` = `eth0`, empty `SERIAL-PORTS`, no `CONTAINERS` (wildcards not accepted, open question 13). The factory `service ntp allow-client` list is removed on these models: NTP client only, no udp 123 server. Same day: NTS servers replace the NTP pool (zero-trust Z8), `super-operator` gets `password-reset`, and the redundant `graphql authentication type key` is dropped. |
 | 2026-12-18 | Decided: SSH stays off by default on device servers, port 22 stays open in the firewall; GUI first-time setup offers SSH and turns on `dynamic-protection` with it (§3, §4.10). |
 | 2026-12-18 | Decided: IOLAN SDX1/2/4 ship no serial configuration (ports off, `SERIAL-PORTS` empty); auto-open of serial ports (§7) recorded as a future item (§3, §7, open question 2). |
+| 2026-12-20 | Option R edge profile written into the vyos-build `default-config` of all nine IRG models. LAN moves from `br1` (a bridge whose only member was `eth0`) to `eth0` directly; ULA corrected from `fd08::1/8` to `/64`; `ipv6-bridging` now targets `eth0`. `SERIAL-PORTS` opens on the WAN, as on the SDX; ping from WAN dropped on IPv4 and IPv6 (open question 4 decided). Found that `ipv6-bridging` routes rather than bridges, so the IPv6 forward chain filters it (§4.3, open question 6 closed), and that NPTv6 `translate-prefix` would turn a `nat destination` accept into an open LAN, so the edge IPv6 forward chain has none. Same alignment as the SDX: NTS servers, `password-reset`, no `graphql authentication type key`, no empty `plaintext-password`; NTP `allow-client` kept for LAN clients. PerleCLOUD recorded as on by default through its systemd unit (§3). Open question 16 (IPv6 GUI with the bearer down). |
+| 2026-12-20 | Open question 16 done in vyos-1x: ipv6-bridging advertises the LAN's ULA /64s in every state (radvd in `igos-wwan-lan-radvd@<wwan>.service`, started at commit; the manager's `ExecStopPost` withdraws the carrier prefix), so the GUI is reachable over IPv6 from the LAN with the cellular link down. ip-passthrough keeps its management address across bearer loss and gives the device a no-carrier lease (§4.3). |
+| 2026-12-20 | IRG LAN DNS: the forwarder resolved from the root servers, never via the carrier's DNS, which fails on private APNs that only allow the carrier's resolvers. The wwan FSM now also registers the carrier DNS under `dhcp-wwan0` / `dhcpv6-wwan0`, `service dns forwarding dhcp` accepts interfaces that appear later, and the IRG defaults set `service dns forwarding dhcp wwan0`. |
+| 2026-12-20 | IRG NTP: the router syncs over `wwan0` (NTS; NITZ and HTTPS `Date` bootstrap the clock when the RTC has run down or NTS is unreachable, e.g. on a private APN). The NTP server is limited to the LAN by chrony itself (`service ntp interface eth0`, `allow-client` 192.168.1.0/24, `fd08::/64`, loopback and link-local), not only by the firewall, and DHCP hands out `ntp-server 192.168.1.1`. Not done: serving time to the LAN while chrony is unsynchronised (WAN down). |
