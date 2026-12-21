@@ -168,31 +168,35 @@ until routing is enabled (open question 9).
 
 ### 4.5 Stray listeners (Z3)
 
-New vyos-build live-build hook (`data/live-build-config/hooks/live/`):
+Done 2026-12-21 in the vyos-build services hook
+(`data/live-build-config/hooks/live/18-enable-disable_services.chroot`):
 
-- `systemctl mask rpcbind.socket rpcbind.service` — **on hold**, see below
-- `systemctl mask snmptrapd.socket` (`snmptrapd.service` stays available
-  for when a trap receiver is configured). Nothing in vyos-1x receives
-  traps (`service snmp trap-target` only sends), so there is no downside.
+- `systemctl mask snmptrapd.socket` (udp 162). Nothing in vyos-1x receives
+  traps (`service snmp trap-target` only sends); `snmptrapd.service` stays
+  available.
+- `systemctl disable rpcbind.socket rpcbind.service` (tcp/udp 111), not
+  masked: rpcbind now starts only when NFS needs it. vyos-1x Depends on
+  `nfs-common` for the serial NFS remote port buffer (`serial.py` sets
+  `port_buffer_remote` for `nfs.server.address`; `iolan_apps` mounts). An
+  NFSv3 mount with locking runs `start-statd`, which does `systemctl start
+  rpc-statd.service`, and that unit `Requires=rpcbind.socket` (nfs-utils
+  units, checked in the Debian packages), so rpcbind comes up with it.
+  NFSv4 and `nolock` mounts don't need it at all. No `serial.py` change.
+- bfdd (udp 3784, 4784, 7784) stays: VyOS runs a fixed FRR daemon set and
+  BFD (`protocols bfd`, BFD on static routes and BGP neighbours) expects it.
+  With no session configured it ignores incoming packets; the firewall
+  drops the ports outside the LAN.
 
-Status (2026-12-18): the hook is not written yet. Until it is, the sockets
-exist and only the firewall keeps them closed (R device-server profile,
-default drop on input).
+Only units that install the new image are affected; existing units keep
+the listeners until upgraded, with only the firewall closing them.
 
-**rpcbind caveat.** vyos-1x Depends on `nfs-common` for the serial NFS
-remote port buffer (`debian/control`; `serial.py` sets `port_buffer_remote`
-for `nfs.server.address`; `iolan_apps` does the mount, source not in
-vyos-build). An NFSv3 mount without `-o nolock` needs a local `rpc.statd`,
-which needs rpcbind, so masking it would break the buffer. NFSv4 and
-`nolock` mounts don't need it. Before masking rpcbind, check how
-`iolan_apps` mounts (version, `nolock`) or test a serial buffer to an NFS
-server on a unit. If it can't be masked, leave it and rely on the firewall.
-Also note: masking only affects units that install the new image.
+Scan of 10.10.200.6 (SDX4, image 999.202612161802, no firewall yet) from
+the LAN on 2026-12-21: tcp 22, 80, 111, 443 open; udp 111 and 123 answer;
+nothing else answers on tcp (top 3000 ports).
 
 Needed with either option: both trust the LAN fully (edge, Wi-Fi LAN), so
-without masking those listeners stay reachable from inside, and a customer
-rule that accepts everything would expose them again. bfdd stays (VyOS
-manages FRR daemons); the firewall drops it outside the LAN.
+without this those listeners stay reachable from inside, and a customer
+rule that accepts everything would expose them again.
 
 ### 4.6 Where the defaults live
 
@@ -714,8 +718,10 @@ test and support.
 - Migration: config without firewall → firewall added, fitted to the
   unit's interfaces, edge unit still reachable on WAN 22/443; config with
   any firewall → unchanged.
-- Image: `systemctl is-enabled rpcbind.socket snmptrapd.socket` → masked;
-  `ss -tulpn` shows no 111/162.
+- Image: `systemctl is-enabled snmptrapd.socket` → masked,
+  `systemctl is-enabled rpcbind.socket` → disabled; `ss -tulpn` shows no
+  111/162. With a serial port buffer to an NFSv3 server: the buffer works
+  and rpcbind is running.
 
 ## 10. Work breakdown
 
@@ -763,10 +769,11 @@ test and support.
     `inbound-interface name` both reject it (`name` doesn't list `pod`
     either). Allow the wildcard in the XML, or have `container.py` add each
     `pod-<net>` to the group?
-14. Mask rpcbind? Depends on how `iolan_apps` mounts the serial NFS
-    buffer (§4.5). snmptrapd can be masked regardless.
+14. Mask rpcbind? **Done 2026-12-21 differently**: disabled at boot,
+    started on demand by `rpc-statd` for NFSv3 locking; snmptrapd masked
+    (§4.5).
 15. Remaining gaps after the SDX defaults (2026-12-18): migration `3-to-4`
-    not written (existing units get no firewall); masking hook not written;
+    not written (existing units get no firewall); masking hook written 2026-12-21;
     `SERIAL-PORTS` empty, so serial-over-network is blocked until ports are
     added; GUI save may delete the `group` nodes (§4.8); nothing tested on a
     unit yet (§9). Edge (IRG) defaults written 2026-12-20; the other device
@@ -791,3 +798,4 @@ test and support.
 | 2026-12-20 | Open question 16 done in vyos-1x: ipv6-bridging advertises the LAN's ULA /64s in every state (radvd in `igos-wwan-lan-radvd@<wwan>.service`, started at commit; the manager's `ExecStopPost` withdraws the carrier prefix), so the GUI is reachable over IPv6 from the LAN with the cellular link down. ip-passthrough keeps its management address across bearer loss and gives the device a no-carrier lease (§4.3). |
 | 2026-12-20 | IRG LAN DNS: the forwarder resolved from the root servers, never via the carrier's DNS, which fails on private APNs that only allow the carrier's resolvers. The wwan FSM now also registers the carrier DNS under `dhcp-wwan0` / `dhcpv6-wwan0`, `service dns forwarding dhcp` accepts interfaces that appear later, and the IRG defaults set `service dns forwarding dhcp wwan0`. |
 | 2026-12-20 | IRG NTP: the router syncs over `wwan0` (NTS; NITZ and HTTPS `Date` bootstrap the clock when the RTC has run down or NTS is unreachable, e.g. on a private APN). The NTP server is limited to the LAN by chrony itself (`service ntp interface eth0`, `allow-client` 192.168.1.0/24, `fd08::/64`, loopback and link-local), not only by the firewall, and DHCP hands out `ntp-server 192.168.1.1`. Not done: serving time to the LAN while chrony is unsynchronised (WAN down). |
+| 2026-12-21 | §4.5 stray listeners done in vyos-build: snmptrapd.socket masked, rpcbind disabled at boot and started on demand by rpc-statd (NFSv3 locking for the serial NFS buffer), bfdd left to the firewall. Open question 14 closed. Scan of 10.10.200.6 recorded. |
