@@ -32,6 +32,7 @@
 "route.py",
 "show_wwan.py",
 "wwan_firmware.py",
+"wwan_sms.py",
 "storage.py",
 "stp.py",
 "system.py",
