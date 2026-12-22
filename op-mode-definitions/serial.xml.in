@@ -187,13 +187,13 @@
           </node>
           <node name="connect-list">
             <properties>
-              <help>Show serial ports running console-management service</help>
+              <help>Show serial ports that can be connected to</help>
             </properties>
             <command>iol_dspcm</command>
             <children>
               <node name="json">
                 <properties>
-                  <help>Show serial ports running console-management service in JSON format</help>
+                  <help>Show serial ports that can be connected to in JSON format</help>
                 </properties>
                 <command>iol_dspcm --json</command>
               </node>
