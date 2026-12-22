@@ -308,6 +308,28 @@ def _iface_has_v6_prefix(iface: str, net: str,
     return False
 
 
+def _iface_link_locals(iface: str,
+                       if_inet6: Path = Path('/proc/net/if_inet6')) -> list[str]:
+    """The fe80::/10 addresses on *iface*, as '<addr>/<plen>'."""
+    try:
+        lines = if_inet6.read_text().splitlines()
+    except OSError:
+        return []
+    found = []
+    for line in lines:
+        fields = line.split()
+        if len(fields) != 6 or fields[5] != iface:
+            continue
+        try:
+            addr = ipaddress.IPv6Address(int(fields[0], 16))
+            plen = int(fields[2], 16)
+        except ValueError:
+            continue
+        if addr.is_link_local:
+            found.append(f'{addr}/{plen}')
+    return found
+
+
 # ---------------------------------------------------------------------------
 # manager
 # ---------------------------------------------------------------------------
@@ -733,7 +755,9 @@ class PassthroughManager:
         self._reconcile_task = None
 
     async def _reconcile_loop(self) -> None:
-        """Safety net: re-apply when dnsmasq should be running but isn't.
+        """Safety net: re-apply when dnsmasq should be running but isn't, and
+        restore the inbound routes / link-local an admin-down of the LAN port
+        deleted (_heal_lan_port_state).
 
         Unlike ipv6-bridging there is no netlink watch here, so this periodic
         loop is what recovers a downstream LAN port that appears AFTER the
@@ -750,11 +774,17 @@ class PassthroughManager:
                     continue
                 if not self._interface_exists(self.cfg.interface):
                     continue
+                if self._apply_lock.locked():
+                    continue  # an apply() is mid-flight; re-check next cycle
+                try:
+                    async with self._apply_lock:
+                        await self._heal_lan_port_state()
+                except Exception as e:
+                    logger.error("passthrough: LAN port state check failed: %s",
+                                 e, extra=self._log_extra)
                 pid = self._read_pid()
                 if pid and self._pid_alive(pid):
                     continue  # dnsmasq healthy — nothing to do
-                if self._apply_lock.locked():
-                    continue  # an apply() is mid-flight; re-check next cycle
                 if self._no_carrier_active:
                     logger.info(
                         "passthrough: safety-net restarting no-carrier dnsmasq "
@@ -1131,6 +1161,7 @@ class PassthroughManager:
         iface = self.cfg.interface
         logger.info("passthrough: bouncing LAN port %s to trigger downstream "
                     "DHCP re-acquire", iface, extra=self._log_extra)
+        link_locals = _iface_link_locals(iface)
         await _run('ip', 'link', 'set', 'dev', iface, 'down')
         await asyncio.sleep(REACQUIRE_BOUNCE_SETTLE_S)
         await _run('ip', 'link', 'set', 'dev', iface, 'up')
@@ -1138,6 +1169,67 @@ class PassthroughManager:
         # keeps the configured address, so the bound socket resumes on up.
         # Re-assert admin-up in case anything raced the bounce.
         await self._ensure_lan_link_up()
+        await self._restore_lan_port_state(link_locals)
+
+    def _inbound_route_targets(self) -> list[tuple[str, str]]:
+        """(family flag, destination) of each installed inbound route."""
+        targets = []
+        if self._inbound_v4_addr:
+            targets.append(('-4', f'{self._inbound_v4_addr}/32'))
+        if self._inbound_v6_addr:
+            v6 = self._inbound_v6_addr
+            targets.append(('-6', v6 if '/' in v6 else f'{v6}/128'))
+        return targets
+
+    def _default_link_local(self) -> Optional[str]:
+        """The EUI-64 fe80::/64 address VyOS gives the LAN port."""
+        from vyos.utils.network import mac2eui64
+        try:
+            mac = Path(f'/sys/class/net/{self.cfg.interface}/address').read_text()
+        except OSError:
+            return None
+        addr = mac2eui64(mac.strip(), 'fe80::/64')
+        return f'{addr}/64' if addr else None
+
+    async def _restore_lan_port_state(self, link_locals=()) -> None:
+        """Put back what an admin-down of the LAN port deleted.
+
+        The kernel deletes every route through a device on admin-down, in all
+        tables, and on up re-creates only the connected/local ones.  The
+        pref-12000 rules survive, so they would point at an empty passthru
+        table and replies for the carrier IP would leave via wwan<N> instead
+        of the LAN port.  It also always drops link-local addresses, and VyOS
+        (addr_gen_mode=1) adds them itself only at commit: without one the
+        port cannot send RAs or answer NDP for its fe80:: next-hop.
+        """
+        iface = self.cfg.interface
+        if not iface:
+            return
+        for fam, target in self._inbound_route_targets():
+            await _run('ip', fam, 'route', 'replace', target, 'dev', iface,
+                       'table', str(self._table_id))
+        if not _iface_link_locals(iface):
+            for addr in list(link_locals) or [self._default_link_local()]:
+                if addr:
+                    await _run('ip', '-6', 'addr', 'add', addr, 'dev', iface)
+
+    async def _heal_lan_port_state(self) -> None:
+        """Reconcile check: restore the inbound routes and the link-local
+        when something (a commit, a manual down/up) admin-cycled the port."""
+        iface = self.cfg.interface
+        missing = []
+        if not _iface_link_locals(iface):
+            missing.append('link-local')
+        if self._carrier_active:
+            for fam, target in self._inbound_route_targets():
+                rc, out, _ = await _run('ip', fam, 'route', 'show', 'table',
+                                        str(self._table_id), 'exact', target)
+                if rc == 0 and not out.strip():
+                    missing.append(f'route {target}')
+        if missing:
+            logger.warning("passthrough: %s lost %s; restoring", iface,
+                           ', '.join(missing), extra=self._log_extra)
+            await self._restore_lan_port_state()
 
     async def _apply_passthrough_sysctls(self) -> None:
         """Apply ARP/rp_filter/forwarding tweaks for DOCSIS-style passthrough.

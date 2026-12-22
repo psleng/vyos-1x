@@ -347,6 +347,71 @@ class TestPassthroughNoCarrier(IsolatedAsyncioTestCase):
         self.assertFalse(self.mgr._no_carrier_active)
 
 
+class TestPassthroughLanBounce(IsolatedAsyncioTestCase):
+    """An admin-down of the LAN port deletes the passthru-table routes and the
+    link-local; both must come back or replies for the carrier IP leave via
+    wwan and the port cannot send RAs."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.run_cmd = AsyncMock(return_value=(0, '', ''))
+        for target, value in (('_run', self.run_cmd),
+                              ('REACQUIRE_BOUNCE_SETTLE_S', 0)):
+            p = patch.object(pt_mod, target, value)
+            p.start()
+            self.addCleanup(p.stop)
+        self.mgr = _passthrough(tmp.name)
+        self.mgr._inbound_v4_addr = '10.1.2.3'
+        self.mgr._inbound_v6_addr = '2001:db8:1::/64'
+        self.mgr._carrier_active = True
+
+    def assert_restored(self, link_local):
+        calls = [c.args for c in self.run_cmd.await_args_list]
+        self.assertIn(('ip', '-4', 'route', 'replace', '10.1.2.3/32', 'dev',
+                       'eth1', 'table', '200'), calls)
+        self.assertIn(('ip', '-6', 'route', 'replace', '2001:db8:1::/64',
+                       'dev', 'eth1', 'table', '200'), calls)
+        self.assertIn(('ip', '-6', 'addr', 'add', link_local, 'dev', 'eth1'),
+                      calls)
+        return calls
+
+    async def test_bounce_restores_routes_and_link_local(self):
+        # present before the bounce, gone after it
+        with patch.object(pt_mod, '_iface_link_locals',
+                          side_effect=[['fe80::1/64'], []]):
+            await self.mgr._bounce_downstream_link()
+        calls = self.assert_restored('fe80::1/64')
+        self.assertGreater(
+            calls.index(('ip', '-4', 'route', 'replace', '10.1.2.3/32', 'dev',
+                         'eth1', 'table', '200')),
+            calls.index(('ip', 'link', 'set', 'dev', 'eth1', 'up')))
+
+    async def test_reconcile_heals_missing_routes_and_link_local(self):
+        with patch.object(pt_mod, '_iface_link_locals', return_value=[]), \
+                patch.object(self.mgr, '_default_link_local',
+                             return_value='fe80::280:baff:fe00:218/64'):
+            await self.mgr._heal_lan_port_state()
+        self.assert_restored('fe80::280:baff:fe00:218/64')
+
+    async def test_reconcile_leaves_intact_port_alone(self):
+        self.run_cmd.return_value = (0, 'route present\n', '')
+        with patch.object(pt_mod, '_iface_link_locals',
+                          return_value=['fe80::1/64']):
+            await self.mgr._heal_lan_port_state()
+        for call in self.run_cmd.await_args_list:
+            self.assertNotIn('replace', call.args)
+            self.assertNotIn('add', call.args)
+
+    def test_iface_link_locals(self):
+        with tempfile.NamedTemporaryFile('w', suffix='if_inet6') as f:
+            f.write(IF_INET6)
+            f.flush()
+            self.assertEqual(pt_mod._iface_link_locals('eth0', Path(f.name)),
+                             ['fe80::1/64'])
+            self.assertEqual(pt_mod._iface_link_locals('eth1', Path(f.name)), [])
+
+
 class TestFsmBearerLoss(IsolatedAsyncioTestCase):
     def fsm(self, state=ModemState.DISCONNECTED.value):
         fsm = ModemStateMachine.__new__(ModemStateMachine)
