@@ -1478,6 +1478,19 @@ set interfaces wwan wwan0 interface-management interface-up-timeout 10
 > The monitor is disabled for the life of the interface regardless of the
 > settings below.  Because `connection-mode` is a full-restart parameter,
 > switching modes re-evaluates this from a clean startup.
+>
+> **Suppressed while `ip-passthrough` is active.**  The carrier IPv4 address
+> and IPv6 prefix are routed to the downstream device, replies to the router's
+> own probes included, so they could never succeed.  Checked on every poll, so
+> adding or removing `ip-passthrough` takes effect without a reconnect.  The
+> signal-loss failover's cross-check treats the link as inconclusive, as in
+> dial-on-demand.
+>
+> Only the enabled families are judged: with the default (IPv4 only) the test
+> fails when no IPv4 target answers, and `failure-threshold` consecutive failed
+> tests reconnect the bearer (repeated recoveries escalate to SIM failover).
+> On a private APN or a network that drops ICMP, set targets that answer
+> there, or `disable` the monitor.
 
 ```
 # To disable connectivity monitoring:

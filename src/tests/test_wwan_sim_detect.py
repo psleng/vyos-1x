@@ -709,6 +709,12 @@ class TestModemManagerAlternateSlotWhileWaiting(IsolatedAsyncioTestCase):
         fsm.proxy = SimpleNamespace(get_interface=lambda _name: props)
         fsm._handle_sim_missing_failover = Mock(return_value='failover-coro')
         fsm._safe_create_task = Mock()
+        fsm.last_failover_time = 0
+        fsm.failover_count = 0
+        fsm.max_failovers_before_backoff = 3
+        fsm.failover_cooldown_seconds = 600
+        fsm.failover_backoff_seconds = 3600
+        fsm._waiting_sim_cooldown_noted = None
         return fsm
 
     async def test_sim_in_other_slot_fails_over(self):
@@ -741,3 +747,15 @@ class TestModemManagerAlternateSlotWhileWaiting(IsolatedAsyncioTestCase):
         fsm = self._fsm(['/', self.SIM], failover='disabled')
         self.assertFalse(await fsm._check_sim_insertion())
         fsm._safe_create_task.assert_not_called()
+
+    async def test_cooldown_waits_quietly_then_fails_over(self):
+        fsm = self._fsm(['/', self.SIM])
+        fsm.last_failover_time = state_machine.time.time()
+        with self.assertLogs(state_machine.logger, 'INFO') as logs:
+            for _ in range(3):
+                self.assertFalse(await fsm._check_sim_insertion())
+        fsm._safe_create_task.assert_not_called()
+        self.assertEqual(len([m for m in logs.output if 'cooldown ends' in m]), 1)
+        fsm.last_failover_time = 0
+        await fsm._check_sim_insertion()
+        fsm._safe_create_task.assert_called_once()

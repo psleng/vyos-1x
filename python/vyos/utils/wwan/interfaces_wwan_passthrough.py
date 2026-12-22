@@ -43,6 +43,10 @@ REACQUIRE_BOUNCE_SETTLE_S = 1.0
 # storm the downstream port down/up.
 REACQUIRE_BOUNCE_MIN_INTERVAL_S = 15
 
+# Extra attempts a deprecation-RA burst may use to ride out a brief loss of
+# the LAN port's link-local address (the reacquire bounce above).
+DEPRECATION_RA_EXTRA_ATTEMPTS = 5
+
 # Safety-net: how often the reconcile loop re-checks that dnsmasq is actually
 # running.  Covers a downstream LAN port that appears AFTER the bearer
 # connected (dnsmasq --bind-interfaces cannot start on a missing netdev) or a
@@ -423,6 +427,8 @@ class PassthroughManager:
         # /128): dnsmasq only advertises a prefix the port holds an address
         # of that length in, and it brings the on-link route for SLAAC hosts.
         self._mgmt_shadow_v6: Optional[str] = None
+        # Interface whose leftover helper addresses were already reaped.
+        self._reaped_iface: Optional[str] = None
 
         # Safety-net reconcile task + cached apply() args for replay when the
         # downstream LAN port appears late or dnsmasq dies (no netlink watch
@@ -442,6 +448,55 @@ class PassthroughManager:
 
     def _leases_path(self) -> Path:
         return RUN_DIR / f'passthru-{self.cfg.interface}.leases'
+
+    def _addrs_path(self) -> Path:
+        return RUN_DIR / f'passthru-{self.cfg.interface}.addrs'
+
+    # ── helper-address bookkeeping ──────────────────────────────────────
+    # The carrier-subnet shadows and the no-carrier /30 are added by this
+    # process only, but outlive it: a restarted manager starts with empty
+    # state and would leave a previous carrier's shadow on the port forever.
+    # Record them under /run (cleared with the addresses on reboot) and let
+    # the next instance remove leftovers before it adds its own.
+    def _recorded_addrs(self) -> list[str]:
+        try:
+            return self._addrs_path().read_text().split()
+        except OSError:
+            return []
+
+    def _write_recorded_addrs(self, addrs: list[str]) -> None:
+        try:
+            RUN_DIR.mkdir(parents=True, exist_ok=True)
+            self._addrs_path().write_text(''.join(f'{a}\n' for a in addrs))
+        except OSError as exc:
+            logger.debug("passthrough: cannot record helper addresses: %s",
+                         exc, extra=self._log_extra)
+
+    def _record_addr(self, cidr: str) -> None:
+        addrs = self._recorded_addrs()
+        if cidr not in addrs:
+            self._write_recorded_addrs(addrs + [cidr])
+
+    def _forget_addr(self, cidr: str) -> None:
+        addrs = self._recorded_addrs()
+        if cidr in addrs:
+            self._write_recorded_addrs([a for a in addrs if a != cidr])
+
+    async def _reap_stale_addrs(self) -> None:
+        """Once per interface per process: remove helper addresses a
+        previous manager process added and could not clean up."""
+        iface = self.cfg.interface
+        if not iface or self._reaped_iface == iface:
+            return
+        self._reaped_iface = iface
+        stale = self._recorded_addrs()
+        for cidr in stale:
+            await _run('ip', 'addr', 'del', cidr, 'dev', iface)
+        if stale:
+            logger.info("passthrough: removed helper addresses left on %s by "
+                        "a previous run: %s", iface, ', '.join(stale),
+                        extra=self._log_extra)
+            self._write_recorded_addrs([])
 
     # ── public surface ──────────────────────────────────────────────────
     def update_config(self, raw: Optional[dict]) -> bool:
@@ -496,6 +551,8 @@ class PassthroughManager:
         if not self.cfg.is_active():
             await self.teardown()
             return
+
+        await self._reap_stale_addrs()
 
         if not (carrier_v4 or carrier_v6):
             logger.warning("passthrough: no carrier IP available; tearing down "
@@ -1346,6 +1403,7 @@ class PassthroughManager:
     async def _ensure_no_carrier_locked(self) -> None:
         if not self.cfg.is_active() or self._carrier_active:
             return
+        await self._reap_stale_addrs()
         await self._ensure_lan_link_up()
         await self._ensure_mgmt_address()
         await self._ensure_mgmt_shadow_v6()
@@ -1441,6 +1499,7 @@ class PassthroughManager:
                                 'dev', self.cfg.interface)
         if rc == 0:
             self._no_carrier_shadow_v4 = cidr
+            self._record_addr(cidr)
         else:
             # Already present, e.g. the user configured this very subnet.
             logger.debug("passthrough: no-carrier address %s on %s: %s",
@@ -1451,6 +1510,7 @@ class PassthroughManager:
         if self._no_carrier_shadow_v4 and self.cfg.interface:
             await _run('ip', 'addr', 'del', self._no_carrier_shadow_v4,
                        'dev', self.cfg.interface)
+            self._forget_addr(self._no_carrier_shadow_v4)
         self._no_carrier_shadow_v4 = None
 
     async def _ensure_mgmt_shadow_v6(self) -> None:
@@ -1575,14 +1635,17 @@ class PassthroughManager:
                 or host_scope != self._shadow_v4_host_scope):
             await self._remove_shadow_v4()
             if want_v4:
+                # replace, not add: adopts the same shadow left by a previous
+                # manager process (and fixes its scope) instead of failing.
                 rc, _, err = await _run(
-                    'ip', 'addr', 'add', want_v4,
+                    'ip', 'addr', 'replace', want_v4,
                     'dev', self.cfg.interface, 'noprefixroute',
                     *(('scope', 'host') if host_scope else ()),
                 )
                 if rc == 0:
                     self._shadow_v4 = want_v4
                     self._shadow_v4_host_scope = host_scope
+                    self._record_addr(want_v4)
                     logger.info(
                         "passthrough: shadow v4 %s on %s (dnsmasq subnet match)",
                         want_v4, self.cfg.interface, extra=self._log_extra,
@@ -1601,11 +1664,12 @@ class PassthroughManager:
             await self._remove_shadow_v6()
             if want_v6:
                 rc, _, err = await _run(
-                    'ip', '-6', 'addr', 'add', want_v6,
+                    'ip', '-6', 'addr', 'replace', want_v6,
                     'dev', self.cfg.interface, 'noprefixroute',
                 )
                 if rc == 0:
                     self._shadow_v6 = want_v6
+                    self._record_addr(want_v6)
                     logger.info(
                         "passthrough: shadow v6 %s on %s (dnsmasq subnet match)",
                         want_v6, self.cfg.interface, extra=self._log_extra,
@@ -1621,6 +1685,7 @@ class PassthroughManager:
         if self._shadow_v4 and self.cfg.interface:
             await _run('ip', 'addr', 'del', self._shadow_v4,
                        'dev', self.cfg.interface)
+            self._forget_addr(self._shadow_v4)
         self._shadow_v4 = None
         self._shadow_v4_host_scope = False
 
@@ -1628,6 +1693,7 @@ class PassthroughManager:
         if self._shadow_v6 and self.cfg.interface:
             await _run('ip', '-6', 'addr', 'del', self._shadow_v6,
                        'dev', self.cfg.interface)
+            self._forget_addr(self._shadow_v6)
         self._shadow_v6 = None
 
     async def _remove_shadow_addrs(self) -> None:
@@ -1881,7 +1947,7 @@ class PassthroughManager:
         # M=0 O=0, router_lifetime=0, reachable_time=0, retrans_timer=0.
         ra = struct.pack('!BBHBBHII', 134, 0, 0, 64, 0, 0, 0, 0) + pio
 
-        def _send_one() -> bool:
+        def _send_one():
             try:
                 with socket.socket(
                     socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_ICMPV6,
@@ -1896,24 +1962,33 @@ class PassthroughManager:
                         struct.pack('I', ifindex),
                     )
                     s.sendto(ra, (f'ff02::1%{lan}', 0))
-                return True
+                return None
             except OSError as exc:
-                logger.warning(
-                    "passthrough: deprecation RA send failed on %s: %s",
-                    lan, exc, extra=self._log_extra,
-                )
-                return False
+                return exc
 
+        # A send fails while the port has no link-local (e.g. during the
+        # reacquire bounce, which restores it about a second later), so keep
+        # going and allow a few extra attempts instead of dropping the burst.
         loop = asyncio.get_running_loop()
         sent = 0
-        for i in range(count):
-            if await loop.run_in_executor(None, _send_one):
+        attempts = 0
+        last_error = None
+        while sent < count and attempts < count + DEPRECATION_RA_EXTRA_ATTEMPTS:
+            attempts += 1
+            error = await loop.run_in_executor(None, _send_one)
+            if error is None:
                 sent += 1
             else:
-                break
-            if i < count - 1:
+                last_error = error
+            if sent < count:
                 await asyncio.sleep(interval)
-        if sent:
+        if sent < count:
+            logger.warning(
+                "passthrough: sent %d of %d deprecation RA(s) for old prefix "
+                "%s/%d on %s: %s", sent, count, old_v6, old_prefix_len, lan,
+                last_error, extra=self._log_extra,
+            )
+        elif sent:
             logger.info(
                 "passthrough: sent %d deprecation RA(s) for old prefix "
                 "%s/%d on %s (valid=0 preferred=0)",

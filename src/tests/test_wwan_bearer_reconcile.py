@@ -387,3 +387,49 @@ class TestNoConcurrentApnCascade(TestCase):
             'Service option not supported')), 'apn_rejected')
         self.assertEqual(classify(Exception(
             'Roaming not allowed')), 'connection_failed')
+
+
+class TestPassthroughOwnProbes(IsolatedAsyncioTestCase):
+    """With ip-passthrough the replies to the router's own pings are routed
+    to the LAN device, so the pings say nothing about the bearer."""
+
+    def _fsm(self, passthrough_active):
+        fsm = ModemStateMachine.__new__(ModemStateMachine)
+        fsm.interface_number = 0
+        fsm.connection_mode = 'always-on'
+        fsm.bearer_path = '/org/freedesktop/ModemManager1/Bearer/1'
+        fsm._passthrough = SimpleNamespace(
+            cfg=SimpleNamespace(is_active=lambda: passthrough_active))
+        fsm._test_connectivity = AsyncMock()
+        return fsm
+
+    async def test_signal_failover_cross_check_is_inconclusive(self):
+        fsm = self._fsm(passthrough_active=True)
+        self.assertTrue(await fsm._quick_connectivity_ok())
+        fsm._test_connectivity.assert_not_awaited()
+
+    def test_probes_usable_without_passthrough(self):
+        self.assertFalse(self._fsm(passthrough_active=False)._own_probes_unreachable())
+
+
+class TestConnectivityEvaluation(TestCase):
+    """An untested family must not count as working."""
+
+    def _eval(self, v4, v6, test_ipv6=False, require_both=False):
+        fsm = ModemStateMachine.__new__(ModemStateMachine)
+        fsm.interface_number = 0
+        results = {
+            'ipv4': {'tested': True, 'success': v4, 'details': ['8.8.8.8']},
+            'ipv6': {'tested': test_ipv6, 'success': v6,
+                     'details': ['2001:4860:4860::8888'] if test_ipv6 else []},
+        }
+        return fsm._evaluate_connectivity_results(results, require_both, True, test_ipv6)
+
+    def test_default_ipv4_only_failure_is_detected(self):
+        self.assertFalse(self._eval(v4=False, v6=False))
+        self.assertTrue(self._eval(v4=True, v6=False))
+
+    def test_either_family_or_both(self):
+        self.assertTrue(self._eval(v4=False, v6=True, test_ipv6=True))
+        self.assertFalse(self._eval(v4=False, v6=True, test_ipv6=True,
+                                    require_both=True))

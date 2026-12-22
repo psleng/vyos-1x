@@ -707,6 +707,9 @@ class ModemStateMachine:
         # Nesting depth of apply_modem_configuration() (a SIM failover inside
         # a cascade legitimately re-enters it); see _apn_cascade_busy().
         self._apn_cascade_depth = 0
+        # Populated slots last reported as waiting out the failover cooldown
+        # in WAITING_FOR_SIM (logged once, not on every poll).
+        self._waiting_sim_cooldown_noted = None
         self._failed_retry_enabled = True    # Overridden by config in _apply_parsed_configuration
         # Fast early retries recover from TRANSIENT failures (e.g. signal/antenna
         # loss then return) within ~30-60s instead of waiting out a long
@@ -6780,6 +6783,16 @@ class ModemStateMachine:
             return True
         return self.config.get('sim_failover', 'enabled') == 'enabled'
 
+    def _failover_block_remaining(self) -> float:
+        """Seconds until _is_failover_allowed() would pass (0 if it would),
+        without its logging or the backoff-counter reset.  For pollers that
+        must not log a refusal on every poll."""
+        since = time.time() - self.last_failover_time
+        if (self.failover_count >= self.max_failovers_before_backoff
+                and since < self.failover_backoff_seconds):
+            return self.failover_backoff_seconds - since
+        return max(0.0, self.failover_cooldown_seconds - since)
+
     def _is_failover_allowed(self) -> bool:
         """Check if SIM failover is allowed (not in cooldown / backoff)"""
         current_time = time.time()
@@ -9189,6 +9202,20 @@ class ModemStateMachine:
             alternate = [n for n, path in enumerate(sim_slots, 1)
                          if n != selected_slot and path and path != '/']
             if alternate and self._is_sim_failover_enabled():
+                blocked_for = self._failover_block_remaining()
+                if blocked_for > 0:
+                    # Say so once, not on every 10 s poll; the poll after the
+                    # cooldown starts the failover.
+                    if self._waiting_sim_cooldown_noted != alternate:
+                        self._waiting_sim_cooldown_noted = alternate
+                        logger.info("SIM present in another slot while the selected "
+                                   "slot is empty - failing over when the SIM "
+                                   "failover cooldown ends in %.0fs", blocked_for,
+                                   extra={'interface_number': self.interface_number,
+                                          'selected_slot': selected_slot,
+                                          'populated_slots': alternate})
+                    return False
+                self._waiting_sim_cooldown_noted = None
                 logger.info("SIM present in another slot while the selected slot "
                            "is empty - attempting SIM failover",
                            extra={'interface_number': self.interface_number,
@@ -14360,6 +14387,13 @@ class ModemStateMachine:
             self._signal_failover_below_count = 0
             self._safe_create_task(self._handle_signal_loss_failover())
 
+    def _own_probes_unreachable(self) -> bool:
+        """True while the router's own pings over the bearer cannot get
+        replies: ip-passthrough routes the carrier IPv4 address and IPv6
+        prefix to the LAN device, replies to the router's probes included."""
+        passthrough = getattr(self, '_passthrough', None)
+        return passthrough is not None and passthrough.cfg.is_active()
+
     async def _quick_connectivity_ok(self) -> bool:
         """Single-shot connectivity probe for the active bearer.
 
@@ -14377,6 +14411,8 @@ class ModemStateMachine:
             # cross-check and treat it as inconclusive — never fail over on the
             # signal number alone.
             if self.connection_mode == 'dial-on-demand':
+                return True
+            if self._own_probes_unreachable():
                 return True
             if not self.bearer_path:
                 return True  # inconclusive — never switch on signal alone
@@ -17638,6 +17674,7 @@ class ModemStateMachine:
         require_both = connectivity_config.get('require_both', DEFAULT_CONNECTIVITY_CONFIG['require_both'])
 
         consecutive_failures = 0
+        passthrough_suppressed = False
 
         logger.info("Connectivity monitoring started",
                    extra={'interface_number': self.interface_number,
@@ -17671,6 +17708,19 @@ class ModemStateMachine:
             test_ipv4 = connectivity_config.get('test_ipv4', DEFAULT_CONNECTIVITY_CONFIG['test_ipv4'])
             test_ipv6 = connectivity_config.get('test_ipv6', DEFAULT_CONNECTIVITY_CONFIG['test_ipv6'])
             require_both = connectivity_config.get('require_both', DEFAULT_CONNECTIVITY_CONFIG['require_both'])
+
+            # Checked every poll: passthrough can be added or removed by a
+            # commit while connected.
+            if self._own_probes_unreachable():
+                if not passthrough_suppressed:
+                    passthrough_suppressed = True
+                    consecutive_failures = 0
+                    logger.info("Connectivity probes suppressed while ip-passthrough "
+                               "is active (replies go to the LAN device)",
+                               extra={'interface_number': self.interface_number})
+                await asyncio.sleep(interval)
+                continue
+            passthrough_suppressed = False
 
             try:
                 # Only test if we have a bearer connection (guard against brief state gaps)
@@ -17871,25 +17921,31 @@ class ModemStateMachine:
         return False
 
     def _evaluate_connectivity_results(self, results, require_both, test_ipv4, test_ipv6):
-        """Evaluate connectivity test results based on configuration"""
-        ipv4_ok = not test_ipv4 or results['ipv4']['success']
-        ipv6_ok = not test_ipv6 or results['ipv6']['success']
+        """Evaluate connectivity test results based on configuration.
+
+        Only families that were actually probed count: an untested family
+        used to count as "ok", which (IPv6 testing being off by default) made
+        the default IPv4-only test pass even when every ping failed.
+        """
+        probed = [results[fam]['success']
+                  for fam, enabled in (('ipv4', test_ipv4), ('ipv6', test_ipv6))
+                  if enabled and results[fam].get('details')]
+        if not probed:
+            return True  # nothing configured to test - nothing to judge
 
         if require_both:
-            # Both IPv4 and IPv6 must work
-            connectivity_ok = ipv4_ok and ipv6_ok
+            # Every tested family must work
+            connectivity_ok = all(probed)
             logger.debug("Connectivity evaluation (require both)",
                        extra={'interface_number': self.interface_number,
-                              'ipv4_ok': ipv4_ok,
-                              'ipv6_ok': ipv6_ok,
+                              'results': results,
                               'overall_ok': connectivity_ok})
         else:
-            # At least one IP family must work
-            connectivity_ok = ipv4_ok or ipv6_ok
+            # At least one tested family must work
+            connectivity_ok = any(probed)
             logger.debug("Connectivity evaluation (require one)",
                        extra={'interface_number': self.interface_number,
-                              'ipv4_ok': ipv4_ok,
-                              'ipv6_ok': ipv6_ok,
+                              'results': results,
                               'overall_ok': connectivity_ok})
 
         return connectivity_ok

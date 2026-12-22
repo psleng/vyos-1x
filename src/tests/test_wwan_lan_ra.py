@@ -428,12 +428,12 @@ class TestPassthroughShadowScope(IsolatedAsyncioTestCase):
 
     def shadow_adds(self):
         return [c.args for c in self.run_cmd.await_args_list
-                if c.args[:3] == ('ip', 'addr', 'add')]
+                if c.args[:3] == ('ip', 'addr', 'replace')]
 
     async def test_shadow_is_host_scope(self):
         await self.mgr._ensure_shadow_addrs('10.113.90.221', None, 0, 30)
         self.assertEqual(self.shadow_adds(), [
-            ('ip', 'addr', 'add', '10.113.90.222/30', 'dev', 'eth1',
+            ('ip', 'addr', 'replace', '10.113.90.222/30', 'dev', 'eth1',
              'noprefixroute', 'scope', 'host')])
 
     async def test_legacy_mode_keeps_shadow_as_source(self):
@@ -441,7 +441,7 @@ class TestPassthroughShadowScope(IsolatedAsyncioTestCase):
         self.mgr.cfg.legacy_dhcpv4_compat = True
         await self.mgr._ensure_shadow_addrs('10.113.90.221', None, 0, 30)
         self.assertEqual(self.shadow_adds(), [
-            ('ip', 'addr', 'add', '10.113.90.222/30', 'dev', 'eth1',
+            ('ip', 'addr', 'replace', '10.113.90.222/30', 'dev', 'eth1',
              'noprefixroute')])
 
     async def test_legacy_toggle_readds_shadow(self):
@@ -517,3 +517,59 @@ class TestFsmBearerLoss(IsolatedAsyncioTestCase):
         fsm._passthrough.ensure_mgmt_only.assert_not_awaited()
         fsm._bridging_radvd.stop.assert_awaited_once()
 
+
+
+class TestPassthroughHelperAddresses(IsolatedAsyncioTestCase):
+    """Carrier-subnet shadows / the no-carrier /30 outlive a manager restart;
+    the next process must remove them, not leave a previous carrier's
+    shadow on the port forever."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.run_dir = Path(tmp.name)
+        p = patch.object(pt_mod, 'RUN_DIR', self.run_dir)
+        p.start()
+        self.addCleanup(p.stop)
+        self.run_cmd = AsyncMock(return_value=(0, '', ''))
+        p = patch.object(pt_mod, '_run', self.run_cmd)
+        p.start()
+        self.addCleanup(p.stop)
+        self.mgr = _passthrough(tmp.name)
+
+    async def test_added_shadow_is_recorded_and_forgotten(self):
+        await self.mgr._ensure_shadow_addrs('10.113.90.221', None, 0, 30)
+        self.assertEqual(self.mgr._recorded_addrs(), ['10.113.90.222/30'])
+        await self.mgr._remove_shadow_v4()
+        self.assertEqual(self.mgr._recorded_addrs(), [])
+
+    async def test_new_process_reaps_leftovers_once(self):
+        (self.run_dir / 'passthru-eth1.addrs').write_text(
+            '10.247.32.141/30\n192.168.200.1/30\n')
+        await self.mgr._reap_stale_addrs()
+        self.run_cmd.assert_any_await('ip', 'addr', 'del', '10.247.32.141/30',
+                                      'dev', 'eth1')
+        self.run_cmd.assert_any_await('ip', 'addr', 'del', '192.168.200.1/30',
+                                      'dev', 'eth1')
+        self.assertEqual(self.mgr._recorded_addrs(), [])
+        self.run_cmd.reset_mock()
+        await self.mgr._ensure_shadow_addrs('10.113.90.221', None, 0, 30)
+        await self.mgr._reap_stale_addrs()
+        # its own shadow is not reaped later in the same process
+        self.assertNotIn('del', [c.args[2] for c in self.run_cmd.await_args_list])
+
+
+class TestDeprecationRaRidesOutBounce(IsolatedAsyncioTestCase):
+    async def test_failed_sends_are_retried(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            mgr = _passthrough(tmp)
+        sock = Mock()
+        sock.__enter__ = Mock(return_value=sock)
+        sock.__exit__ = Mock(return_value=False)
+        # no link-local for the first two sends (port bounce)
+        sock.sendto.side_effect = [OSError(101, 'Network is unreachable')] * 2 + [None] * 10
+        with patch.object(pt_mod.socket, 'if_nametoindex', return_value=3), \
+                patch.object(pt_mod.socket, 'socket', return_value=sock):
+            await mgr._send_deprecation_ra_v6('2001:db8:1::5', 64,
+                                              count=5, interval=0)
+        self.assertEqual(sock.sendto.call_count, 7)
