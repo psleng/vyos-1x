@@ -144,6 +144,55 @@ def _apply_serial_protocol(port, protocol, termination=None, slew_rate=None):
     )
     hw.serial_protocol(port_name, protocol, term=term, slr=slr)
 
+TTY_DRIVER_SERIAL_INFO = Path('/proc/tty/driver/serial')
+UART_PLATFORM_BUS = Path('/sys/devices/platform/bus@f4000')
+
+def _mctrl_gpio_dir(device):
+    try:
+        lines = TTY_DRIVER_SERIAL_INFO.read_text().splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        match = re.match(r'(\d+):.*\bmmio:(0x[0-9a-fA-F]+)', line)
+        if match and f'ttyS{match.group(1)}' == device:
+            addr = int(match.group(2), 16)
+            return UART_PLATFORM_BUS / f'{addr:x}.serial' / 'mctrl_gpio'
+    return None
+
+# mctrl_gpio input force bits (kernel UART driver sysfs interface)
+FORCE_SIGNAL_BITS = {
+    'cts': 0x20,
+    'dcd': 0x40,
+    'ri': 0x80,
+    'dsr': 0x100,
+}
+
+
+def _apply_force_signals(device, force_signal=None):
+    mctrl_dir = _mctrl_gpio_dir(device)
+    if mctrl_dir is None:
+        return
+    mask_file = mctrl_dir / 'input_force_mask'
+    level_file = mctrl_dir / 'input_force_level'
+    if not (mask_file.exists() and level_file.exists()):
+        return
+
+    mask = 0
+    level = 0
+    for signal, value in (force_signal or {}).items():
+        bit = FORCE_SIGNAL_BITS.get(signal)
+        if bit is None or isinstance(value, dict):
+            continue
+        mask |= bit
+        if value == 'always-on':
+            level |= bit
+
+    if mask:
+        level_file.write_text(f'0x{level:x}\n')
+        mask_file.write_text(f'0x{mask:x}\n')
+    else:
+        mask_file.write_text('0x0\n')
+        level_file.write_text('0x0\n')
 
 def serial_protocol(args):
     port = getattr(args, 'port', '')
@@ -1669,6 +1718,7 @@ def generate(config):
                     port_config['service'] = f'{svc_prefix}-direct'
                     port_config['raw_option'] = 'initiate-specific-char'
 
+            SERIAL_PATH.mkdir(parents=True, exist_ok=True)
             cfg_filename = (SERIAL_PATH/f'ttyS{ttynum}.json').absolute()
             with cfg_filename.open('w') as f:
                 json.dump(prepare_for_json(port_config), f, indent=4)
@@ -1698,6 +1748,7 @@ def apply(config):
             devices = find_all_ttyS_devices_without_console()
         for device in devices:
             _apply_serial_protocol(f'/dev/{device}', 'isolate', termination='off', slew_rate='off')
+            _apply_force_signals(device)
 
     has_devices = bool(config.get('device'))
     has_removals = bool(config.get('serial_remove'))
@@ -1724,6 +1775,7 @@ def apply(config):
     '''Apply serial device configuration.'''
     if 'serial_remove' in config:
         for device in config['serial_remove']:
+            _apply_force_signals(device)
             send_command_to_iolan('delete', device)
 
     if 'serial_restart' in config:
@@ -1760,6 +1812,11 @@ def apply(config):
                     termination=termination,
                     slew_rate='off',
                 )
+
+                force_signal = None
+                if protocol == 'rs232':
+                    force_signal = serial_config.get('force_signal')
+                _apply_force_signals(device, force_signal)
                 send_command_to_iolan('restart', device)
             else:
                 _apply_serial_protocol(
@@ -1768,6 +1825,7 @@ def apply(config):
                     termination='off',
                     slew_rate='off',
                 )
+                _apply_force_signals(device)
                 send_command_to_iolan('stop', device)
 
 
