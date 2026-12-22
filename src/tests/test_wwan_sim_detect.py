@@ -687,3 +687,57 @@ class TestSimScopedStateOnSlotChange(TestCase):
         self.assertEqual(fsm._slot_cache_for_probe(2, dict(old), {}), old)
         self.assertEqual(fsm._slot_cache_for_probe(2, dict(old), {'iccid': 'B'}), {})
         self.assertNotIn(2, fsm.sim_slot_info_cache)
+
+
+class TestModemManagerAlternateSlotWhileWaiting(IsolatedAsyncioTestCase):
+    """WAITING_FOR_SIM on a modem-managed dual-SIM: a SIM hot-inserted into
+    another slot only shows up in SimSlots (no MM state change)."""
+
+    SIM = '/org/freedesktop/ModemManager1/SIM/8'
+
+    def _fsm(self, sim_slots, selected=1, failover='enabled'):
+        fsm = ModemStateMachine.__new__(ModemStateMachine)
+        fsm.interface_number = 0
+        fsm._sim_switch_in_progress = False
+        fsm._sim_failover_in_progress = False
+        fsm.sim_controller = SimpleNamespace(is_gpio_mux=False)
+        fsm.config = {'primary_sim_slot': 1, 'sim_failover': failover}
+        fsm.current_active_sim = selected
+        values = {'SimSlots': sim_slots, 'PrimarySimSlot': selected}
+        props = SimpleNamespace(call_get=AsyncMock(
+            side_effect=lambda _iface, name: SimpleNamespace(value=values[name])))
+        fsm.proxy = SimpleNamespace(get_interface=lambda _name: props)
+        fsm._handle_sim_missing_failover = Mock(return_value='failover-coro')
+        fsm._safe_create_task = Mock()
+        return fsm
+
+    async def test_sim_in_other_slot_fails_over(self):
+        fsm = self._fsm(['/', self.SIM])
+        self.assertFalse(await fsm._check_sim_insertion())
+        # A task, not awaited: the check runs under a 15 s timeout that
+        # would otherwise cancel the switch and the connect after it.
+        fsm._safe_create_task.assert_called_once()
+        self.assertEqual(fsm._safe_create_task.call_args.args[0], 'failover-coro')
+
+    async def test_sim_in_configured_slot_while_on_other_slot_fails_over(self):
+        # Running on slot 2 after a failover, its SIM pulled, a SIM in the
+        # configured slot 1: the modem must be switched back, not "resumed"
+        # on the empty selected slot.
+        fsm = self._fsm([self.SIM, '/'], selected=2)
+        self.assertFalse(await fsm._check_sim_insertion())
+        fsm._safe_create_task.assert_called_once()
+
+    async def test_sim_back_in_selected_slot_is_not_a_failover(self):
+        fsm = self._fsm(['/', self.SIM], selected=2)
+        self.assertFalse(await fsm._check_sim_insertion())
+        fsm._safe_create_task.assert_not_called()
+
+    async def test_no_sim_anywhere_keeps_waiting(self):
+        fsm = self._fsm(['/', '/'])
+        self.assertFalse(await fsm._check_sim_insertion())
+        fsm._safe_create_task.assert_not_called()
+
+    async def test_failover_disabled_keeps_waiting(self):
+        fsm = self._fsm(['/', self.SIM], failover='disabled')
+        self.assertFalse(await fsm._check_sim_insertion())
+        fsm._safe_create_task.assert_not_called()

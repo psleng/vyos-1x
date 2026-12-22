@@ -704,6 +704,9 @@ class ModemStateMachine:
         self._failed_retry_attempt = 0       # Current attempt number for backoff calc
         self._failed_retry_operation_started_at = 0.0
         self._failed_retry_operation_timeout = 300.0
+        # Nesting depth of apply_modem_configuration() (a SIM failover inside
+        # a cascade legitimately re-enters it); see _apn_cascade_busy().
+        self._apn_cascade_depth = 0
         self._failed_retry_enabled = True    # Overridden by config in _apply_parsed_configuration
         # Fast early retries recover from TRANSIENT failures (e.g. signal/antenna
         # loss then return) within ~30-60s instead of waiting out a long
@@ -3216,6 +3219,11 @@ class ModemStateMachine:
                     logger.info("Modem registered during initial config - skipping connection (managed by config flow)",
                                extra={'interface_number': self.interface_number,
                                       'reason': 'initial_configuration_in_progress'})
+                elif self._apn_cascade_busy():
+                    logger.info("Modem registered while an APN connection attempt is "
+                               "in flight - leaving it to that attempt",
+                               extra={'interface_number': self.interface_number,
+                                      'fsm_state': current_fsm_state})
                 else:
                     # Successfully registered to network - ready for connection
                     logger.info("Modem registered to network, ready for connection",
@@ -3255,6 +3263,14 @@ class ModemStateMachine:
                                extra={'interface_number': self.interface_number,
                                       'fsm_state': current_fsm_state,
                                       'connection_mode': self.connection_mode})
+                elif self._apn_cascade_busy():
+                    # A failed attempt of the running cascade / failed-state
+                    # retry is what took MM back to REGISTERED; leaving FAILED
+                    # here would also cancel that retry mid-connect.
+                    logger.info("Modem registered with stale FSM state while an APN "
+                               "connection attempt is in flight - not starting another",
+                               extra={'interface_number': self.interface_number,
+                                      'fsm_state': current_fsm_state})
                 else:
                     logger.info("Modem registered with stale FSM state - restarting APN connection cascade",
                                extra={'interface_number': self.interface_number,
@@ -9093,8 +9109,17 @@ class ModemStateMachine:
             sim_slots = sim_slots_variant.value  # Extract array from Variant
             config_sim_slot = self.config.get('primary_sim_slot', 1)
 
+            # The slot the modem has selected: after a failover it is not the
+            # configured one, and a SIM in the configured slot then needs a
+            # slot switch, not a resume on the selected (empty) slot.
+            try:
+                selected_variant = await props.call_get(MODEM_INTERFACE, "PrimarySimSlot")
+                selected_slot = int(selected_variant.value) or config_sim_slot
+            except Exception:
+                selected_slot = self.current_active_sim or config_sim_slot
+
             # Check if configured SIM slot now has a SIM
-            if len(sim_slots) >= config_sim_slot:
+            if config_sim_slot == selected_slot and len(sim_slots) >= config_sim_slot:
                 slot_path = sim_slots[config_sim_slot - 1]  # Convert to 0-based index
 
                 if slot_path and slot_path != '/':  # Valid SIM present
@@ -9148,6 +9173,30 @@ class ModemStateMachine:
                     except Exception as e:
                         logger.debug(f"SIM slot {config_sim_slot} not ready: {e}",
                                     extra={'interface_number': self.interface_number})
+
+                    return False
+
+            # The selected slot is still empty.  MM lists a SIM hot-inserted
+            # into another slot in SimSlots without any state change or
+            # signal, so this poll is the only thing that will see it: hand
+            # it to the regular failover executor (which re-probes the slots
+            # and honors sim-failover enablement and cooldown).  Run it as its
+            # own task: this check runs under the periodic check's 15 s
+            # timeout, which would cancel the switch and the connect that
+            # follows.  Polling continues as the retry (e.g. after a cooldown);
+            # later polls skip while the failover runs, and leaving
+            # WAITING_FOR_SIM ends them.
+            alternate = [n for n, path in enumerate(sim_slots, 1)
+                         if n != selected_slot and path and path != '/']
+            if alternate and self._is_sim_failover_enabled():
+                logger.info("SIM present in another slot while the selected slot "
+                           "is empty - attempting SIM failover",
+                           extra={'interface_number': self.interface_number,
+                                  'selected_slot': selected_slot,
+                                  'configured_slot': config_sim_slot,
+                                  'populated_slots': alternate})
+                self._safe_create_task(self._handle_sim_missing_failover(),
+                                       name='waiting_for_sim_failover')
 
             return False
 
@@ -11751,7 +11800,24 @@ class ModemStateMachine:
             await self._set_interface_down()
         return disconnect_ok
 
+    def _apn_cascade_busy(self) -> bool:
+        """True while an APN connection cascade or a failed-state retry
+        attempt is in flight.  A failed attempt makes MM go CONNECTING ->
+        REGISTERED, which must not start a second, concurrent cascade: the
+        two cancel each other's Simple.Connect() and the repeated PDN
+        requests get the APN throttled by the network."""
+        return (self._apn_cascade_depth > 0
+                or self._failed_retry_operation_started_at > 0)
+
     async def apply_modem_configuration(self):
+        """Apply connection configuration with APN auto-discovery"""
+        self._apn_cascade_depth += 1
+        try:
+            return await self._apply_modem_configuration()
+        finally:
+            self._apn_cascade_depth -= 1
+
+    async def _apply_modem_configuration(self):
         """Apply connection configuration with APN auto-discovery"""
         if not self.proxy or not self.config:
             logger.warning("Cannot apply configuration - missing proxy or config",
