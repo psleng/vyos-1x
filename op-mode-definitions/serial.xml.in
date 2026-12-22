@@ -244,25 +244,18 @@
             <children>
               <tagNode name="name">
                 <properties>
-                  <help>Show information for specified serial port profile</help>
+                  <help>Show serial devices that reference this profile</help>
                   <completionHelp>
                     <path>service serial profile tty-profile</path>
                   </completionHelp>
                 </properties>
+                <command>iol_dsppref "$5"</command>
                 <children>
-                  <node name="referenced-by">
+                  <node name="json">
                     <properties>
-                      <help>Show serial devices that reference this profile</help>
+                      <help>Show serial devices that reference this profile in JSON format</help>
                     </properties>
-                    <command>iol_dsppref "$5"</command>
-                    <children>
-                      <node name="json">
-                        <properties>
-                          <help>Show serial devices that reference this profile in JSON format</help>
-                        </properties>
-                        <command>iol_dsppref "$5" -j</command>
-                      </node>
-                    </children>
+                    <command>iol_dsppref "$5" -j</command>
                   </node>
                 </children>
               </tagNode>
