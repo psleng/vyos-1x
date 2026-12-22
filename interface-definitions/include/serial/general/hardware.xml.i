@@ -129,6 +129,89 @@
             <multi/>
           </properties>
         </leafNode>
+        <node name="force-signal">
+          <properties>
+            <help>Enable force signal if you want to force an input signal value</help>
+          </properties>
+          <children>
+            <leafNode name="cts">
+              <properties>
+                <help>Force CTS value</help>
+                  <completionHelp>
+                    <list>always-off always-on</list>
+                  </completionHelp>
+                  <valueHelp>
+                    <format>always-off</format>
+                    <description>Force CTS always off</description>
+                  </valueHelp>
+                  <valueHelp>
+                    <format>always-on</format>
+                    <description>Force CTS always on</description>
+                  </valueHelp>
+                  <constraint>
+                    <regex>(always-off|always-on)</regex>
+                  </constraint>
+              </properties>
+            </leafNode>
+            <leafNode name="dsr">
+              <properties>
+                <help>Force DSR value</help>
+                  <completionHelp>
+                    <list>always-off always-on</list>
+                  </completionHelp>
+                  <valueHelp>
+                    <format>always-off</format>
+                    <description>Force DSR always off</description>
+                  </valueHelp>
+                  <valueHelp>
+                    <format>always-on</format>
+                    <description>Force DSR always on</description>
+                  </valueHelp>
+                  <constraint>
+                    <regex>(always-off|always-on)</regex>
+                  </constraint>
+              </properties>
+            </leafNode>
+            <leafNode name="dcd">
+              <properties>
+                <help>Force DCD value</help>
+                  <completionHelp>
+                    <list>always-off always-on</list>
+                  </completionHelp>
+                  <valueHelp>
+                    <format>always-off</format>
+                    <description>Force DCD always off</description>
+                  </valueHelp>
+                  <valueHelp>
+                    <format>always-on</format>
+                    <description>Force DCD always on</description>
+                  </valueHelp>
+                  <constraint>
+                    <regex>(always-off|always-on)</regex>
+                  </constraint>
+              </properties>
+            </leafNode>
+            <leafNode name="ri">
+              <properties>
+                <help>Force RI value</help>
+                  <completionHelp>
+                    <list>always-off always-on</list>
+                  </completionHelp>
+                  <valueHelp>
+                    <format>always-off</format>
+                    <description>Force RI always off</description>
+                  </valueHelp>
+                  <valueHelp>
+                    <format>always-on</format>
+                    <description>Force RI always on</description>
+                  </valueHelp>
+                  <constraint>
+                    <regex>(always-off|always-on)</regex>
+                  </constraint>
+              </properties>
+            </leafNode>
+          </children>
+        </node>
         <node name="rts-toggle">
           <properties>
             <help>Enable RTS Toggle if your application needs for RTS to be raised during character transmission</help>
