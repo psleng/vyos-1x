@@ -23,6 +23,7 @@ import ipaddress
 from sys import exit
 from time import sleep
 from pathlib import Path
+from copy import deepcopy
 from vyos.hardware import api as hw
 
 from vyos.config import Config
@@ -121,6 +122,107 @@ def _fips_apply_tls_template_defaults(config):
             for key, leaf in _FIPS_TLS_CIPHER_LEAVES.items():
                 _fill(cipher, key, leaf)
 
+SERIAL_SERVICES = ['login', 'modbus_gateway', 'nine_bits', 'serial_tunnel', 'ppp', 'remote_printer',
+                   'slip', 'ssh', 'tcp', 'telnet', 'udp', 'trueport', 'virtual_modem']
+
+def _is_deleted_config_node(config):
+    return isinstance(config, dict) and 'deleted' in config
+
+def _configured_options(config, options):
+    return [option for option in options
+            if option in config and not _is_deleted_config_node(config[option])]
+
+def _drop_deleted_options(config, options):
+    return {
+        key: value for key, value in config.items()
+        if key not in options or not _is_deleted_config_node(value)
+    }
+
+PROTOCOL_TYPES = ['rs232', 'rs422', 'rs485_full', 'rs485_half']
+
+# Mutually exclusive sibling names, matched recursively during profile merge.
+# Device-selected members cause conflicting profile members to be removed.
+EXCLUSIVE_GROUPS = [
+    PROTOCOL_TYPES,
+    ['none', 'both', 'hardware', 'software'],      # flow-control
+    ['minimize_latency', 'optimize_network_throughput', 'prevent_message_fragmentation', 'custom'],   # packet-forwarding mode
+    ['frame', 'packet'],                           # packet-forwarding custom
+    ['server', 'client'],                          # tcp/telnet/ssh/trueport
+    ['master', 'slave'],                           # modbus-gateway
+    ['rtu', 'ascii'],                              # modbus-gateway protocol
+    ['in', 'out', 'both'],                         # modem dial
+    ['both', 'lan_serial', 'serial_lan'],          # udp rule direction
+    ['backup', 'multi_host'],                      # client remote
+    ['primary', 'multi_host'],                     # client remote
+    SERIAL_SERVICES,                               # one service per port
+]
+
+# Pairs that conflict anywhere within the same port or profile, even when nested.
+CONFLICTING_OPTIONS = [
+    ('serial_buffering', 'allow_multiple_connections'),
+    ('serial_buffering', 'backup'),
+    ('serial_buffering', 'multi_host'),
+    ('allow_multiple_connections', 'authenticate_user'),
+    ('serial_buffering', 'authenticate_user'),
+]
+
+def _find_exclusive_conflicts(config, path=()):
+    '''Yield (path, configured_members) for every node, at any depth, where more
+    than one member of the same EXCLUSIVE_GROUPS entry is configured.'''
+    if not isinstance(config, dict):
+        return
+    for members in EXCLUSIVE_GROUPS:
+        configured = _configured_options(config, members)
+        if len(configured) > 1:
+            yield path, configured
+    for key, child in config.items():
+        yield from _find_exclusive_conflicts(child, path + (key,))
+
+def _raise_exclusive_conflict(context, options):
+    names = ', '.join(option.replace('_', '-') for option in options)
+    raise ConfigError(f'{context}: only one of these may be configured: {names}')
+
+def verify_exclusive_groups(config, context):
+    '''Raise ConfigError if any mutually exclusive options are set together.'''
+    for path, configured in _find_exclusive_conflicts(config):
+        where = ' '.join([context] + [p.replace('_', '-') for p in path])
+        _raise_exclusive_conflict(where, configured)
+
+    present = set(_all_option_names(config))
+    for first, second in CONFLICTING_OPTIONS:
+        if first in present and second in present:
+            _raise_exclusive_conflict(context, (first, second))
+
+def _all_option_names(config):
+    '''Yield the name of every configured (non-deleted) option at any depth.'''
+    if not isinstance(config, dict):
+        return
+    for key, child in config.items():
+        if _is_deleted_config_node(child):
+            continue
+        yield key
+        yield from _all_option_names(child)
+
+def _drop_overridden_exclusive_options(profile_conf, device_conf):
+    '''Return a deep copy of profile_conf without the options that are
+    mutually exclusive with an option the device configures, at any depth.'''
+    profile_conf = deepcopy(profile_conf)
+
+    def walk(profile_node, device_node):
+        for members in EXCLUSIVE_GROUPS:
+            selected = _configured_options(device_node, members)
+            if selected:
+                for member in members:
+                    if member not in selected:
+                        profile_node.pop(member, None)
+        for key, child in list(profile_node.items()):
+            device_child = device_node.get(key)
+            if isinstance(child, dict) and isinstance(device_child, dict):
+                walk(child, device_child)
+
+    walk(profile_conf, device_conf)
+    return profile_conf
+
 def _resolve_hw_serial_port(port):
     if not port:
         raise ValueError('serial protocol requires a port')
@@ -129,7 +231,6 @@ def _resolve_hw_serial_port(port):
     if port.startswith('ttyS'):
         return hw.serial_port_for_tty(f'/dev/{port}')
     return port.upper()
-
 
 def _apply_serial_protocol(port, protocol, termination=None, slew_rate=None):
     # No managed serial hardware on this flavor (empty pinmap) -> nothing to program.
@@ -167,7 +268,6 @@ FORCE_SIGNAL_BITS = {
     'dsr': 0x100,
 }
 
-
 def _apply_force_signals(device, force_signal=None):
     mctrl_dir = _mctrl_gpio_dir(device)
     if mctrl_dir is None:
@@ -199,7 +299,6 @@ def serial_protocol(args):
     termination = getattr(args, 'termination', None)
     slew_rate = getattr(args, 'slew_rate', None)
     _apply_serial_protocol(port, args.protocol, termination=termination, slew_rate=slew_rate)
-
 
 def get_config(config=None):
     if config:
@@ -362,7 +461,6 @@ def get_interface_config(conf, device, interface_type):
     # No interface found for this device
     return None, False
 
-
 def get_serial_config(conf):
     '''
     Get config for serial devices.
@@ -384,20 +482,32 @@ def get_serial_config(conf):
     missing_profiles = {}
     if 'device' in proxy:
         for device, device_conf in proxy['device'].items():
+            device_conf = _drop_deleted_options(device_conf, SERIAL_SERVICES)
             if 'profile' in device_conf:
                 profile_name = device_conf['profile']
                 if profile_name in profiles:
-                    profile_conf = profiles[profile_name]
+                    profile_conf = _drop_deleted_options(profiles[profile_name], SERIAL_SERVICES)
                     # Start with profile settings as base, overlay device settings
                     # Remove 'profile' key from merge as it's just a reference
                     device_overlay = {k: v for k, v in device_conf.items() if k != 'profile'}
-                    merged_conf = dict_merge(profile_conf, device_overlay)
+                    configured_services = _configured_options(device_overlay, SERIAL_SERVICES)
+                    if configured_services:
+                        profile_conf = {
+                            key: value for key, value in profile_conf.items()
+                            if key not in SERIAL_SERVICES or key in configured_services
+                        }
+                    profile_conf = _drop_overridden_exclusive_options(profile_conf, device_overlay)
+                    merged_conf = _drop_deleted_options(dict_merge(profile_conf, device_overlay), SERIAL_SERVICES)
+                    isolated_conf = deepcopy(merged_conf)
                     # Keep profile reference for debugging/logging
-                    merged_conf['_applied_profile'] = profile_name
-                    proxy['device'][device] = merged_conf
+                    isolated_conf['_applied_profile'] = profile_name
+                    proxy['device'][device] = isolated_conf
                 else:
                     # Profile doesn't exist - track for validation
                     missing_profiles[device] = profile_name
+                    proxy['device'][device] = device_conf
+            else:
+                proxy['device'][device] = device_conf
 
     if missing_profiles:
         proxy['missing_profile'] = missing_profiles
@@ -654,24 +764,17 @@ def get_vbash_pid_from_temp_config_dir():
 
     return int(pid_match.group(1))
 
-def verify_mutual_exclusion(config, options, context, require_one=False,
-                            missing_msg=None, conflict_msg=None):
-    configured = [opt for opt in options if opt in config]
-
-    if require_one and not configured:
-        if missing_msg:
-            raise ConfigError(missing_msg)
-        raise ConfigError(f'{context} requires a service to be configured')
-
-    if len(configured) > 1:
-        display_configured = [opt.replace('_', '-') for opt in configured]
-        if conflict_msg:
-            raise ConfigError(conflict_msg.format(configured=', '.join(display_configured)))
-        raise ConfigError(f'{context} has multiple options configured: {", ".join(display_configured)}\n'
-                          f'Only one is allowed')
-
+def require_option(config, options, context=None):
+    '''Return configured options and require one when a context is provided.'''
+    configured = _configured_options(config, options)
+    if context and not configured:
+        names = [option.replace('_', '-') for option in options]
+        if len(names) == 2:
+            choices = ' or '.join(names)
+        else:
+            choices = f'{", ".join(names[:-1])}, or {names[-1]}'
+        raise ConfigError(f'{context}: one of {choices} must be configured')
     return configured
-
 
 def validate_ppp_interface_auth(if_config, fips=False):
     if if_config.get('interface_type') != 'ppp':
@@ -858,8 +961,9 @@ def verify(config):
     def validate_port_config(config, context, is_profile=False):
         '''Validate port configuration (used for both devices and profiles).
 
-        For profiles: Only validate mutual exclusion rules (can't have conflicting options).
+        For profiles: Only validate that the config is self-consistent.
         For devices: Also validate required fields (ports, addresses, etc.).
+        Mutual exclusion is handled by verify_exclusive_groups().
 
         Args:
             config: The config dict
@@ -867,13 +971,9 @@ def verify(config):
             is_profile: True if validating a profile (partial config allowed)
         '''
         # Services - for profiles, service is optional; for devices, required
-        valid_services = ['login', 'modbus_gateway', 'nine_bits', 'serial_tunnel', 'ppp', 'remote_printer',
-                           'slip', 'ssh', 'tcp', 'telnet', 'udp', 'trueport', 'virtual_modem']
-
-        configured_services = verify_mutual_exclusion(config, valid_services, context,
-                                require_one=not is_profile,
-                                missing_msg=f'{context}: service must be configured' if not is_profile else None,
-                                conflict_msg=f'{context}: only one service allowed, found: {{configured}}')
+        configured_services = require_option(
+            config, SERIAL_SERVICES,
+            None if is_profile else f'{context} service')
 
         if configured_services:
             service = configured_services[0]
@@ -886,9 +986,8 @@ def verify(config):
 
             # modbus_gateway uses master/slave instead of server/client
             if service == 'modbus_gateway':
-                verify_mutual_exclusion(svc_conf, ['master', 'slave'],
-                                        f'{context} {svc_name}',
-                                        conflict_msg=f'{context} {svc_name}: only one of master or slave allowed')
+                require_option(svc_conf, ['master', 'slave'],
+                               None if is_profile else f'{context} {svc_name}')
 
                 if 'slave' in svc_conf:
                     slave_cfg = svc_conf['slave']
@@ -973,30 +1072,14 @@ def verify(config):
                 if 'address' not in cfg or 'port' not in cfg:
                     raise ConfigError(f'{context} {svc_name} {sub_context}: address and port required')
 
-            # Services that can be server or client (mutually exclusive)
+            # Services that can be server or client
             if service in ('serial_tunnel', 'ssh', 'tcp', 'telnet', 'trueport', 'virtual_modem'):
-                verify_mutual_exclusion(svc_conf, ['server', 'client'],
-                                        f'{context} {svc_name}',
-                                        require_one=not is_profile,
-                                        missing_msg=f'{context} {svc_name}: server or client required' if not is_profile else None,
-                                        conflict_msg=f'{context} {svc_name}: only one of server or client allowed')
+                require_option(svc_conf, ['server', 'client'],
+                               None if is_profile else f'{context} {svc_name}')
 
                 if not is_profile:
                     if 'server' in svc_conf and 'port' not in svc_conf['server']:
                         raise ConfigError(f'{context} {svc_name} server: port required')
-
-                # serial-buffering and allow-multiple-connections are mutually exclusive (server mode)
-                # Only trueport and tcp support these modes
-                if service in ('trueport', 'tcp') and 'server' in svc_conf:
-                    server = svc_conf['server']
-                    if 'allow_multiple_connections' in server and 'serial_buffering' in svc_conf:
-                        raise ConfigError(f'{context} {svc_name}: serial-buffering and allow-multiple-connections are mutually exclusive!')
-
-                # tcp server: allow-multiple-connections and authenticate-user are mutually exclusive
-                if service == 'tcp' and 'server' in svc_conf:
-                    server = svc_conf['server']
-                    if 'allow_multiple_connections' in server and 'authenticate_user' in server:
-                        raise ConfigError(f'{context} {svc_name} server: allow-multiple-connections and authenticate-user are mutually exclusive!')
 
             # Services requiring remote address/port (nine_bits always, others in client mode)
             if not is_profile:
@@ -1028,22 +1111,10 @@ def verify(config):
                         require_addr_port(remote['backup'], 'client remote backup')
 
                     if 'multi_host' in remote:
-                        if 'primary' in remote:
-                            raise ConfigError(f'{context} {svc_name} client: remove primary when using multi-host')
                         if 'entry' not in remote['multi_host']:
                             raise ConfigError(f'{context} {svc_name} client: multi-host entry required')
                         for entry_id, entry_cfg in remote['multi_host']['entry'].items():
                             require_addr_port(entry_cfg, f'client multi-host entry {entry_id}')
-
-                # Mutual exclusion check - applies to both profiles and devices
-                if 'remote' in client:
-                    remote = client['remote']
-                    if 'backup' in remote and 'multi_host' in remote:
-                        raise ConfigError(f'{context} {svc_name} client: only one of backup or multi-host allowed')
-
-                    # serial-buffering not allowed with backup or multi-host
-                    if ('backup' in remote or 'multi_host' in remote) and 'serial_buffering' in svc_conf:
-                        raise ConfigError(f'{context} {svc_name}: serial-buffering not allowed with backup or multi-host')
 
             # TLS template reference validation in service config
             tls_conf = find_service_tls_config(svc_conf)
@@ -1059,12 +1130,8 @@ def verify(config):
             # Modem dial validation
             if 'modem' in svc_conf and 'dial' in svc_conf['modem']:
                 dial_conf = svc_conf['modem']['dial']
-                dial_modes = ['in', 'out', 'both']
-                verify_mutual_exclusion(dial_conf, dial_modes,
-                                        f'{context} {svc_name} modem dial',
-                                        require_one=not is_profile,
-                                        missing_msg=f'{context} {svc_name} modem dial: in, out, or both required' if not is_profile else None,
-                                        conflict_msg=f'{context} {svc_name} modem dial: only one of in, out, or both allowed')
+                require_option(dial_conf, ['in', 'out', 'both'],
+                               None if is_profile else f'{context} {svc_name} modem dial')
 
                 # phone-number required for out/both
                 for mode in ('out', 'both'):
@@ -1078,65 +1145,38 @@ def verify(config):
                 if 'rule' not in svc_conf:
                     raise ConfigError(f'{context} {svc_name}: at least one rule must be configured')
                 if 'rule' in svc_conf:
-                    direction_types = ['both', 'lan_serial', 'serial_lan']
                     for rule_id, rule_conf in svc_conf['rule'].items():
                         if 'direction' not in rule_conf:
                             raise ConfigError(f'{context} {svc_name} rule {rule_id}: direction required')
-                        verify_mutual_exclusion(rule_conf['direction'], direction_types,
-                                                f'{context} {svc_name} rule {rule_id} direction',
-                                                require_one=True,
-                                                missing_msg=f'{context} {svc_name} rule {rule_id}: direction must be both, lan-serial, or serial-lan',
-                                                conflict_msg=f'{context} {svc_name} rule {rule_id}: only one direction allowed, found: {{configured}}')
+                        require_option(rule_conf['direction'], ['both', 'lan_serial', 'serial_lan'],
+                                       f'{context} {svc_name} rule {rule_id} direction')
 
-        # packet forwarding mode validation (mutual exclusion - applies to both)
-        if 'packet_forwarding' in config:
-            pf_conf = config['packet_forwarding']
-            pf_modes = ['minimize_latency', 'optimize_network_throughput',
-                        'prevent_message_fragmentation', 'custom']
-            verify_mutual_exclusion(pf_conf, pf_modes,
-                                    f'{context} packet-forwarding',
-                                    conflict_msg=f'{context} packet-forwarding: only one mode allowed, found: {{configured}}')
+        # custom packet forwarding needs frame or packet (devices only)
+        if 'custom' in config.get('packet_forwarding', {}):
+            custom_conf = config['packet_forwarding']['custom']
+            require_option(custom_conf, ['frame', 'packet'],
+                           None if is_profile else f'{context} packet-forwarding custom')
 
-            if 'custom' in pf_conf:
-                verify_mutual_exclusion(pf_conf.get('custom', {}), ['frame', 'packet'],
-                                        f'{context} packet-forwarding custom',
-                                        require_one=not is_profile,
-                                        missing_msg=f'{context} packet-forwarding custom: frame or packet required' if not is_profile else None,
-                                        conflict_msg=f'{context} packet-forwarding custom: only one of frame or packet allowed')
+            if not is_profile and 'frame' in custom_conf:
+                frame_conf = custom_conf['frame']
+                for value in ('start_value1', 'end_value1'):
+                    if value not in frame_conf:
+                        raise ConfigError(
+                            f'{context} packet-forwarding custom frame: '
+                            f'{value.replace("_", "-")} required')
 
-        protocol_types = ['rs232', 'rs422', 'rs485_full', 'rs485_half']
-        verify_mutual_exclusion(config.get('protocol', {}), protocol_types,
-                                f'{context} protocol',
-                                require_one=not is_profile,
-                                missing_msg=f'{context}: protocol must be configured (rs232, rs422, rs485-full, or rs485-half)' if not is_profile else None,
-                                conflict_msg=f'{context}: only one protocol allowed, found: {{configured}}')
-
-        # Flow control validation - only one mode allowed per protocol
-        if 'protocol' in config:
-            for proto in protocol_types:
-                if proto in config['protocol']:
-                    proto_conf = config['protocol'][proto]
-                    if 'flow_control' in proto_conf:
-                        fc_conf = proto_conf['flow_control']
-                        # RS232 supports: none, both, hardware, software
-                        # RS422/RS485: none, software only
-                        if proto == 'rs232':
-                            fc_modes = ['none', 'both', 'hardware', 'software']
-                        else:
-                            fc_modes = ['none', 'software']
-                        verify_mutual_exclusion(fc_conf, fc_modes,
-                                                f'{context} {proto.replace("_", "-")} flow-control',
-                                                conflict_msg=f'{context} {proto.replace("_", "-")} flow-control: only one mode allowed, found: {{configured}}')
-                    break
+        require_option(config.get('protocol', {}), PROTOCOL_TYPES,
+                       None if is_profile else f'{context} protocol')
 
     # Validate profile configurations
     if run_serial_validation:
         profiles = config.get('profile', {}).get('tty_profile', {})
         for profile_name, profile_conf in profiles.items():
+            verify_exclusive_groups(profile_conf, f'Profile "{profile_name}"')
             validate_port_config(profile_conf, f'Profile "{profile_name}"', is_profile=True)
 
     # Validate device configurations
-    if run_serial_validation and 'device' in config:
+    if run_serial_validation and isinstance(config.get('device'), dict):
         active_devices = {
             device: device_conf
             for device, device_conf in config['device'].items()
@@ -1144,6 +1184,7 @@ def verify(config):
         }
 
         for device, device_conf in active_devices.items():
+            verify_exclusive_groups(device_conf, f'Serial device {device}')
             validate_port_config(device_conf, f'Serial device {device}', is_profile=False)
 
         # Ensure local alias/listen addresses are unique across serial ports.
@@ -1213,7 +1254,6 @@ def verify(config):
                             f'already used by device {owner_device} {owner_service} server')
                 else:
                     port_owners[port] = (device, service_name)
-
     return None
 
 def prepare_for_json(obj):
