@@ -874,6 +874,17 @@ set interfaces wwan wwan0 dhcpv6-options pd 0 interface eth0 sla-id '0'
 >    downstream device (whose MAC is resolved via normal ARP/NDP since
 >    it received the IP via DHCP).  Locally-originated traffic doesn't
 >    match `iif wwanN` and continues to use the local table.
+>
+>    In default mode that ARP is sent from the management address, the
+>    gateway the device has a host route to on this port, so a device with
+>    ARP filtering (VyOS/Linux `arp_filter`) answers it even while its
+>    default route uses another interface, e.g. when this port is its
+>    failover path; no downstream configuration is needed.  The
+>    carrier-subnet address the LAN port holds for dnsmasq is `scope host`
+>    for that reason; legacy mode keeps it as the source because it hands
+>    it out as the on-link gateway.  The `passthruN` routes and the port's
+>    link-local are restored after the LAN bounce or any other admin
+>    down/up of the port.
 > 5. **Management address** — because the carrier IP is leased away, the
 >    LAN interface still needs an address for SSH/HTTPS to the router.
 >    The FSM auto-provisions `192.168.200.1/32` (v4) and

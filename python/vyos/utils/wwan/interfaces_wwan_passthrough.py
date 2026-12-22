@@ -408,6 +408,7 @@ class PassthroughManager:
         # would steal the carrier-gateway next-hop from wwan<N>.
         # Stored as 'addr/prefix' strings for symmetric add/del.
         self._shadow_v4: Optional[str] = None  # e.g. '10.64.179.125/30'
+        self._shadow_v4_host_scope: bool = False
         self._shadow_v6: Optional[str] = None  # e.g. '2605:b100:112:136c::1/64'
 
         # True while the carrier handoff is installed (apply() with a carrier
@@ -1559,15 +1560,29 @@ class PassthroughManager:
         # ── v4 ──
         want_v4 = (self._pick_shadow_v4(carrier_v4, carrier_v4_prefix)
                    if carrier_v4 else None)
-        if want_v4 != self._shadow_v4:
+        # The kernel takes the ARP sender for a forwarded packet from the
+        # LAN-port address in the target's subnet -- the shadow.  A device
+        # that got the carrier IP as a /32 has no route to the shadow via
+        # its passthrough port (option 121 gives it one to the management
+        # gateway only), so with arp_filter=1 (the VyOS default) and its
+        # default route elsewhere (e.g. this port is its failover path) it
+        # ignores the request and replies to it are never delivered.
+        # `scope host` keeps the shadow out of source selection, so the ARP
+        # comes from the management address.  Legacy mode hands out the
+        # shadow as the on-link gateway, so it keeps the shadow as source.
+        host_scope = bool(want_v4) and not self.cfg.legacy_dhcpv4_compat
+        if (want_v4 != self._shadow_v4
+                or host_scope != self._shadow_v4_host_scope):
             await self._remove_shadow_v4()
             if want_v4:
                 rc, _, err = await _run(
                     'ip', 'addr', 'add', want_v4,
                     'dev', self.cfg.interface, 'noprefixroute',
+                    *(('scope', 'host') if host_scope else ()),
                 )
                 if rc == 0:
                     self._shadow_v4 = want_v4
+                    self._shadow_v4_host_scope = host_scope
                     logger.info(
                         "passthrough: shadow v4 %s on %s (dnsmasq subnet match)",
                         want_v4, self.cfg.interface, extra=self._log_extra,
@@ -1607,6 +1622,7 @@ class PassthroughManager:
             await _run('ip', 'addr', 'del', self._shadow_v4,
                        'dev', self.cfg.interface)
         self._shadow_v4 = None
+        self._shadow_v4_host_scope = False
 
     async def _remove_shadow_v6(self) -> None:
         if self._shadow_v6 and self.cfg.interface:

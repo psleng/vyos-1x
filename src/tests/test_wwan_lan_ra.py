@@ -412,6 +412,49 @@ class TestPassthroughLanBounce(IsolatedAsyncioTestCase):
             self.assertEqual(pt_mod._iface_link_locals('eth1', Path(f.name)), [])
 
 
+class TestPassthroughShadowScope(IsolatedAsyncioTestCase):
+    """The carrier-subnet shadow must not be the ARP source towards the
+    device: a /32 downstream has no route to it on the passthrough port, so
+    with arp_filter=1 (VyOS default) it ignores the request."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.run_cmd = AsyncMock(return_value=(0, '', ''))
+        p = patch.object(pt_mod, '_run', self.run_cmd)
+        p.start()
+        self.addCleanup(p.stop)
+        self.mgr = _passthrough(tmp.name)
+
+    def shadow_adds(self):
+        return [c.args for c in self.run_cmd.await_args_list
+                if c.args[:3] == ('ip', 'addr', 'add')]
+
+    async def test_shadow_is_host_scope(self):
+        await self.mgr._ensure_shadow_addrs('10.113.90.221', None, 0, 30)
+        self.assertEqual(self.shadow_adds(), [
+            ('ip', 'addr', 'add', '10.113.90.222/30', 'dev', 'eth1',
+             'noprefixroute', 'scope', 'host')])
+
+    async def test_legacy_mode_keeps_shadow_as_source(self):
+        # legacy hands the shadow out as the on-link gateway
+        self.mgr.cfg.legacy_dhcpv4_compat = True
+        await self.mgr._ensure_shadow_addrs('10.113.90.221', None, 0, 30)
+        self.assertEqual(self.shadow_adds(), [
+            ('ip', 'addr', 'add', '10.113.90.222/30', 'dev', 'eth1',
+             'noprefixroute')])
+
+    async def test_legacy_toggle_readds_shadow(self):
+        await self.mgr._ensure_shadow_addrs('10.113.90.221', None, 0, 30)
+        await self.mgr._ensure_shadow_addrs('10.113.90.221', None, 0, 30)
+        self.assertEqual(len(self.shadow_adds()), 1)
+        self.mgr.cfg.legacy_dhcpv4_compat = True
+        await self.mgr._ensure_shadow_addrs('10.113.90.221', None, 0, 30)
+        self.run_cmd.assert_any_await('ip', 'addr', 'del', '10.113.90.222/30',
+                                      'dev', 'eth1')
+        self.assertEqual(self.shadow_adds()[-1][-1], 'noprefixroute')
+
+
 class TestFsmBearerLoss(IsolatedAsyncioTestCase):
     def fsm(self, state=ModemState.DISCONNECTED.value):
         fsm = ModemStateMachine.__new__(ModemStateMachine)
