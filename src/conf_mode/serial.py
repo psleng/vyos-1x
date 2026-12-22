@@ -435,14 +435,7 @@ def get_serial_config(conf):
                 elif 'server' in tp_conf and 'allow_multiple_connections' in tp_conf.get('server', {}):
                     should_restart = True
             elif 'tcp' in device_conf:
-                tcp_conf = device_conf['tcp']
-                if 'serial_buffering' in tcp_conf:
-                    should_restart = True
-                # tcp client or multihost (server with allow_multiple_connections)
-                if 'client' in tcp_conf:
-                    should_restart = True
-                elif 'server' in tcp_conf and 'allow_multiple_connections' in tcp_conf.get('server', {}):
-                    should_restart = True
+                should_restart = True
             elif 'ssh' in device_conf:
                 ssh_conf = device_conf['ssh']
                 if 'server' in ssh_conf:
