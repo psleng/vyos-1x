@@ -266,7 +266,7 @@ def get_config(config=None):
     # Whether any serial port has an SSH server configured (profile-merged);
     # computed here because generate() later flattens 'ssh.server' away.
     # Disabled devices are excluded - a disabled port has no running SSH server.
-    result['serial_ssh_server'] = any(
+    result['serial_ssh_server'] = invoke_context != 'interface' and any(
         'disable' not in device_conf and 'server' in device_conf.get('ssh', {})
         for device_conf in result.get('device', {}).values()
     )
