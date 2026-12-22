@@ -18,6 +18,7 @@ import ipaddress
 import os
 import re
 import jmespath
+import json
 
 from sys import exit
 from time import sleep
@@ -60,8 +61,7 @@ from vyos.utils.vti_updown_db import remove_vti_updown_db
 from vyos import ConfigError
 from vyos.base import Warning
 from vyos import airbag
-from vyos import tpm
-from vyos.ipsec import vici_load_key, vici_initiate_all_child_sa_by_ike, get_vici_connections
+from vyos.tpm_pki import get_tpm_pkcs11_key_info, export_tpm_pkcs11_public_key, TPM2_PIN_FILE, PKCS11_KEY_FOUND
 airbag.enable()
 
 dhcp_wait_attempts = 2
@@ -77,6 +77,9 @@ charon_systemd_conf = '/etc/strongswan.d/charon-systemd.conf'
 charon_fips_conf   = '/etc/strongswan.d/charon/zzz-vyos-fips.conf'
 interface_conf     = '/etc/strongswan.d/interfaces_use.conf'
 swanctl_conf       = f'{swanctl_dir}/swanctl.conf'
+strongswan_service_conf       = f'/lib/systemd/system/strongswan.service'
+charon_pkcs11_conf = '/etc/strongswan.d/charon/pkcs11.conf'
+charon_cmd_pkcs11_conf = '/etc/strongswan.d/charon-cmd/pkcs11.conf'
 
 default_install_routes = 'yes'
 
@@ -260,8 +263,20 @@ def verify_pki_x509(pki, x509_conf):
     if not dict_search_args(pki, 'certificate', cert_name, 'certificate'):
         raise ConfigError(f'Missing certificate on specified PKI certificate "{cert_name}"')
 
-    if not dict_search_args(pki, 'certificate', cert_name, 'private', 'key'):
-        raise ConfigError(f'Missing private key on specified PKI certificate "{cert_name}"')
+    backend = dict_search_args(pki, 'certificate', cert_name, 'backend')
+
+    if backend == 'tpm-pkcs11':
+        label = dict_search_args(pki, 'certificate', cert_name, 'label_name')
+
+        if not label:
+            raise ConfigError(
+                f'Missing PKCS#11 key label on specified PKI certificate "{cert_name}"'
+            )
+    else:
+        if not dict_search_args(pki, 'certificate', cert_name, 'private', 'key'):
+            raise ConfigError(
+                f'Missing private key on specified PKI certificate "{cert_name}"'
+            )
 
     return True
 
@@ -272,8 +287,18 @@ def verify_pki_rsa(pki, rsa_conf):
     local_key = rsa_conf['local_key']
     remote_key = rsa_conf['remote_key']
 
-    if not dict_search_args(pki, 'key_pair', local_key, 'private', 'key'):
-        raise ConfigError(f'Missing private key on specified local-key "{local_key}"')
+    backend = dict_search_args(pki, 'key_pair', local_key, 'backend')
+
+    if backend == 'tpm-pkcs11':
+        if not dict_search_args(pki, 'key_pair', local_key, 'label_name'):
+            raise ConfigError(
+                f'Missing PKCS#11 key label on specified local-key "{local_key}"'
+            )
+    else:
+        if not dict_search_args(pki, 'key_pair', local_key, 'private', 'key'):
+            raise ConfigError(
+                f'Missing private key on specified local-key "{local_key}"'
+            )
 
     if not dict_search_args(pki, 'key_pair', remote_key, 'public', 'key'):
         raise ConfigError(f'Missing public key on specified remote-key "{remote_key}"')
@@ -876,8 +901,6 @@ def cleanup_pki_files():
                 os.unlink(file_path)
 
 def generate_pki_files_x509(pki, x509_conf):
-    # Return tpm file if necessary; will load these specially via vici
-    tpm_data = None
     for ca_cert_name in x509_conf['ca_certificate']:
         ca_cert_data = dict_search_args(pki, 'ca', ca_cert_name, 'certificate')
         ca_cert_crls = dict_search_args(pki, 'ca', ca_cert_name, 'crl') or []
@@ -896,50 +919,77 @@ def generate_pki_files_x509(pki, x509_conf):
     key_data = dict_search_args(pki, 'certificate', cert_name, 'private', 'key')
     protected = 'passphrase' in x509_conf
 
+    # TPM PKCS11 fkags
+    backend = dict_search_args(pki, 'certificate', cert_name, 'backend')
+
     with open(os.path.join(CERT_PATH, f'{cert_name}.pem'), 'w') as f:
         f.write(wrap_certificate(cert_data))
 
-    # We do not want tpm files present; swanctl may throw failures attempting to read them
-    if tpm.tpm_enabled():
-        if os.path.exists(f"{tpm.tpm_key_save_dir}{key_data}"):
-            tpm_data = key_data
-        else:
-            print(f"Could not find tpm files related to key {key_data}")
+    # Swanctl handles tpm-pkcs11 differently due to not having private key be exposed
+    if backend == 'tpm-pkcs11':
+        key_label = dict_search_args(pki, 'certificate', cert_name, 'label_name')
+        status, key_info = get_tpm_pkcs11_key_info(key_label)
+
+        if status != PKCS11_KEY_FOUND:
+            raise ConfigError(
+                f'Unable to find PKCS#11 key "{key_label}"'
+            )
+
+        return {
+            'backend': 'tpm-pkcs11',
+            'label': key_label,
+            'id': key_info['id'],
+        }
+
     else:
         with open(os.path.join(KEY_PATH, f'x509_{cert_name}.pem'), 'w') as f:
             f.write(wrap_private_key(key_data, protected))
 
-    return tpm_data
+    return None
 
 def generate_pki_files_rsa(pki, rsa_conf):
-    # Return tpm file if necessary; will load these specially via vici
-    tpm_data = None
     local_key_name = rsa_conf['local_key']
-    local_key_data = dict_search_args(pki, 'key_pair', local_key_name, 'private', 'key')
-    protected = 'passphrase' in rsa_conf
+    # tpm-pkcs11 keys do not have private keys stored in pki config, so first check and parse for backend
+    local_key_conf = pki['key_pair'][local_key_name]
     remote_key_name = rsa_conf['remote_key']
     remote_key_data = dict_search_args(pki, 'key_pair', remote_key_name, 'public', 'key')
 
-    local_key = load_private_key(local_key_data, rsa_conf['passphrase'] if protected else None)
+    backend = local_key_conf.get('backend', 'software')
 
-    if tpm.tpm_enabled():
-        if os.path.exists(f"{tpm.tpm_key_save_dir}{local_key_data}"):
-            tpm_data = local_key_data
-            # Ideally we want to minimize number of times we unseal and amount of time the key spends in RAM
-            # Can try to read from pubkey, but since it's not mandatory, may need to unseal private key to determine the public one
-            local_pub_data = dict_search_args(pki, 'key_pair', local_key_name, 'public', 'key')
-            if local_pub_data:
-                with open(os.path.join(PUBKEY_PATH, f'{local_key_name}.pem'), 'w') as f:
-                    f.write(wrap_public_key(local_pub_data))
-            else:
-                local_private_key = tpm.read_tpm_key_file(tpm_data)
-                local_key = load_private_key(local_private_key, rsa_conf['passphrase'] if protected else None)
-                with open(os.path.join(PUBKEY_PATH, f'{local_key_name}.pem'), 'w') as f:
-                    f.write(encode_public_key(local_key.public_key()))
+    credential = None
 
-        else:
-            print(f"Could not find tpm files related to key {local_key_data}")
+    if backend == 'tpm-pkcs11':
+
+        key_label = local_key_conf['label_name']
+
+        status, key_info = get_tpm_pkcs11_key_info(key_label)
+
+        if status != PKCS11_KEY_FOUND:
+            raise ConfigError(
+                f'Unable to find PKCS#11 key "{key_label}"'
+            )
+
+        # Export the public key from PKCS#11.
+        # Do not load the private key.
+        if not export_tpm_pkcs11_public_key(
+            key_label,
+            os.path.join(PUBKEY_PATH, f'{local_key_name}.pem')
+        ):
+            raise ConfigError('Failed to export public key')
+
+        credential = {
+            'backend': 'tpm-pkcs11',
+            'label': key_label,
+            'id': key_info['id'],
+            'module': 'tpm',
+        }
+
     else:
+        protected = 'passphrase' in rsa_conf
+
+        local_key_data = dict_search_args(pki, 'key_pair', local_key_name, 'private', 'key')
+        local_key = load_private_key(local_key_data, rsa_conf['passphrase'] if protected else None)
+
         with open(os.path.join(KEY_PATH, f'rsa_{local_key_name}.pem'), 'w') as f:
             f.write(wrap_private_key(local_key_data, protected))
 
@@ -949,12 +999,11 @@ def generate_pki_files_rsa(pki, rsa_conf):
     with open(os.path.join(PUBKEY_PATH, f'{remote_key_name}.pem'), 'w') as f:
         f.write(wrap_public_key(remote_key_data))
 
-    return tpm_data
+    return credential
 
 def generate(ipsec):
     cleanup_pki_files()
-    # List all tpm sealed files, since they will need to be loaded
-    ipsec['tpm_list'] = {'l2tp': [], 'remote_access': [], 'site_to_site': []}
+    ipsec['pkcs11_keys'] = {}
 
     # FIPS 140-3: when enabled, force charon IKE crypto through the validated
     # OpenSSL provider by disabling the native crypto plugins (and kernel af-alg);
@@ -986,9 +1035,10 @@ def generate(ipsec):
 
     if 'l2tp' in ipsec:
         if 'authentication' in ipsec['l2tp'] and 'x509' in ipsec['l2tp']['authentication']:
-            tpm_data = generate_pki_files_x509(ipsec['pki'], ipsec['l2tp']['authentication']['x509'])
-            if tpm_data:
-                ipsec['tpm_list']['l2tp'].append(tpm_data)
+            credential = generate_pki_files_x509(ipsec['pki'], ipsec['l2tp']['authentication']['x509'])
+            if credential and credential['backend'] == 'tpm-pkcs11':
+                label = credential['label']
+                ipsec['pkcs11_keys'][label] = credential
 
     if 'remote_access' in ipsec and 'connection' in ipsec['remote_access']:
         for rw, rw_conf in ipsec['remote_access']['connection'].items():
@@ -1004,9 +1054,10 @@ def generate(ipsec):
             ipsec['remote_access']['connection'][rw]['local_address'] = local_ip
 
             if 'authentication' in rw_conf and 'x509' in rw_conf['authentication']:
-                tpm_data = generate_pki_files_x509(ipsec['pki'], rw_conf['authentication']['x509'])
-                if tpm_data:
-                    ipsec['tpm_list']['remote_access'].append(tpm_data)
+                credential = generate_pki_files_x509(ipsec['pki'], rw_conf['authentication']['x509'])
+                if credential and credential['backend'] == 'tpm-pkcs11':
+                    label = credential['label']
+                    ipsec['pkcs11_keys'][label] = credential
 
     if 'site_to_site' in ipsec and 'peer' in ipsec['site_to_site']:
         DEFAULT_TS_PREFIX = 'dynamic'
@@ -1016,13 +1067,20 @@ def generate(ipsec):
                 continue
 
             if peer_conf['authentication']['mode'] == 'x509':
-                tpm_data = generate_pki_files_x509(ipsec['pki'], peer_conf['authentication']['x509'])
-                if tpm_data:
-                    ipsec['tpm_list']['site_to_site'].append(tpm_data)
+                credential = generate_pki_files_x509(
+                    ipsec['pki'],
+                    peer_conf['authentication']['x509']
+                )
+
+                if credential and credential['backend'] == 'tpm-pkcs11':
+                    label = credential['label']
+                    ipsec['pkcs11_keys'][label] = credential
+
             elif peer_conf['authentication']['mode'] == 'rsa':
-                tpm_data = generate_pki_files_rsa(ipsec['pki'], peer_conf['authentication']['rsa'])
-                if tpm_data:
-                    ipsec['tpm_list']['site_to_site'].append(tpm_data)
+                credential = generate_pki_files_rsa(ipsec['pki'], peer_conf['authentication']['rsa'])
+                if credential and credential['backend'] == 'tpm-pkcs11':
+                    label = credential['label']
+                    ipsec['pkcs11_keys'][label] = credential
 
             local_ip = ''
             if 'local_address' in peer_conf:
@@ -1068,12 +1126,28 @@ def generate(ipsec):
                         if id:
                             ipsec['authentication']['psk'][psk]['id'].append(id)
 
+    # Set the pin if we have any tpm-pkcs11 keys that require it
+    if ipsec['pkcs11_keys']:
+        pins = {}
+        with open(TPM2_PIN_FILE, 'r', encoding='utf-8') as f:
+            pins = json.load(f)
+
+        userpin = pins['user_pin']
+
+        if not userpin:
+            print('Error: Empty token PIN')
+        else:
+            ipsec['pkcs11_pin'] = userpin
+
     render(charon_conf, 'ipsec/charon.j2', ipsec)
     render(charon_dhcp_conf, 'ipsec/charon/dhcp.conf.j2', ipsec)
     render(charon_radius_conf, 'ipsec/charon/eap-radius.conf.j2', ipsec)
     render(charon_systemd_conf, 'ipsec/charon_systemd.conf.j2', ipsec)
     render(interface_conf, 'ipsec/interfaces_use.conf.j2', ipsec)
     render(swanctl_conf, 'ipsec/swanctl.conf.j2', ipsec)
+    render(charon_pkcs11_conf, 'ipsec/pkcs11.conf.j2', ipsec)
+    render(charon_cmd_pkcs11_conf, 'ipsec/pkcs11.conf.j2', ipsec)
+    render(strongswan_service_conf, 'ipsec/strongswan.service.j2', ipsec)
 
 
 def apply(ipsec):
@@ -1085,33 +1159,11 @@ def apply(ipsec):
     else:
         # A FIPS toggle changes the charon plugin set, which is only read at
         # daemon startup, so force a full restart rather than a reload.
-        if ipsec.get('fips_changed'):
+        # Similarly, need to force a full restart with pkcs11 keys rather than reload
+        if ipsec.get('fips_changed') or ipsec['pkcs11_keys']:
             call(f'systemctl restart {systemd_service}')
         else:
             call(f'systemctl reload-or-restart {systemd_service}')
-        if tpm.tpm_enabled():
-            # The vici related functions can handle the connections when given the keys
-            for connection_type in ipsec['tpm_list']:
-                for tpm_file_to_read in ipsec['tpm_list'][connection_type]:
-                    try:
-                        key_value = tpm.read_tpm_key_file(tpm_file_to_read)
-                    except Exception:
-                        key_value = tpm_file_to_read
-                        print(f"Failed to read from: {key_value}")
-                        continue
-                    vici_load_key(key_value)
-                # We initiate a connection only if we are site-to-site; it will fail for remote
-                if connection_type == 'site_to_site':
-                    conns = get_vici_connections()
-                    for c in conns:
-                        for peer in c:
-                            # Skip any 'children' with any% as remote-id; those are not ips and will fail to initiate
-                            remote_addr = c[peer].get('remote_addrs', [])
-                            if not remote_addr or b'%any' in remote_addr:
-                                print(f'Skipping initiation of connection for {peer}')
-                                continue
-                            if 'children' in c[peer]:
-                                vici_initiate_all_child_sa_by_ike(peer, c[peer]['children'].keys())
 
         if ipsec['enabled_vti_interfaces']:
             with open_vti_updown_db_for_create_or_update() as db:

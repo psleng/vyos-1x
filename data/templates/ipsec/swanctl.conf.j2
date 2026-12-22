@@ -63,20 +63,39 @@ secrets {
 {%     for peer, peer_conf in site_to_site.peer.items() if peer not in dhcp_no_address and peer_conf.disable is not vyos_defined %}
 {%         set peer_name = peer.replace("@", "") | dot_colon_to_dash %}
 {%         if peer_conf.authentication.mode is vyos_defined('x509') %}
+{%             set cert_name = peer_conf.authentication.x509.certificate %}
+{%             set cert_conf = pki.certificate[cert_name] %}
+
+{%             if cert_conf.backend is not defined or cert_conf.backend != 'tpm-pkcs11' %}
     private_{{ peer_name }} {
-        file = {{ peer_conf.authentication.x509.certificate }}.pem
-{%             if peer_conf.authentication.x509.passphrase is vyos_defined %}
+        file = {{ cert_name }}.pem
+{%                 if peer_conf.authentication.x509.passphrase is vyos_defined %}
         secret = "{{ peer_conf.authentication.x509.passphrase }}"
-{%             endif %}
+{%                 endif %}
     }
+{%             endif %}
 {%         elif peer_conf.authentication.mode is vyos_defined('rsa') %}
+{%             set local_key_name = peer_conf.authentication.rsa.local_key %}
+{%             set local_key_conf = pki.key_pair[local_key_name] %}
+
+{%             if local_key_conf.backend is not defined or local_key_conf.backend != 'tpm-pkcs11' %}
     rsa_{{ peer_name }}_local {
-        file = {{ peer_conf.authentication.rsa.local_key }}.pem
-{%             if peer_conf.authentication.rsa.passphrase is vyos_defined %}
+        file = {{ local_key_name }}.pem
+{%                 if peer_conf.authentication.rsa.passphrase is vyos_defined %}
         secret = "{{ peer_conf.authentication.rsa.passphrase }}"
-{%             endif %}
+{%                 endif %}
     }
+{%             endif %}
 {%         endif %}
+{%     endfor %}
+{% endif %}
+{% if pkcs11_keys is defined %}
+{%     for label, credential in pkcs11_keys.items() %}
+       token_{{ label }} {
+           handle = {{ credential.id }}
+           module = tpm
+           pin = "{{ pkcs11_pin }}"
+       }
 {%     endfor %}
 {% endif %}
 {% if authentication.psk is vyos_defined %}

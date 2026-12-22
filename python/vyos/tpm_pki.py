@@ -15,6 +15,8 @@
 import re
 import shutil
 import ipaddress
+import json
+import os
 
 from pathlib import Path
 
@@ -30,6 +32,15 @@ TPM_PRIMARY_CTX = TPM_PKI_ROOT_PATH/'primary.ctx'
 TPM_PRIMARY_PUBKEY = TPM_PKI_ROOT_PATH/'primary.pub'
 TMP_TPM_PRIMARY_PUBKEY = TPM_PKI_ROOT_PATH/'primary-pub.tmp'
 TPM_PRIMARY_HANDLE = TPM_PKI_ROOT_PATH/'tpm_handle'
+
+PKCS11_KEY_FOUND = 0
+PKCS11_KEY_NOT_FOUND = 1
+PKCS11_KEY_ERROR = 2
+TPM2_PKCS11_STORE='/config/tpm2-pkcs11'
+TPM2_PIN_FILE='/config/tpm2-pkcs11/pins.json'
+TPM2_PKCS11_MODULE='/usr/lib/aarch64-linux-gnu/pkcs11/libtpm2_pkcs11.so'
+TPM2_TOKEN_NAME='vyos'
+
 
 DNS_LABEL_REGEX = re.compile(r'^(?!-)[A-Za-z0-9-]{1,63}(?<!-)$')
 EMAIL_REGEX = re.compile(r'^[^@]+@[^@]+\.[^@]+$')
@@ -502,3 +513,127 @@ def remove_all_tpm_pki_handle_and_files():
 
     if TPM_PKI_ROOT_PATH.exists():
         shutil.rmtree(TPM_PKI_ROOT_PATH)
+
+# Return any error codes and the matching pkcs11 key info for the certificate to use
+def get_tpm_pkcs11_key_info(name):
+
+    cmd = (
+        f"TPM2_PKCS11_STORE={TPM2_PKCS11_STORE}\
+        pkcs11-tool\
+        --module {TPM2_PKCS11_MODULE}\
+        --token-label {TPM2_TOKEN_NAME}\
+        --list-objects\
+        --type pubkey\
+        --label {name}"
+    )
+
+    code, output = rc_cmd(cmd)
+
+    if code != 0:
+        print(f"Error retrieving PKCS#11 key: {output}")
+        return PKCS11_KEY_ERROR, None
+
+    keys = []
+    current_key = {}
+
+    # Parse to get the info for the specified object
+    # Note: it seems that the name filtering in the command does not work; so we must loop through all entries
+    for line in output.splitlines():
+        line = line.strip()
+
+
+        # Beginning of a new public key object; so add whatever info is in our current key, append it, and refresh to a new one
+        if line.startswith('Public Key Object;'):
+
+            if current_key:
+                keys.append(current_key)
+
+            current_key = {}
+
+            # Extract algorithm and key size; need to account for RSA and EC, which have slightly different formatting
+            match = re.search(
+                r'Public Key Object;\s+(RSA|EC).*?(\d+)\s+bits',
+                line
+            )
+            if match:
+                current_key['key_type'] = match.group(1).lower()
+                current_key['key_bits'] = int(match.group(2))
+
+        # Parse everything after first ':', though we only care for label and ID
+        # With how formatting works, we should always have parsed key type and bits beforehand, so check that first
+        elif current_key:
+
+            if line.startswith('label:'):
+                current_key['label'] = (
+                    line.split(':', 1)[1].strip()
+                )
+
+            elif line.startswith('ID:'):
+                current_key['id'] = (
+                    line.split(':', 1)[1].strip()
+                )
+
+    # Append final key
+    if current_key:
+        keys.append(current_key)
+
+    # Find exact label matches
+    matches = [
+        key for key in keys
+        if key.get('label') == name
+    ]
+
+    if len(matches) == 0:
+        return PKCS11_KEY_NOT_FOUND, None
+
+    if len(matches) > 1:
+        print(f"Multiple PKCS#11 keys found with label '{name}'")
+        return PKCS11_KEY_ERROR, None
+
+    key_info = matches[0]
+
+    required = ('label', 'id', 'key_type', 'key_bits')
+
+    if not all(field in key_info for field in required):
+        print(f"Incomplete PKCS#11 key information for '{name}'")
+        return PKCS11_KEY_ERROR, None
+
+    return PKCS11_KEY_FOUND, key_info
+
+
+def export_tpm_pkcs11_public_key(name, output_path):
+    env = os.environ.copy()
+    env['TPM2_PKCS11_STORE'] = TPM2_PKCS11_STORE
+    with open(TPM2_PIN_FILE, 'r', encoding='utf-8') as f:
+        pins = json.load(f)
+
+    userpin = pins['user_pin']
+
+    if not userpin:
+        print('Error: Empty token PIN')
+    env['GNUTLS_PIN'] = userpin
+
+    key_uri = (
+        f'pkcs11:token={TPM2_TOKEN_NAME};'
+        f'object={name};type=public'
+    )
+
+    cmd = [
+        'p11tool',
+        f'--provider={TPM2_PKCS11_MODULE}',
+        '--export-pubkey',
+        key_uri,
+        f'--outfile={output_path}',
+    ]
+
+    code, output = rc_cmd(
+        cmd,
+        env=env,
+        shell=False
+    )
+
+    if code != 0:
+        print(f'Failed to export PKCS#11 public key: {output}')
+        return False
+
+    return True

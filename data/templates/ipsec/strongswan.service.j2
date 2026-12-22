@@ -1,0 +1,18 @@
+[Unit]
+Description=strongSwan IPsec IKEv1/IKEv2 daemon using swanctl
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=notify
+ExecStart=/usr/sbin/charon-systemd
+ExecStartPost=/usr/sbin/swanctl --load-all --noprompt
+ExecReload=/usr/sbin/swanctl --reload
+ExecReload=/usr/sbin/swanctl --load-all --noprompt
+Restart=on-abnormal
+Environment=TPM2_PKCS11_STORE=/config/tpm2-pkcs11
+Environment=TPM2_PKCS11_TCTI=device:/dev/tpmrm0
+
+[Install]
+WantedBy=multi-user.target
+Alias=strongswan-swanctl.service
