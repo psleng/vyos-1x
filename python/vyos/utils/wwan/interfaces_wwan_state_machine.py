@@ -8731,7 +8731,8 @@ class ModemStateMachine:
 
             # Alternate slot became populated while the active SIM is gone —
             # attempt failover (the executor re-checks GPIO presence + gating).
-            if slot != selected and state == ModemState.FAILED.value:
+            if slot != selected and state in (ModemState.FAILED.value,
+                                              ModemState.WAITING_FOR_SIM.value):
                 if not await self.sim_controller.is_present(selected):
                     logger.info("SIM_DETECT: alternate SIM inserted while active "
                                "absent — attempting failover",
@@ -9109,9 +9110,19 @@ class ModemStateMachine:
                 if not self.config:
                     return False
                 config_sim_slot = self.config.get('primary_sim_slot', 1)
-                if await self.sim_controller.is_present(config_sim_slot):
+                selected_slot = (await self.sim_controller.current_selected_slot()
+                                 or self.current_active_sim or config_sim_slot)
+                present = await self.sim_controller.present_slots()
+                if config_sim_slot == selected_slot and config_sim_slot in present:
                     self._cancel_failed_retry()
                     return await self._resume_after_sim_available()
+                # The mux selects an empty slot and another one has a SIM (a
+                # SIM_DETECT edge missed, or blocked by the failover cooldown):
+                # switch to it, as in managed mode below.
+                if selected_slot not in present:
+                    self._start_waiting_for_sim_failover(
+                        selected_slot, config_sim_slot,
+                        sorted(n for n in present if n != selected_slot))
                 return False
 
             if not self.proxy or not self.config:
@@ -9191,39 +9202,11 @@ class ModemStateMachine:
 
             # The selected slot is still empty.  MM lists a SIM hot-inserted
             # into another slot in SimSlots without any state change or
-            # signal, so this poll is the only thing that will see it: hand
-            # it to the regular failover executor (which re-probes the slots
-            # and honors sim-failover enablement and cooldown).  Run it as its
-            # own task: this check runs under the periodic check's 15 s
-            # timeout, which would cancel the switch and the connect that
-            # follows.  Polling continues as the retry (e.g. after a cooldown);
-            # later polls skip while the failover runs, and leaving
-            # WAITING_FOR_SIM ends them.
+            # signal, so this poll is the only thing that will see it.
             alternate = [n for n, path in enumerate(sim_slots, 1)
                          if n != selected_slot and path and path != '/']
-            if alternate and self._is_sim_failover_enabled():
-                blocked_for = self._failover_block_remaining()
-                if blocked_for > 0:
-                    # Say so once, not on every 10 s poll; the poll after the
-                    # cooldown starts the failover.
-                    if self._waiting_sim_cooldown_noted != alternate:
-                        self._waiting_sim_cooldown_noted = alternate
-                        logger.info("SIM present in another slot while the selected "
-                                   "slot is empty - failing over when the SIM "
-                                   "failover cooldown ends in %.0fs", blocked_for,
-                                   extra={'interface_number': self.interface_number,
-                                          'selected_slot': selected_slot,
-                                          'populated_slots': alternate})
-                    return False
-                self._waiting_sim_cooldown_noted = None
-                logger.info("SIM present in another slot while the selected slot "
-                           "is empty - attempting SIM failover",
-                           extra={'interface_number': self.interface_number,
-                                  'selected_slot': selected_slot,
-                                  'configured_slot': config_sim_slot,
-                                  'populated_slots': alternate})
-                self._safe_create_task(self._handle_sim_missing_failover(),
-                                       name='waiting_for_sim_failover')
+            self._start_waiting_for_sim_failover(selected_slot, config_sim_slot,
+                                                 alternate)
 
             return False
 
@@ -9231,6 +9214,41 @@ class ModemStateMachine:
             logger.error(f"Error checking SIM insertion: {e}",
                         extra={'interface_number': self.interface_number})
             return False
+
+    def _start_waiting_for_sim_failover(self, selected_slot, config_sim_slot,
+                                        alternate):
+        """WAITING_FOR_SIM with the selected slot empty: start a failover to
+        a SIM present in another slot (*alternate*, possibly the configured
+        one after an earlier failover).
+
+        Started as its own task: callers run under the periodic check's 15 s
+        timeout, which would cancel the switch and the connect that follows.
+        While the failover cooldown blocks it, say so once instead of on
+        every poll; the first poll after the cooldown starts it.  Later polls
+        skip while it runs, and leaving WAITING_FOR_SIM ends them.
+        """
+        if not alternate or not self._is_sim_failover_enabled():
+            return
+        blocked_for = self._failover_block_remaining()
+        if blocked_for > 0:
+            if self._waiting_sim_cooldown_noted != alternate:
+                self._waiting_sim_cooldown_noted = alternate
+                logger.info("SIM present in another slot while the selected "
+                           "slot is empty - failing over when the SIM "
+                           "failover cooldown ends in %.0fs", blocked_for,
+                           extra={'interface_number': self.interface_number,
+                                  'selected_slot': selected_slot,
+                                  'populated_slots': alternate})
+            return
+        self._waiting_sim_cooldown_noted = None
+        logger.info("SIM present in another slot while the selected slot "
+                   "is empty - attempting SIM failover",
+                   extra={'interface_number': self.interface_number,
+                          'selected_slot': selected_slot,
+                          'configured_slot': config_sim_slot,
+                          'populated_slots': alternate})
+        self._safe_create_task(self._handle_sim_missing_failover(),
+                               name='waiting_for_sim_failover')
 
     async def _resume_after_sim_available(self):
         """Resume the normal configuration flow once a SIM becomes available.

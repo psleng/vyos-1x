@@ -759,3 +759,61 @@ class TestModemManagerAlternateSlotWhileWaiting(IsolatedAsyncioTestCase):
         fsm.last_failover_time = 0
         await fsm._check_sim_insertion()
         fsm._safe_create_task.assert_called_once()
+
+
+class TestGpioMuxAlternateSlotWhileWaiting(IsolatedAsyncioTestCase):
+    """GPIO-mux: WAITING_FOR_SIM (both slots were empty) and a SIM is then
+    inserted into the slot the mux does not select."""
+
+    def _fsm(self, present, selected=1, state=ModemState.WAITING_FOR_SIM.value):
+        fsm = ModemStateMachine.__new__(ModemStateMachine)
+        fsm.interface_number = 0
+        fsm._sim_switch_in_progress = False
+        fsm._sim_failover_in_progress = False
+        fsm.config = {'primary_sim_slot': 1, 'sim_failover': 'enabled'}
+        fsm.current_active_sim = selected
+        fsm.primary_sim_slot = 1
+        fsm.is_on_failover_sim = False
+        fsm.machine = SimpleNamespace(current_state=state)
+        fsm.sim_controller = SimpleNamespace(
+            is_gpio_mux=True,
+            is_present=AsyncMock(side_effect=lambda slot: slot in present),
+            present_slots=AsyncMock(return_value=set(present)),
+            current_selected_slot=AsyncMock(return_value=selected))
+        fsm._emit_sim_inserted = AsyncMock()
+        fsm._handle_sim_missing_failover = AsyncMock(return_value=True)
+        fsm._resume_after_sim_available = AsyncMock(return_value=True)
+        fsm._cancel_failed_retry = Mock()
+        fsm._safe_create_task = Mock(side_effect=lambda coro, **_kw: coro.close())
+        fsm.last_failover_time = 0
+        fsm.failover_count = 0
+        fsm.max_failovers_before_backoff = 3
+        fsm.failover_cooldown_seconds = 600
+        fsm.failover_backoff_seconds = 3600
+        fsm._waiting_sim_cooldown_noted = None
+        return fsm
+
+    async def test_detect_edge_on_other_slot_fails_over(self):
+        fsm = self._fsm(present={2})
+        await fsm._handle_sim_detect_insertion(2)
+        fsm._handle_sim_missing_failover.assert_awaited_once()
+
+    async def test_poll_backstop_fails_over(self):
+        # missed edge, or the edge's failover was blocked by the cooldown
+        fsm = self._fsm(present={2})
+        self.assertFalse(await fsm._check_sim_insertion())
+        fsm._safe_create_task.assert_called_once()
+        fsm._resume_after_sim_available.assert_not_awaited()
+
+    async def test_sim_back_in_configured_slot_after_failover_switches(self):
+        # on slot 2 after a failover, its SIM pulled, a SIM in slot 1
+        fsm = self._fsm(present={1}, selected=2)
+        self.assertFalse(await fsm._check_sim_insertion())
+        fsm._safe_create_task.assert_called_once()
+        fsm._resume_after_sim_available.assert_not_awaited()
+
+    async def test_sim_in_selected_configured_slot_resumes(self):
+        fsm = self._fsm(present={1})
+        self.assertTrue(await fsm._check_sim_insertion())
+        fsm._resume_after_sim_available.assert_awaited_once()
+        fsm._safe_create_task.assert_not_called()
