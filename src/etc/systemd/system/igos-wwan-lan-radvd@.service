@@ -1,0 +1,23 @@
+[Unit]
+Description=iGOS WWAN bridged-LAN router advertisements (%i)
+# Started by src/conf_mode/interfaces_wwan.py when `interfaces wwan %i
+# ipv6-bridging` is configured, and driven by the wwan manager (FSM), which
+# rewrites the conf to add or withdraw the carrier prefix.  It runs outside
+# the manager's cgroup on purpose: the LAN ULA prefixes keep being advertised
+# while the manager is stopped or has crashed, and the manager's
+# ExecStopPost withdraws the carrier prefix and default route.
+#
+# No [Install] section and no After=vyos-router.service: the conf_mode script
+# that starts this unit runs inside vyos-router.
+ConditionPathExists=/run/wwan/bridging-radvd-%i.conf
+
+[Service]
+Type=forking
+ExecStartPre=/usr/sbin/radvd --logmethod stderr_clean --configtest --config /run/wwan/bridging-radvd-%i.conf
+ExecStart=/usr/sbin/radvd --logmethod stderr_clean --config /run/wwan/bridging-radvd-%i.conf --pidfile /run/wwan/bridging-radvd-%i.pid
+ExecReload=/usr/sbin/radvd --logmethod stderr_clean --configtest --config /run/wwan/bridging-radvd-%i.conf
+ExecReload=/bin/kill -HUP $MAINPID
+PIDFile=/run/wwan/bridging-radvd-%i.pid
+Restart=on-failure
+RestartSec=5
+SyslogIdentifier=igos-wwan-lan-radvd

@@ -30,13 +30,13 @@ Severity uses the same scale as the GUI findings document.
 | ID | Pillar | Hole | Severity | Status |
 |---|---|---|---|---|
 | Z1 | Identity | Units whose NVMEM "sticker" password isn't programmed fall back to the shared `igos` / `igos` login; the installer accepts `igos` with a warning; no forced change at first login | **Critical** for unprogrammed units, otherwise Low | Open (§2.1) |
-| Z2 | Networks | No firewall in the factory configuration; once interfaces are set up, the GUI (443, 80) and SSH (when enabled) answer on every interface, including WAN and cellular | **High** | Open (§2.2) |
-| Z3 | Networks | Services nobody configured listen on every interface: `rpcbind` (111 TCP/UDP), `snmptrapd` socket (162/UDP), `bfdd` (3784, 4784, 7784/UDP) | **High** | Open (§2.3) |
+| Z2 | Networks | No firewall in the factory configuration; once interfaces are set up, the GUI (443, 80) and SSH (when enabled) answer on every interface, including WAN and cellular | **High** | Open, design: [igos-default-firewall-design.md](igos-default-firewall-design.md) (§2.2) |
+| Z3 | Networks | Services nobody configured listen on every interface: `rpcbind` (111 TCP/UDP), `snmptrapd` socket (162/UDP), `bfdd` (3784, 4784, 7784/UDP) | **High** | Open, design: [igos-default-firewall-design.md](igos-default-firewall-design.md) (§2.3) |
 | Z4 | Identity | SSH allows passwords with no second factor by default; no brute-force protection by default | Medium | Open (§2.4) |
 | Z5 | Identity | MFA is available (PAM OTP, used by SSH and the GUI) but never required, not even for administrators | Medium | Open (§2.4) |
 | Z6 | Identity | Factory operator groups `default` and `super-operator` both allow `*`: every operator can run every operational command | Medium | Open (§2.5) |
 | Z7 | Devices | Unit identity to PerleCLOUD is a bearer token (TPM-sealed), not a device certificate; registration PIN file is world-readable; strength of TPM sealing on unfused (HS-FS) parts unconfirmed | Medium | Open (§2.6) |
-| Z8 | Devices | Time is unauthenticated (NTP pool, no NTS), yet certificates, temporary-account expiry, OTP and logs depend on it | Medium | Open (§2.7) |
+| Z8 | Devices | Time is unauthenticated (NTP pool, no NTS), yet certificates, temporary-account expiry, OTP and logs depend on it | Medium | In progress: NTS servers in the IOLAN SDX1/2/4 factory configs (2026-12-18); other models and existing units open (§2.7) |
 | Z9 | Devices | Secure boot, dm-verity and signed images depend on build flags and fused parts; no attestation of boot state to PerleCLOUD | Medium | Partial (§2.8) |
 | Z10 | Networks | The router's own LAN, VPN and Wi-Fi networks are flat by default: any device or VPN user reaches every host | Medium | Open (§2.9) |
 | Z11 | Applications | Loopback is trusted: Flask (127.0.0.1:5000, plain HTTP), Redis (no password) and FRR vty ports are reachable by any local process | Low | Open (§2.10) |
@@ -159,6 +159,17 @@ whether it answers there.
   servers by default (for example `time.cloudflare.com`, `nts.netnod.se`),
   keeping the clock floor and fallback sources from
   [igos-clock-design.md](igos-clock-design.md).
+- **Done for IOLAN SDX1/2/4 (2026-12-18):** the factory config uses
+  `time.cloudflare.com`, `nts.netnod.se` and `ptbtime1.ptb.de` (all with
+  `nts`; three independent operators so chrony can outvote one bad source;
+  NTS-KE on tcp 4460 checked from the workstation). The pool is dropped:
+  `pool.ntp.org` has no NTS, and an unauthenticated source next to NTS ones
+  would let an on-path attacker still move the clock. Cost: a network that
+  blocks tcp 4460 or udp 123 gets no NTP, and the unit falls back to the
+  HTTPS time source of the clock design. NTS checks certificate dates, so a
+  unit whose clock is wrong (flat supercap) needs that HTTPS time first;
+  chrony's `nocerttimecheck` is not exposed in `service ntp` yet. Not tested
+  on a unit; other models and existing units still ship the pool.
 
 ### 2.8 Z9: boot integrity and attestation (Devices, Medium, partial)
 
@@ -306,3 +317,4 @@ ls -l /run/api-local.sock /config/igos/igos-cloud-proxy/
 |---|---|
 | 2026-12-08 | Document started: holes Z1–Z15 from code review and 10.10.50.165. |
 | 2026-12-09 | Z1 corrected: per-device NVMEM sticker password exists; shared `igos` only when the cell isn't programmed (or x86, or chosen at install). |
+| 2026-12-17 | Z2, Z3: design started in [igos-default-firewall-design.md](igos-default-firewall-design.md) (per-model factory firewall, rules-based or zone-based, profiles edge / device server / device server + Wi-Fi; migration for existing units; mask rpcbind/snmptrapd; auto-open ports later); also seen on 10.10.200.6. |

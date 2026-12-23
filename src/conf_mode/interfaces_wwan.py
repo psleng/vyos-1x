@@ -42,6 +42,7 @@ from vyos.utils.network import interface_exists
 from vyos.utils.process import call
 from vyos.utils.update_status import cellular_firmware_check_wanted
 from vyos.utils.update_status import sync_cellular_firmware_check
+from vyos.utils.wwan import interfaces_wwan_bridging_radvd as bridging_lan_ra
 from vyos import ConfigError
 from vyos import airbag
 airbag.enable()
@@ -1317,6 +1318,9 @@ def apply(wwan):
             w = WWANIf(ifname)
             w.remove()
 
+        # ipv6-bridging LAN advertisements run outside the manager
+        bridging_lan_ra.remove(ifname)
+
         # If that was the last wwan interface, bring cellular fully down:
         # stop the WWAN manager service, which runs its own graceful
         # teardown and then stops ModemManager.  This is what guarantees the
@@ -1355,6 +1359,8 @@ def apply(wwan):
             w = WWANIf(ifname)
             w.remove()
 
+        bridging_lan_ra.remove(ifname)
+
         # If no enabled wwan interface remains, bring cellular fully down:
         # stop the WWAN manager (which stops ModemManager) so nothing runs,
         # exactly as deleting the last interface does.
@@ -1364,6 +1370,20 @@ def apply(wwan):
         return None
 
     config = build_fsm_config(wwan)
+
+    # ipv6-bridging: advertise the LAN's ULA prefixes from commit on, with or
+    # without a bearer and independent of the manager; the FSM adds and
+    # withdraws the carrier prefix.
+    brg = config['ipv6_bridging']
+    if brg['enabled']:
+        bridging_lan_ra.configure(
+            ifname, brg['interface'],
+            min_interval=brg['ra_min_interval'],
+            max_interval=brg['ra_max_interval'],
+            preferred_lifetime=brg['ra_preferred_lifetime'],
+            valid_lifetime=brg['ra_valid_lifetime'])
+    else:
+        bridging_lan_ra.remove(ifname)
 
     # Ensure the WWAN manager service is running -- it owns the D-Bus
     # endpoint we are about to call and is responsible for starting

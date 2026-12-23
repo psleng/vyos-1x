@@ -44,6 +44,7 @@ from starlette.formparsers import MultiPartParser
 from starlette.formparsers import MultiPartException
 from multipart.multipart import parse_options_header
 
+from vyos.component_version import add_system_version_string
 from vyos.config import Config
 from vyos.config import merge_defaults
 from vyos.configtree import ConfigTree
@@ -693,6 +694,15 @@ def retrieve_op(data: RetrieveModel):
             if data.configFormat:
                 config_format = data.configFormat
 
+            # A backup that can be restored after a software update: the whole
+            # config with the version footer, exactly as `save` writes
+            # config.boot, so `/config-file` load runs only the migrations the
+            # target release needs.
+            if data.withVersion and (config_format != 'raw' or data.path
+                                     or data.withDefaults):
+                return error(400, 'withVersion requires configFormat "raw", '
+                                  'an empty path and no withDefaults')
+
             res = session.show_config(path=data.path, effective=True)
 
             config_tree = ConfigTree(res)
@@ -708,6 +718,8 @@ def retrieve_op(data: RetrieveModel):
             elif config_format == 'raw':
                 if data.withDefaults:
                     res = config_tree.to_string()
+                elif data.withVersion:
+                    res = add_system_version_string(config_tree.to_string())
             else:
                 return error(400, f"'{config_format}' is not a valid config format")
         else:

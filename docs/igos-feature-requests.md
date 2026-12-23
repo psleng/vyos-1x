@@ -24,6 +24,8 @@ leave a pointer here.
 | F8 | Size `/tmp` and `/var/tmp` by RAM, keep large temporary data off RAM, and protect the cellular stack under memory pressure | System / reliability | vyos-build, vyos-1x | Proposed |
 | F9 | Clean up the Splunk output (`service monitoring telegraf splunk`): token handling, TLS CA, error text, smoketest | Monitoring | vyos-1x | Proposed — low priority until a Splunk customer needs it |
 | F10 | GUI scheduler survives clock steps: a forward step must not freeze Flask, a backward step must not stall its jobs | GUI / reliability | flask-react-dev | Implemented in flask-jf (`fddefedd`); to be tested on a unit |
+| F11 | Local password lifecycle: complexity policy on by default, forced change of the factory password, expiry, history, lockout | Identity / security | vyos-1x, flask-react-dev, perle-graphql, vyos-build | Proposed |
+| F12 | Usable two-factor (TOTP) for local users: self-enrollment in the GUI, verified before it is enforced, recovery codes, a recognisable app entry, MFA required for administrators | Identity / GUI | vyos-1x, flask-react-dev | Proposed |
 
 ---
 
@@ -732,6 +734,210 @@ memory of the GUI (flask-react-web). Found 2026-12-15 on 10.10.50.165.
 
 ---
 
+## 12. F11 — Local password lifecycle (reset and rotation policy)
+
+**Request.** A password policy for local users that onboarding sets up and
+the router enforces: not only complexity at the time a password is set, but
+a forced change of the factory password, optional expiry, reuse limits and
+lockout after repeated failures. Asked 2026-12-18 while reviewing the
+factory defaults for the IOLAN SDX models. Related: Z1 and Z4 in
+[igos-zero-trust-design.md](igos-zero-trust-design.md).
+
+### 12.1 What exists today
+
+- **Onboarding** (`flask/app/core/api/http/srv/onboarding.py`, router side
+  the `SetIgosOnboarding` mutation in perle-graphql) sets the first password
+  and the time zone. With "enhanced security" ticked it writes
+  `system login enhanced-policy password` with `minimum-length`,
+  `minimum-uppercase`, `minimum-digit` and `minimum-special` (vyos-1x
+  defaults 9, 1, 1, 1); unticked, it removes the node.
+- **Enforcement** is in `system_login.py` (`verify()`,
+  `password_policy_check()`): a plaintext password set on commit is checked
+  against that policy (and cracklib). The policy applies only when the node
+  exists, and no model's `default-config` has it.
+- **Who may reset passwords:** the `password-reset` flag on an
+  `operator-group` (operator+ in the GUI) lets members set operator users'
+  passwords. It is a permission, not a policy. The SDX factory configs have
+  it on `super-operator` since 2026-12-18; the other models do not.
+- **Factory password:** while `encrypted-password` is `!`, `system_login.py`
+  applies the NVMEM sticker password, or `igos` when the cell is blank,
+  without writing it to the config (Z1).
+
+### 12.2 Gap
+
+- **No expiry or maximum age.** Local passwords never expire (`chage -l igos`
+  on 10.10.50.165). There is no `chage` handling in vyos-1x and nothing in
+  `system_login.xml.in` for it.
+- **No forced change of the factory password.** The sticker or `igos`
+  password is applied as a normal, non-expired password; the comment at
+  `system_login.py:788` says forced change on first login is "a separate
+  enforcement stage", which does not exist. Onboarding changes it through
+  the GUI, but the router does not require that, so SSH or the serial
+  console with the factory password keeps working until someone changes it.
+- **No history (reuse limit) and no lockout** after failed logins for local
+  users (`sshguard` covers SSH only, `igos-default-firewall-design.md`
+  §4.10; no `pam_faillock` or `pwhistory` configuration found).
+- **Complexity is opt-in.** A unit that skips the "enhanced security" box,
+  or is reset to factory defaults, has no complexity rules beyond cracklib.
+
+### 12.3 Proposed approach
+
+1. **Default policy.** Ship `system login enhanced-policy password` with the
+   defaults in every model's `default-config` (SDX first), so a factory
+   reset keeps the rules, and let onboarding only tighten them.
+2. **Forced change of the factory password.** A per-user flag (for example
+   `system login user <name> authentication must-change`, or `chage -d 0`
+   applied by the factory branch of `system_login.py`) cleared when the user
+   sets a new password. The GUI login and onboarding must handle the
+   "password expired" state; SSH and the console get PAM's own prompt.
+3. **Optional expiry and history.** `system login enhanced-policy password`
+   gains `max-age` (days, off by default) with `warn-days`, and `history`
+   (number of previous passwords refused), implemented with `chage` and
+   `pam_pwhistory`. Service accounts and the temporary accounts (which have
+   `valid-until`) are exempt.
+4. **Lockout.** `pam_faillock` with a count and unlock time, off by default,
+   with a documented way for an administrator to unlock (and not applied to
+   the console or the factory-reset path, so a lockout cannot brick a unit).
+5. **GUI.** The onboarding and "Users" pages show and edit the same values
+   (they already read `enhanced-policy` through `command_password_policy.py`).
+6. Migration: existing units are not changed (as with the login timeout,
+   VyOS cannot tell "never set" from "off").
+
+### 12.4 Tests
+
+- vyos-1x unit tests (`src/tests`) for the new `verify()` and apply paths;
+  smoketest additions in `smoketest/scripts/cli/test_system_login.py`.
+- On a unit: factory login forces a change on the console, SSH and GUI;
+  expiry and warning appear on the configured dates; reuse and lockout are
+  refused and logged; an administrator can unlock; factory reset keeps the
+  policy.
+
+### 12.5 Open questions
+
+- Is the first-password change mandatory for every model, or only where the
+  NVMEM sticker password is not programmed (Z1)?
+- Is expiry wanted at all? NIST SP 800-63B recommends against periodic
+  rotation without evidence of compromise, though some customer standards
+  (for example PCI DSS, IEC 62443 profiles) still ask for it.
+- Lockout versus denial of service on a unit managed over one Ethernet
+  port: per-source-address lockout, or per-user?
+- Does the `SetIgosOnboarding` mutation (perle-graphql) need new fields, and
+  who owns the change?
+
+---
+
+## 13. F12 — Usable two-factor authentication for local users
+
+**Request.** Local users can already use a TOTP authenticator app (Google
+Authenticator, Microsoft Authenticator, Duo Mobile, Authy, a YubiKey in TOTP
+mode). Make it practical to roll out: a user enrols their own app, the
+enrolment is checked before it locks anyone in, lost phones are recoverable,
+and administrators can be required to use it. Asked 2026-12-18. Related: F11
+(password lifecycle) and Z5 in
+[igos-zero-trust-design.md](igos-zero-trust-design.md).
+
+### 13.1 What exists today
+
+- `system login user <name> authentication otp key <base32>` (with
+  `rate-limit`, `rate-time`, `window-size`) configures a TOTP factor through
+  `libpam-google-authenticator` (`data/templates/login/pam_otp_ga.conf.j2`;
+  `DISALLOW_REUSE` and `TOTP_AUTH` are always set).
+- An administrator creates the key with
+  `generate system login username <name> otp-key hotp-time`
+  (`src/op_mode/generate_system_login_user.py`): a random 160-bit key, an
+  `otpauth://totp/<user>@<host>?secret=…&digits=…&period=…` URL, a terminal
+  QR code (`qrencode -t ansiutf8`), and the `set` commands to apply it.
+  `src/op_mode/otp.py` can show the key, QR code or URL of an existing user.
+- The GUI login handles the OTP prompt for PAM users (`login_mfa_paramiko`,
+  `otp_store` in flask-react-dev `app/auth/`; `LoginPage.tsx`). SSH and the
+  console prompt through PAM.
+- Verified by reading code and the Duo Mobile documentation, not on a unit.
+
+### 13.2 Gap
+
+- **No self-enrolment.** Only an administrator can generate and apply a key,
+  and the secret passes through that administrator. I found no enrolment
+  page in the GUI (only the login prompt).
+- **The QR code is terminal text.** `ansiutf8` output is unusable in a
+  browser; a GUI needs an image (SVG or PNG) or a client-side QR render of
+  the `otpauth://` URL.
+- **Nothing checks the enrolment.** The key is applied as soon as it is
+  committed. A user who scanned the wrong code, or whose phone clock is off,
+  finds out at the next login, locked out of SSH and the GUI.
+- **No recovery codes.** `pam_otp_ga.conf.j2` writes no emergency scratch
+  codes. A lost or wiped phone means an administrator must delete the key
+  (and, for the only administrator, use the console or factory reset).
+- **Entries look the same in the app.** The URL has no `issuer=` and the
+  label is `<user>@<hostname>`; most units are called `igos`, so a user with
+  several units sees identical rows. The URL also carries no `algorithm`
+  (SHA-1 is the default for every common app, so this is only explicit).
+- **TOTP needs a correct clock.** The RTC lasts about a day on its supercap
+  (`igos-clock-design.md`), so a unit that was off for a while may reject
+  every code until NTP, HTTPS or cellular time sets the clock. The login
+  page does not say why.
+- **Not required for anyone**, not even administrators (Z5), and the secret
+  sits in `config.boot` in plaintext unless config encryption is on (Z14).
+- No way to see which users have a factor (a column in the users list), or
+  to reset one without reading the secret.
+
+### 13.3 Proposed approach
+
+1. **Self-enrolment in the GUI** (Profile or Users page): after the password
+   is confirmed, the router generates the key (a new local-socket API
+   operation, so the secret does not pass through an administrator), the GUI
+   shows a QR image, the base32 key and the `otpauth://` URL.
+2. **Verify before activating.** The key stays "pending" until the user
+   enters one valid code; only then is it committed to `authentication otp
+   key`. A pending key expires after a few minutes. Applies to
+   administrator-initiated enrolment as well.
+3. **Recovery codes.** Generate eight single-use scratch codes at
+   enrolment (`pam_google_authenticator` supports them), shown once, stored
+   hashed if the module allows it, with "regenerate" and a count remaining.
+4. **Better URL.** Add `issuer=` (for example `igOS <hostname>` or the serial
+   number, so units differ), keep `algorithm=SHA1`, `digits=6`, `period=30`
+   for compatibility with Google, Microsoft and Duo Mobile.
+5. **Clock warning.** When the clock is untrusted (`vyos-clock.py status`),
+   the login page says "time not synchronised: codes may be rejected"; the
+   console and a documented break-glass path stay available.
+6. **Administrator reset.** An administrator (or operator+, with the
+   `password-reset` flag) can remove a user's factor and require
+   re-enrolment at next login, without seeing the old secret; logged in the
+   commit log.
+7. **Require MFA** (Z5): a policy setting (for example `system login
+   enhanced-policy mfa required-for administrators`, off by default) that
+   refuses an administrator login without a factor and sends them to
+   enrolment, with an exemption for the serial console so a unit cannot be
+   locked out.
+8. **Show status.** `show system login` and the Users page list who has a
+   factor and when it was enrolled.
+9. **Later, for push approval (Duo, Microsoft, Okta):** RADIUS or RadSec in
+   front of the provider's proxy, or SAML for the GUI. These replace local
+   accounts and need an on-unit test first; out of scope here.
+
+### 13.4 Tests
+
+- vyos-1x: unit tests for generate, verify, activate and expire; recovery
+  code use and regeneration; smoketest for `authentication otp` commits.
+- flask-react-dev: enrolment, wrong-code and expired-pending paths.
+- On a unit, with Google Authenticator, Microsoft Authenticator and Duo Mobile:
+  scan, log in on SSH, console and GUI; reuse of a code is refused; a recovery
+  code works once; clock stepped by a few minutes (window) and by hours
+  (rejected, banner shown); an administrator reset; the unit stays reachable
+  from the console with MFA required.
+
+### 13.5 Open questions
+
+- Where is the pending secret kept before verification (memory in the GUI
+  process, a root-only file, a temporary node in the config session)?
+- Can recovery codes be stored hashed with `pam_google_authenticator`, or
+  must they stay plaintext in `~/.google_authenticator`-style files?
+- Should enrolment be offered during onboarding (first administrator) so a
+  new unit starts with MFA?
+- Which clock-error window is acceptable (`window-size` default 3 allows one
+  30 s step either side)?
+
+---
+
 ## Revision notes
 
 - 2026-11-18: Document created; F1 (OpenVPN certificate-to-user binding)
@@ -753,3 +959,9 @@ memory of the GUI (flask-react-web). Found 2026-12-15 on 10.10.50.165.
 - 2026-12-15: F10 (GUI scheduler survives clock steps) added, after a forward clock
   step froze Flask on 10.10.50.165. Implemented the same day in flask-jf
   (`fddefedd`); on-unit test pending.
+- 2026-12-18: F11 (local password lifecycle: default complexity policy,
+  forced change of the factory password, expiry, history, lockout) added,
+  from the review of the IOLAN SDX factory defaults.
+- 2026-12-18: F12 (usable TOTP two-factor for local users: GUI self-enrolment,
+  verify before activating, recovery codes, issuer in the app entry, clock
+  warning, administrator reset, MFA required for administrators) added.
