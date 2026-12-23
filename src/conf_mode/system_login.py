@@ -58,6 +58,7 @@ from vyos.system.hardware import get_nvmem_password
 from vyos import ConfigError
 from vyos import fips
 from vyos import radsec
+from vyos import userlevel
 from vyos import airbag
 
 airbag.enable()
@@ -150,6 +151,64 @@ def password_policy_check(
         )
 
     return '\n'.join(errors) if errors else None
+
+
+# Factory operator groups: what a TACACS+/RADIUS user below the administrator
+# level gets when nothing is configured (the groups must still exist)
+DEFAULT_OPERATOR_GROUP = 'default'
+DEFAULT_OPERATOR_PLUS_GROUP = 'super-operator'
+TACACS_OPERATOR_PLUS_LEVEL = 14
+TACACS_ADMINISTRATOR_LEVEL = 15
+
+
+def remote_operator_users(login):
+    """Operator groups of the shared accounts that remote operators map to.
+
+    RADIUS users below privilege 15 log in as radius_user, TACACS+ users as
+    tacacsN for their privilege level N. They have no entry of their own, so
+    the operational command runner (vyos-op-run) and the level resolver
+    (vyos.userlevel) find their groups by these account names. Level 15 (and
+    radius_priv_user) are administrators and never mapped.
+
+    With "system login tacacs" or "radius" and nothing configured, level 14 is
+    operator+ (group super-operator) and every other level, 0 included, is an
+    operator (group default). A level or RADIUS group that is configured
+    replaces the default for that account only. A default whose group no
+    longer exists is skipped: that account gets no permissions.
+    """
+    defined = login.get('operator_group') or {}
+
+    def default(name):
+        return [name] if name in defined else []
+
+    users = {}
+    if 'radius' in login:
+        groups = (dict_search('radius.operator.group', login)
+                  or default(DEFAULT_OPERATOR_GROUP))
+        if groups:
+            users['radius_user'] = groups
+    if 'tacacs' in login:
+        configured = dict_search('tacacs.operator.privilege_level', login) or {}
+        for level in range(TACACS_ADMINISTRATOR_LEVEL):
+            groups = (configured.get(str(level)) or {}).get('group')
+            if not groups:
+                groups = default(DEFAULT_OPERATOR_PLUS_GROUP
+                                 if level == TACACS_OPERATOR_PLUS_LEVEL
+                                 else DEFAULT_OPERATOR_GROUP)
+            if groups:
+                users[f'tacacs{level}'] = groups
+    return users
+
+
+def remote_operator_uids(login, passwd_file=userlevel.PASSWD_FILE):
+    """The same groups by uid. A remote session reports the login name for the
+    shared account's uid, so vyos-op-run finds the groups by that uid."""
+    uids = {}
+    for account, groups in remote_operator_users(login).items():
+        uid = userlevel.local_uid(account, passwd_file)
+        if uid is not None:
+            uids[str(uid)] = groups
+    return uids
 
 
 def get_shadow_password(username):
@@ -526,6 +585,22 @@ def verify(login):
                         f'User {user} is configured as an operator but is not assigned to any operator groups'
                     )
 
+    # Operator groups of RADIUS and TACACS+ users below the administrator level
+    radius_operator = dict_search('radius.operator', login)
+    if radius_operator is not None and 'group' not in radius_operator:
+        raise ConfigError('RADIUS operator is configured without an operator group')
+    for level, level_config in (
+        dict_search('tacacs.operator.privilege_level', login) or {}
+    ).items():
+        if 'group' not in level_config:
+            raise ConfigError(
+                f'TACACS+ privilege level {level} is configured without an operator group'
+            )
+    for op_groups in remote_operator_users(login).values():
+        for og in op_groups:
+            if dict_search(f'operator_group.{og}', login) is None:
+                raise ConfigError(f'Operator group {og} does not exist')
+
     for group, group_config in (login.get('operator_group') or {}).items():
         if 'password_reset' not in group_config:
             continue
@@ -585,14 +660,20 @@ def verify(login):
         if 'server' in login['radius']:
             raise ConfigError(
                 'RADIUS "server" and "radsec-server" cannot be used together')
-        for option in ('source_address', 'vrf'):
-            if option in login['radius']:
-                raise ConfigError(
-                    f'RADIUS {option.replace("_", "-")} does not apply to '
-                    '"radsec-server"; use "system radsec source-address"')
+        if 'vrf' in login['radius']:
+            raise ConfigError(
+                'RADIUS vrf is not supported with "radsec-server" yet')
+        for address in login['radius'].get('source_address', []):
+            if not is_addr_assigned(address):
+                Warning(f'Specified RADIUS source-address "{address}" is not assigned!')
         radsec.verify_consumer('system login radius', radsec_servers,
                                login.get('radsec'), login.get('pki'),
-                               fips_mode='fips' in login)
+                               fips_mode='fips' in login,
+                               own_source_addresses=login['radius'].get('source_address'))
+    elif 'timeout' in login.get('radius', {}):
+        raise ConfigError(
+            'RADIUS timeout only applies to "radsec-server"; '
+            'use the timeout of each RADIUS "server"')
 
     # At lease one RADIUS server must not be disabled
     if 'radius' in login and not radsec_servers:
@@ -784,10 +865,11 @@ def generate(login):
     ### RADIUS based user authentication
     login['radsec_changed'] = False
     if dict_search('radius.radsec_server', login):
-        login['radsec_client'] = radsec.client_settings('login', login['radsec'])
+        login['radsec_client'] = radsec.client_settings(
+            'login', login['radsec'], login['radius'].get('timeout'))
         login['radsec_changed'] = radsec.write_instance(
             'login', login['radius']['radsec_server'], login['radsec'],
-            login.get('pki', {}))
+            login.get('pki', {}), login['radius'].get('source_address'))
 
     if 'radius' in login:
         render(
@@ -870,6 +952,9 @@ def generate(login):
             op_groups = dict_search('operator.group', user_config)
             if op_groups:
                 operator_config['users'][user] = op_groups
+
+    operator_config['users'].update(remote_operator_users(login))
+    operator_config['uids'] = remote_operator_uids(login)
 
     if 'operator_group' in login:
         operator_config['groups'] = login['operator_group']

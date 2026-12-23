@@ -1,8 +1,10 @@
 # igOS SMS Command Gateway — Design Sketch
 
-Status: **Design complete — decisions locked, ready for implementation handoff
-(2026-11-11).** See §8 (locked decisions) and §11 (implementation checklist).
-No code written yet.
+Status: **Implemented (2026-11-18, branch `wwan-sms-commands`; reworked to
+`allow-recipient` on `sms-email-alerts-and-sms-commands`, 2026-12-07); not yet
+merged into `vyos-1x-jf`. Code reviewed 2026-12-14, open items in §12.** Design
+decisions were locked 2026-11-11, see §8; the original handoff checklist is §11.
+The sections below keep the original design; §12 records where the code differs.
 
 Scope: let an authorized operator send a **CLI operational command in an SMS**
 (e.g. `show interfaces wwan wwan0`) to the device's cellular number and receive
@@ -612,8 +614,8 @@ Anything not listed is out of scope for v1 (see §11.7).
 - SMS listener (re)arming on CONNECTED — **done** (FSM).
 - Generic op-mode dispatch via `vyatta-op-cmd-wrapper` / `ConfigSession` —
   **done** (library); every op verb is reachable by data.
-- Gateway module, FSM hook, CLI subtree + `build_fsm_config()` wiring,
-  on-target validation — **not started** (this document).
+- Gateway module, FSM hook, CLI subtree + `build_fsm_config()` wiring —
+  **done** (§12.1). On-target validation — **not recorded**; see §12.3.
 
 ---
 
@@ -770,3 +772,91 @@ Behavioral invariants to assert in review:
 `show`-subtree restriction; per-segment delivery acks/retries; per-verb output
 caps; global `service sms-command` placement; configurable confirm TTL;
 multi-SIM allowlist differences beyond the per-SIM store already in the FSM.
+
+---
+
+## 12. Implementation status and review (2026-12-14)
+
+Reviewed by reading the code on `origin/wwan-sms-commands` (`0d74a23a3`) and
+running its unit tests. Not exercised on a unit.
+
+### 12.1 What was built
+
+| Item | Where |
+|---|---|
+| Gateway, authentication, confirmation, bounded execution, replies, FSM hooks | `python/vyos/utils/wwan/sms_command.py` (attached by class swap only when `sms-command` is configured; no footprint otherwise, §1a) |
+| Verb catalog | `data/wwan/sms-command-verbs.json` (`show` read-only; `renew`, `reset`, `generate`, `reboot`, `poweroff` privileged); installed to `/usr/share/vyos/wwan` by the `debian/rules` copy of `data/*` |
+| CLI subtree | `interface-definitions/include/interface/wwan-sms-command.xml.i`, included from `interfaces_wwan.xml.in` |
+| Conf-mode | `src/conf_mode/interfaces_wwan.py`: `verify`, hashing in `generate`, `build_fsm_config()` |
+| Shared password helpers | `python/vyos/utils/auth.py`: `password_policy_check` moved from `system_login.py`; `hash_password`, `verify_password`, `validate_password_hash` added |
+| Verb completion | `src/completion/list_sms_command_verbs.py` |
+| Logs | `show log sms-command`, `monitor log sms-command` |
+| Tests | `src/tests/test_sms_command.py` (unit); `smoketest/scripts/cli/test_interfaces_wwan_sms_command.py` (opt-in, needs `IGOS_SMS_TEST_INTERFACE`) |
+| User guide | `docs/igos-sms-commands.md` (on the branch) |
+
+### 12.2 Differences from this design
+
+| Design (§4, §11) | Implemented |
+|---|---|
+| `token plaintext-password` / `token encrypted-password` | `password` / `password-hash` (SHA-256 or SHA-512 crypt; `<secret/>` leaves) |
+| `system login enhanced-password-policy` | `system login enhanced-policy password`, read with defaults |
+| `include/interfaces/sms-command.xml.i` | `include/interface/wwan-sms-command.xml.i` |
+| `allow-from` (E.164) | Branch `sms-email-alerts-and-sms-commands` replaces it with `allow-recipient` (and `privileged allow-recipient`) pointing at the shared `system sms recipient` list |
+| Timestamp check optional (§5d) | Mandatory: the network timestamp must be at or after the arm time |
+| Password hashed with the login mechanism | `hash_password()` uses passlib SHA-512-crypt, which is FIPS-approved; login uses yescrypt outside FIPS mode. Only the helper's docstring claims "same defaults as system login" |
+
+If `allow-from` has been deployed anywhere, the move to `allow-recipient`
+needs a migration script. Decide which branch is the source of truth before
+merging.
+
+### 12.3 Open items found in review
+
+1. **Unit tests: 3 of 112 fail** (`test_explicit_gateway_forwarded`,
+   `test_recursive_defaults_do_not_activate_gateway`,
+   `test_sms_reads_actual_login_policy_path`): `NameError:
+   cellular_firmware_check_wanted`. The test copies selected functions out of
+   `interfaces_wwan.py`, and `get_config()` now calls a helper that arrived with
+   the wwan-firmware merge. Add it to the test namespace as a mock. Test-only.
+2. **Clock dependency.** Dispatch needs the SMS timestamp to be at or after the
+   gateway's arm time, taken from the system clock. If the clock is ahead of real
+   time (see [igos-clock-design.md](igos-clock-design.md): an estimated boot
+   floor with no NTP), every command is ignored with `command_eligible=False`.
+   Backlog messages are already blocked by the `drained` flag, so skip the
+   timestamp test when the clock is not trusted. Test on a unit.
+3. **Missing audit line.** A sender on `allow-from` but not on `privileged
+   allow-from` who sends a privileged verb is dropped with no reply and no
+   audit entry. Every other denial is audited.
+4. **`reboot` and `poweroff` may not work.** Commands run with stdin on
+   `/dev/null`, and the wrapper normally asks for confirmation. Expect plain
+   `reboot` to abort and `reboot now` to be needed. Verify on a unit; the user
+   guide's only privileged example is `reset vpn ipsec`.
+5. **`hash_password()` docstring** is wrong (see §12.2).
+6. **No on-target validation recorded.** The §11.6 acceptance criteria (1-10)
+   are not marked done anywhere. Run them on a unit, in particular replay
+   (item 7: SMS placed while powered off) and a long-running command while the
+   modem is monitored.
+
+### 12.4 Reviewed and found correct
+
+- Password required in every message, verified off the event loop; no session.
+- Confirmation nonce: single-use, 120 s, bound to sender and exact command,
+  consumed before execution.
+- Per-sender rolling rate limit counts bad passwords and `CONFIRM`.
+- Arguments limited to a safe character set; commands run in their own process
+  group, with a timeout and an output cap; privileged verbs always confirm.
+- Backlog is persisted and never executes; the gateway arms only after the
+  backlog import succeeds.
+- Incoming history and logs mask the first field; the manager's saved config in
+  `/run/wwan` is mode 0600.
+
+### 12.5 Known limits (accepted in v1)
+
+- All `show` subtrees are reachable (§11.7). `show configuration` or `show log`
+  over cleartext SMS can expose keys and peers; restricting the subtree is
+  still future work.
+- Replies are best-effort: no retries, delivery receipts or send deadline. A
+  slow send holds the per-interface reply lock.
+- Execution is at-most-once: a crash after the claim is saved can lose the
+  request. Carrier redelivery as a new message is not prevented.
+- SMS is cleartext and sender numbers can be spoofed; the password and the
+  action confirmation remain necessary.

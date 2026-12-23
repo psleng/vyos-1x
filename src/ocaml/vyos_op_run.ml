@@ -309,7 +309,17 @@ let check_command_permissions perms cmd =
      with defined command policies
    *)
   let username = Unix.getlogin () in
-  let groups = Yojson.Safe.Util.path ["users"; username] perms in
+  let user_groups name = Yojson.Safe.Util.path ["users"; name] perms in
+  let groups =
+    match user_groups username with
+    | None | Some (`List []) ->
+      (* Remote (RADIUS, TACACS+) operators log in under their own name but
+         run as a shared account (radius_user, tacacsN). A session reports
+         the login name for that account's uid, so its groups are kept by uid.
+       *)
+      Yojson.Safe.Util.path ["uids"; string_of_int (Unix.getuid ())] perms
+    | found -> found
+  in
   match groups with
   | None | Some (`List []) ->
     Printf.ksprintf internal_error "User %s is not assigned to any operator group" username

@@ -15,6 +15,7 @@
 # along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import asyncio
+import fcntl
 import time
 import os
 import re
@@ -67,6 +68,17 @@ from vyos.utils.wwan.wwan_logging import setup_logging, reconfigure_logging
 logger = setup_logging(__name__, "wwan-fsm")
 
 # Constants
+# NITZ is accurate to about a second; a smaller difference is not worth a step
+NETWORK_TIME_MIN_STEP_SECONDS = 5
+# A modem whose clock is not set, or is older than the saved clock, is made to
+# detach and register again so that the network sends the time: the carrier
+# sends it on a new attach, not on a modem that stayed registered (a Linux
+# reboot does not restart the modem). Once per start of the manager, then not
+# more than once per interval, never during a firmware update.
+NETWORK_TIME_REATTACH_INTERVAL_SECONDS = 6 * 3600
+NETWORK_TIME_REATTACH_POLLS = 20          # one poll every 3 s: 60 s in all
+NETWORK_TIME_REATTACH_POLL_SECONDS = 3
+FIRMWARE_UPDATE_LOCK = '/run/lock/igos-wwan-firmware.lock'
 MODEM_MANAGER_SERVICE = "org.freedesktop.ModemManager1"
 MODEM_MANAGER_PATH = "/org/freedesktop/ModemManager1"
 MODEM_INTERFACE = "org.freedesktop.ModemManager1.Modem"
@@ -611,6 +623,7 @@ class ModemStateMachine:
         # from cellular network time this service run, so it is done at most
         # once and never repeatedly writes the RTC on every reconfigure.
         self._network_time_applied = False
+        self._network_time_reattach_at = None
         # Bounded background loop that keeps retrying network-time acquisition
         # after registration (NITZ can arrive seconds-to-minutes late).
         self._network_time_task = None
@@ -5868,11 +5881,102 @@ class ModemStateMachine:
         except Exception:
             return False
 
+    async def _modem_is_registered(self) -> bool:
+        try:
+            props = self.proxy.get_interface("org.freedesktop.DBus.Properties")
+            state = await props.call_get(MODEM_INTERFACE, "State")
+            return state.value in (8, 10, 11)
+        except Exception:
+            return False
+
+    @staticmethod
+    def _firmware_update_running() -> bool:
+        """The firmware update command holds this lock while it flashes."""
+        try:
+            with open(FIRMWARE_UPDATE_LOCK, 'a') as lock:
+                try:
+                    fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    return True
+                fcntl.flock(lock, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        return False
+
+    async def _read_network_time(self):
+        """(datetime, epoch) of the modem's clock; None if it cannot be read."""
+        try:
+            time_iface = self.proxy.get_interface(
+                "org.freedesktop.ModemManager1.Modem.Time")
+            value = await time_iface.call_get_network_time()
+        except Exception:
+            return None
+        dt = self._parse_network_time(value)
+        if dt is None:
+            return None
+        return dt, int(dt.timestamp())
+
+    async def _reattach_for_network_time(self, stale_epoch, source):
+        """Detach the modem from the network and register it again.
+
+        Standard 3GPP commands (``AT+COPS=2`` then ``AT+COPS=0``) through
+        ``Modem.Command``: ModemManager's disable/enable and power-state calls
+        were tried and do not make the network send the time. Returns the new
+        ``(datetime, epoch)`` if the network changed the modem's clock, else
+        ``None`` (nothing done, no change, or an error).
+        """
+        now = time.monotonic()
+        last = self._network_time_reattach_at
+        if last is not None and now - last < NETWORK_TIME_REATTACH_INTERVAL_SECONDS:
+            return None
+        if self._firmware_update_running() or not await self._modem_is_registered():
+            return None
+        self._network_time_reattach_at = now
+        started = time.time()
+        logger.warning(
+            "Modem network time is not set: detaching from the network and "
+            "registering again so that the network sends it",
+            extra={'interface_number': self.interface_number, 'source': source})
+        try:
+            modem = self.proxy.get_interface(MODEM_INTERFACE)
+            await modem.call_command('AT+COPS=2', 15)
+        except Exception as error:
+            logger.warning(f"Detaching from the network failed: {error}",
+                           extra={'interface_number': self.interface_number})
+            return None
+        registered = True
+        try:
+            await asyncio.sleep(6)
+        finally:
+            try:
+                await modem.call_command('AT+COPS=0', 60)
+            except Exception as error:
+                registered = False
+                logger.warning(f"Registering on the network failed: {error}",
+                               extra={'interface_number': self.interface_number})
+        if not registered:
+            return None
+
+        for _ in range(NETWORK_TIME_REATTACH_POLLS):
+            await asyncio.sleep(NETWORK_TIME_REATTACH_POLL_SECONDS)
+            reading = await self._read_network_time()
+            if reading is None:
+                continue
+            expected = stale_epoch + (time.time() - started)
+            if abs(reading[1] - expected) > NETWORK_TIME_MIN_STEP_SECONDS:
+                return reading
+        logger.warning(
+            "The network sent no time after the modem registered again",
+            extra={'interface_number': self.interface_number})
+        return None
+
     async def _maybe_set_system_time_from_network(self, source: str = 'initial',
                                                   force: bool = False) -> bool:
-        """Set the system clock from cellular network time (NITZ) — opt-in.
+        """Set the system clock from cellular network time (NITZ).
 
-        Runs only when ``network-time`` is configured on the interface.  Reads
+        On by default; off with ``network-time disable`` on the interface.
+        A time before the image build time is ignored (a modem that never
+        received network time reports its power-on default).  Reads
         ``Modem.Time.GetNetworkTime()`` (delivered over the registration/NAS
         signaling — no data bearer required) and sets the clock, but ONLY when
         NTP has not already synchronized it, so it never fights chrony.
@@ -5927,7 +6031,54 @@ class ModemStateMachine:
                 return False
 
             epoch = int(dt.timestamp())
+
+            # A modem that never received network time reports its power-on
+            # default (1980 or 2000); one that restarted may report an old
+            # time it restored. Setting either steps the clock back until
+            # chrony corrects it. The carrier sends the time when the modem
+            # attaches, so ask for a new attach and use the time only if the
+            # network changed the modem's clock.
+            from vyos.utils import clock
+            stale = not clock.plausible(epoch) or epoch < clock.floor_time()
+            if stale:
+                fresh = await self._reattach_for_network_time(epoch, source)
+                if fresh is None:
+                    logger.warning(
+                        f"Ignoring implausible modem network time {dt.isoformat()}",
+                        extra={'interface_number': self.interface_number,
+                               'source': source})
+                    return False
+                dt, epoch = fresh
+            if not clock.plausible(epoch):
+                logger.warning(
+                    f"Ignoring implausible modem network time {dt.isoformat()}",
+                    extra={'interface_number': self.interface_number,
+                           'source': source})
+                return False
+
             previous_epoch = int(time.time())
+
+            # NITZ is only good to about a second: do not step a clock that is
+            # already as right as the network time can tell.
+            if abs(epoch - previous_epoch) <= NETWORK_TIME_MIN_STEP_SECONDS:
+                logger.debug(
+                    "Modem network time is within "
+                    f"{NETWORK_TIME_MIN_STEP_SECONDS}s of the system clock — "
+                    "not stepping it",
+                    extra={'interface_number': self.interface_number,
+                           'source': source})
+                self._network_time_applied = True
+                return True
+
+            # NTP may have synchronised while the modem time was being read.
+            if await self._is_ntp_synchronized():
+                logger.info(
+                    "Skipping modem network-time set — clock became "
+                    "NTP-synchronized",
+                    extra={'interface_number': self.interface_number,
+                           'source': source})
+                self._network_time_applied = True
+                return True
 
             # Set via `date` (works even when chrony runs but has not synced;
             # `timedatectl set-time` refuses while NTP is enabled).
@@ -5998,7 +6149,7 @@ class ModemStateMachine:
             return False
 
     def _network_time_config_enabled(self) -> bool:
-        """True when the opt-in ``network-time`` feature is configured."""
+        """True unless ``network-time disable`` is configured."""
         return bool(self.config and self.config.get('network_time_enabled'))
 
     def _ensure_network_time_started(self):

@@ -255,6 +255,23 @@
             </properties>
             <command>vtysh -c "show daemons"</command>
           </leafNode>
+          <node name="radsec">
+            <properties>
+              <help>Show RadSec (RADIUS over TLS) server status</help>
+            </properties>
+            <command>${vyos_op_scripts_dir}/radsec.py show_servers</command>
+            <children>
+              <tagNode name="consumer">
+                <properties>
+                  <help>Show RadSec servers of one RADIUS consumer</help>
+                  <completionHelp>
+                    <list>login</list>
+                  </completionHelp>
+                </properties>
+                <command>${vyos_op_scripts_dir}/radsec.py show_servers --consumer "$5"</command>
+              </tagNode>
+            </children>
+          </node>
           <leafNode name="storage">
             <properties>
               <help>Show filesystem usage</help>

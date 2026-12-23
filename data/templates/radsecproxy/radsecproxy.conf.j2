@@ -5,9 +5,9 @@
 
 ListenUDP {{ local_address }}:{{ local_port }}
 ListenUDP {{ local_address }}:{{ local_port + 1 }}
-{% if source_address is vyos_defined %}
-SourceTLS {{ source_address | bracketize_ipv6 }}
-{% endif %}
+{% for address in source_addresses %}
+SourceTLS {{ address | bracketize_ipv6 }}
+{% endfor %}
 SNI on
 LoopPrevention on
 

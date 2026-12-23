@@ -19,8 +19,10 @@ A unit can lose its RTC (supercap drained) and have no NTP. Then:
 
 - at boot the clock never starts before the last saved time or the image
   build time (the "floor"); that time is an estimate, not trusted
-- while NTP is not synchronised, the clock is taken from GNSS, the cellular
-  network (NITZ) or the Date of an HTTPS server, in that order
+- while NTP is not synchronised, the clock is taken from the Date of an HTTPS
+  server. Modems are not read here: only the wwan manager knows where the
+  modems are, and it sets the clock from the cellular network time (and
+  records that source with record())
 - an administrator can set it (CLI "set date", or the GUI from the browser)
 
 The source of the last setting is kept in SOURCE_FILE (tmpfs: gone at
@@ -34,8 +36,6 @@ import socket
 import ssl
 import subprocess
 import time
-from datetime import datetime
-from datetime import timezone
 from email.utils import parsedate_to_datetime
 from urllib.parse import urlsplit
 
@@ -209,82 +209,6 @@ def status() -> dict:
 
 # --- Fallback sources --------------------------------------------------------
 
-def parse_nmea_rmc(lines: str):
-    """The UTC time of a valid NMEA RMC sentence ($GPRMC, $GNRMC, ...)"""
-    for line in lines.splitlines():
-        match = re.search(r'\$G[A-Z]RMC,(\d{6})(?:\.\d+)?,A,[^*]*', line)
-        if not match:
-            continue
-        fields = match.group(0).split(',')
-        if len(fields) < 10 or not re.fullmatch(r'\d{6}', fields[9]):
-            continue
-        hms, dmy = fields[1][:6], fields[9]
-        try:
-            moment = datetime.strptime(dmy + hms, '%d%m%y%H%M%S')
-        except ValueError:
-            continue
-        return int(moment.replace(tzinfo=timezone.utc).timestamp())
-    return None
-
-
-def parse_mmcli_time(output: str):
-    """mmcli -J --time -> epoch of the modem's network time"""
-    try:
-        current = json.loads(output)['modem']['time']['current']
-    except (ValueError, KeyError, TypeError):
-        return None
-    if not current or current == '--':
-        return None
-    # ModemManager prints offsets as "-05" or "+0530"
-    current = re.sub(r'([+-]\d{2})$', r'\g<1>:00', current)
-    try:
-        moment = datetime.fromisoformat(current)
-    except ValueError:
-        return None
-    if moment.tzinfo is None:
-        return None
-    return int(moment.timestamp())
-
-
-def _mmcli(*args):
-    try:
-        result = subprocess.run(['mmcli', '-J', '-m', 'any', *args], capture_output=True,
-                                text=True, timeout=10)
-    except (OSError, subprocess.SubprocessError):
-        return None
-    return result.stdout if result.returncode == 0 else None
-
-
-def modem_registered() -> bool:
-    out = _mmcli()
-    try:
-        state = json.loads(out)['modem']['generic']['state']
-    except (TypeError, ValueError, KeyError):
-        return False
-    return state in ('registered', 'connecting', 'connected', 'disconnecting')
-
-
-def gnss_time():
-    """GNSS time, only when GNSS is already enabled on the modem (it is never
-    switched on here)"""
-    out = _mmcli('--location-get')
-    if not out:
-        return None
-    try:
-        nmea = json.loads(out)['modem']['location']['gps']['nmea']
-    except (ValueError, KeyError, TypeError):
-        return None
-    return parse_nmea_rmc('\n'.join(nmea) if isinstance(nmea, list) else str(nmea))
-
-
-def cellular_time():
-    """The network's time (NITZ) as kept by a registered modem"""
-    if not modem_registered():
-        return None
-    out = _mmcli('--time')
-    return parse_mmcli_time(out) if out else None
-
-
 def https_date(url: str, timeout=10):
     """The Date of an HTTPS server whose certificate is verified (chain and
     host name, not dates). Returns an epoch or None."""
@@ -365,14 +289,11 @@ def fallback_needed(state: dict, now=None) -> bool:
     return True
 
 
-def fallback(https=(), cellular=True, sources=None, now=None):
+def fallback(https=(), sources=None, now=None):
     """Take the time from the first source that has one. Returns (source,
     detail, epoch) or None."""
     if sources is None:
-        sources = [('gnss', 'modem', gnss_time)]
-        if cellular:
-            sources.append(('cellular', 'modem', cellular_time))
-        sources += [('https', host, lambda h=host: https_date(h)) for host in https]
+        sources = [('https', host, lambda h=host: https_date(h)) for host in https]
     for source, detail, get_time in sources:
         epoch = get_time()
         if plausible(epoch):
@@ -389,16 +310,16 @@ def refresh_ntp():
 
 def tick(get_config=None, now=None) -> str:
     """Run every few minutes: save the time, and while NTP is unavailable take
-    it from a fallback source. get_config() -> (enabled, HTTPS hosts, use
-    cellular), read only when needed. Returns a log line or ''."""
+    it from a fallback source. get_config() -> (enabled, HTTPS hosts), read
+    only when needed. Returns a log line or ''."""
     message = ''
     state = status()
     if not state['ntp_synchronised']:
         refresh_ntp()
-    enabled, https, cellular = get_config() if fallback_needed(state, now) and get_config \
-        else (False, (), False)
+    enabled, https = get_config() if fallback_needed(state, now) and get_config \
+        else (False, ())
     if enabled:
-        found = fallback(https, cellular)
+        found = fallback(https)
         if found:
             source, detail, epoch = found
             current = time.time()

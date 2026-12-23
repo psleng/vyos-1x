@@ -327,6 +327,39 @@
                   <multi/>
                 </properties>
               </leafNode>
+              <leafNode name="timeout">
+                <properties>
+                  <help>How long login waits for an answer through RadSec (default: system radsec timeout)</help>
+                  <valueHelp>
+                    <format>u32:1-50</format>
+                    <description>Timeout in seconds (failover between RadSec servers happens within it); only with radsec-server</description>
+                  </valueHelp>
+                  <constraint>
+                    <validator name="numeric" argument="--range 1-50"/>
+                  </constraint>
+                  <constraintErrorMessage>Timeout must be between 1 and 50 seconds</constraintErrorMessage>
+                </properties>
+              </leafNode>
+              <node name="operator">
+                <properties>
+                  <help>Permissions of RADIUS users below administrator</help>
+                </properties>
+                <children>
+                  <leafNode name="group">
+                    <properties>
+                      <multi/>
+                      <help>Operator group</help>
+                      <completionHelp>
+                        <path>system login operator-group</path>
+                      </completionHelp>
+                      <valueHelp>
+                        <format>txt</format>
+                        <description>Operator group name (default: group default)</description>
+                      </valueHelp>
+                    </properties>
+                  </leafNode>
+                </children>
+              </node>
               #include <include/interface/vrf.xml.i>
             </children>
           </node>
@@ -545,6 +578,41 @@
               <help>TACACS+ based user authentication</help>
             </properties>
             <children>
+              <node name="operator">
+                <properties>
+                  <help>Permissions of TACACS+ users below privilege level 15</help>
+                </properties>
+                <children>
+                  <tagNode name="privilege-level">
+                    <properties>
+                      <help>TACACS+ privilege level returned by the server</help>
+                      <valueHelp>
+                        <format>u32:0-14</format>
+                        <description>Privilege level (15 is always administrator; unset: 14 group super-operator, others group default)</description>
+                      </valueHelp>
+                      <constraint>
+                        <validator name="numeric" argument="--range 0-14"/>
+                      </constraint>
+                      <constraintErrorMessage>Privilege level must be between 0 and 14</constraintErrorMessage>
+                    </properties>
+                    <children>
+                      <leafNode name="group">
+                        <properties>
+                          <multi/>
+                          <help>Operator group</help>
+                          <completionHelp>
+                            <path>system login operator-group</path>
+                          </completionHelp>
+                          <valueHelp>
+                            <format>txt</format>
+                            <description>Operator group name</description>
+                          </valueHelp>
+                        </properties>
+                      </leafNode>
+                    </children>
+                  </tagNode>
+                </children>
+              </node>
               <tagNode name="server">
                 <properties>
                   <help>TACACS+ server configuration</help>
