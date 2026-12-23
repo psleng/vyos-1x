@@ -262,9 +262,14 @@ class DemandDaemon:
         deadline = loop.time() + self.manager_timeout
         while True:
             try:
-                self._client = await self._client_factory(
-                    self.interface,
-                    connect_timeout=max(0.0, deadline - loop.time()))
+                # open_client_with_retry() only checks its deadline after a
+                # connection error, and its D-Bus calls have no reply
+                # timeout, so bound the whole factory call here.
+                remaining = max(0.0, deadline - loop.time())
+                self._client = await asyncio.wait_for(
+                    self._client_factory(self.interface,
+                                         connect_timeout=remaining),
+                    remaining)
                 status = await self._call(
                     self._client.get_bearer_status(self.ifnum))
                 break
