@@ -397,6 +397,12 @@ class ModemEvent(str, Enum):
     SIM_SWITCH_COMPLETE = "sim_switch_complete"
     ENTER_IDLE = "enter_idle"  # Transition to REGISTERED_IDLE (connect-on-demand)
 
+
+def _hostsd_dns_tags(interface_name):
+    """vyos-hostsd name-server tags the carrier DNS servers are registered under."""
+    return [interface_name, f'dhcp-{interface_name}', f'dhcpv6-{interface_name}']
+
+
 class ModemStateMachine:
     modem_state_machines = {}
 
@@ -698,6 +704,12 @@ class ModemStateMachine:
         self._failed_retry_attempt = 0       # Current attempt number for backoff calc
         self._failed_retry_operation_started_at = 0.0
         self._failed_retry_operation_timeout = 300.0
+        # Nesting depth of apply_modem_configuration() (a SIM failover inside
+        # a cascade legitimately re-enters it); see _apn_cascade_busy().
+        self._apn_cascade_depth = 0
+        # Populated slots last reported as waiting out the failover cooldown
+        # in WAITING_FOR_SIM (logged once, not on every poll).
+        self._waiting_sim_cooldown_noted = None
         self._failed_retry_enabled = True    # Overridden by config in _apply_parsed_configuration
         # Fast early retries recover from TRANSIENT failures (e.g. signal/antenna
         # loss then return) within ~30-60s instead of waiting out a long
@@ -1693,13 +1705,7 @@ class ModemStateMachine:
                     # SLAAC address on the downstream host the entire time
                     # the modem is gone (and through any subsequent v4-only
                     # bearer if the deprecation path never re-runs).
-                    try:
-                        if self._passthrough.cfg.is_active():
-                            await self._passthrough.teardown()
-                    except Exception as pt_err:
-                        logger.warning("IP passthrough teardown failed during SIM switch: %s",
-                                      pt_err,
-                                      extra={'interface_number': self.interface_number})
+                    await self._passthrough_bearer_lost('SIM switch')
                     # Invalidate the proxy — it points to a stale D-Bus path
                     self.proxy = None
                     self.modem_path = None
@@ -1740,13 +1746,7 @@ class ModemStateMachine:
                 # at the end of this handler when the modem is gone — so
                 # without an explicit teardown here the LAN host keeps
                 # SLAAC'ing the dead carrier prefix for hours.
-                try:
-                    if self._passthrough.cfg.is_active():
-                        await self._passthrough.teardown()
-                except Exception as pt_err:
-                    logger.warning("IP passthrough teardown failed on modem removal: %s",
-                                  pt_err,
-                                  extra={'interface_number': self.interface_number})
+                await self._passthrough_bearer_lost('modem removal')
 
                 # Clean up current modem references
                 self.proxy = None
@@ -3222,6 +3222,11 @@ class ModemStateMachine:
                     logger.info("Modem registered during initial config - skipping connection (managed by config flow)",
                                extra={'interface_number': self.interface_number,
                                       'reason': 'initial_configuration_in_progress'})
+                elif self._apn_cascade_busy():
+                    logger.info("Modem registered while an APN connection attempt is "
+                               "in flight - leaving it to that attempt",
+                               extra={'interface_number': self.interface_number,
+                                      'fsm_state': current_fsm_state})
                 else:
                     # Successfully registered to network - ready for connection
                     logger.info("Modem registered to network, ready for connection",
@@ -3261,6 +3266,14 @@ class ModemStateMachine:
                                extra={'interface_number': self.interface_number,
                                       'fsm_state': current_fsm_state,
                                       'connection_mode': self.connection_mode})
+                elif self._apn_cascade_busy():
+                    # A failed attempt of the running cascade / failed-state
+                    # retry is what took MM back to REGISTERED; leaving FAILED
+                    # here would also cancel that retry mid-connect.
+                    logger.info("Modem registered with stale FSM state while an APN "
+                               "connection attempt is in flight - not starting another",
+                               extra={'interface_number': self.interface_number,
+                                      'fsm_state': current_fsm_state})
                 else:
                     logger.info("Modem registered with stale FSM state - restarting APN connection cascade",
                                extra={'interface_number': self.interface_number,
@@ -6770,6 +6783,16 @@ class ModemStateMachine:
             return True
         return self.config.get('sim_failover', 'enabled') == 'enabled'
 
+    def _failover_block_remaining(self) -> float:
+        """Seconds until _is_failover_allowed() would pass (0 if it would),
+        without its logging or the backoff-counter reset.  For pollers that
+        must not log a refusal on every poll."""
+        since = time.time() - self.last_failover_time
+        if (self.failover_count >= self.max_failovers_before_backoff
+                and since < self.failover_backoff_seconds):
+            return self.failover_backoff_seconds - since
+        return max(0.0, self.failover_cooldown_seconds - since)
+
     def _is_failover_allowed(self) -> bool:
         """Check if SIM failover is allowed (not in cooldown / backoff)"""
         current_time = time.time()
@@ -8708,7 +8731,8 @@ class ModemStateMachine:
 
             # Alternate slot became populated while the active SIM is gone —
             # attempt failover (the executor re-checks GPIO presence + gating).
-            if slot != selected and state == ModemState.FAILED.value:
+            if slot != selected and state in (ModemState.FAILED.value,
+                                              ModemState.WAITING_FOR_SIM.value):
                 if not await self.sim_controller.is_present(selected):
                     logger.info("SIM_DETECT: alternate SIM inserted while active "
                                "absent — attempting failover",
@@ -9086,9 +9110,19 @@ class ModemStateMachine:
                 if not self.config:
                     return False
                 config_sim_slot = self.config.get('primary_sim_slot', 1)
-                if await self.sim_controller.is_present(config_sim_slot):
+                selected_slot = (await self.sim_controller.current_selected_slot()
+                                 or self.current_active_sim or config_sim_slot)
+                present = await self.sim_controller.present_slots()
+                if config_sim_slot == selected_slot and config_sim_slot in present:
                     self._cancel_failed_retry()
                     return await self._resume_after_sim_available()
+                # The mux selects an empty slot and another one has a SIM (a
+                # SIM_DETECT edge missed, or blocked by the failover cooldown):
+                # switch to it, as in managed mode below.
+                if selected_slot not in present:
+                    self._start_waiting_for_sim_failover(
+                        selected_slot, config_sim_slot,
+                        sorted(n for n in present if n != selected_slot))
                 return False
 
             if not self.proxy or not self.config:
@@ -9099,8 +9133,17 @@ class ModemStateMachine:
             sim_slots = sim_slots_variant.value  # Extract array from Variant
             config_sim_slot = self.config.get('primary_sim_slot', 1)
 
+            # The slot the modem has selected: after a failover it is not the
+            # configured one, and a SIM in the configured slot then needs a
+            # slot switch, not a resume on the selected (empty) slot.
+            try:
+                selected_variant = await props.call_get(MODEM_INTERFACE, "PrimarySimSlot")
+                selected_slot = int(selected_variant.value) or config_sim_slot
+            except Exception:
+                selected_slot = self.current_active_sim or config_sim_slot
+
             # Check if configured SIM slot now has a SIM
-            if len(sim_slots) >= config_sim_slot:
+            if config_sim_slot == selected_slot and len(sim_slots) >= config_sim_slot:
                 slot_path = sim_slots[config_sim_slot - 1]  # Convert to 0-based index
 
                 if slot_path and slot_path != '/':  # Valid SIM present
@@ -9155,12 +9198,57 @@ class ModemStateMachine:
                         logger.debug(f"SIM slot {config_sim_slot} not ready: {e}",
                                     extra={'interface_number': self.interface_number})
 
+                    return False
+
+            # The selected slot is still empty.  MM lists a SIM hot-inserted
+            # into another slot in SimSlots without any state change or
+            # signal, so this poll is the only thing that will see it.
+            alternate = [n for n, path in enumerate(sim_slots, 1)
+                         if n != selected_slot and path and path != '/']
+            self._start_waiting_for_sim_failover(selected_slot, config_sim_slot,
+                                                 alternate)
+
             return False
 
         except Exception as e:
             logger.error(f"Error checking SIM insertion: {e}",
                         extra={'interface_number': self.interface_number})
             return False
+
+    def _start_waiting_for_sim_failover(self, selected_slot, config_sim_slot,
+                                        alternate):
+        """WAITING_FOR_SIM with the selected slot empty: start a failover to
+        a SIM present in another slot (*alternate*, possibly the configured
+        one after an earlier failover).
+
+        Started as its own task: callers run under the periodic check's 15 s
+        timeout, which would cancel the switch and the connect that follows.
+        While the failover cooldown blocks it, say so once instead of on
+        every poll; the first poll after the cooldown starts it.  Later polls
+        skip while it runs, and leaving WAITING_FOR_SIM ends them.
+        """
+        if not alternate or not self._is_sim_failover_enabled():
+            return
+        blocked_for = self._failover_block_remaining()
+        if blocked_for > 0:
+            if self._waiting_sim_cooldown_noted != alternate:
+                self._waiting_sim_cooldown_noted = alternate
+                logger.info("SIM present in another slot while the selected "
+                           "slot is empty - failing over when the SIM "
+                           "failover cooldown ends in %.0fs", blocked_for,
+                           extra={'interface_number': self.interface_number,
+                                  'selected_slot': selected_slot,
+                                  'populated_slots': alternate})
+            return
+        self._waiting_sim_cooldown_noted = None
+        logger.info("SIM present in another slot while the selected slot "
+                   "is empty - attempting SIM failover",
+                   extra={'interface_number': self.interface_number,
+                          'selected_slot': selected_slot,
+                          'configured_slot': config_sim_slot,
+                          'populated_slots': alternate})
+        self._safe_create_task(self._handle_sim_missing_failover(),
+                               name='waiting_for_sim_failover')
 
     async def _resume_after_sim_available(self):
         """Resume the normal configuration flow once a SIM becomes available.
@@ -11575,7 +11663,11 @@ class ModemStateMachine:
                 if hasattr(self, '_bridging_applied') else []
             target_changed = bool(applied_ifaces) and (new_iface not in applied_ifaces)
             if applied_ifaces and (not enabled or target_changed):
-                await self._bridging_remove_all()
+                await self._bridging_remove_all(permanent=not enabled)
+            elif not enabled:
+                # Nothing applied (bearer down), but ULA advertisements may run.
+                await self._bridging_radvd.stop()
+            await self._bridging_refresh_lan_ra()
         except Exception as e:
             logger.warning("IPv6 bridging reconcile failed: %s", e,
                            extra={'interface_number': self.interface_number})
@@ -11753,7 +11845,24 @@ class ModemStateMachine:
             await self._set_interface_down()
         return disconnect_ok
 
+    def _apn_cascade_busy(self) -> bool:
+        """True while an APN connection cascade or a failed-state retry
+        attempt is in flight.  A failed attempt makes MM go CONNECTING ->
+        REGISTERED, which must not start a second, concurrent cascade: the
+        two cancel each other's Simple.Connect() and the repeated PDN
+        requests get the APN throttled by the network."""
+        return (self._apn_cascade_depth > 0
+                or self._failed_retry_operation_started_at > 0)
+
     async def apply_modem_configuration(self):
+        """Apply connection configuration with APN auto-discovery"""
+        self._apn_cascade_depth += 1
+        try:
+            return await self._apply_modem_configuration()
+        finally:
+            self._apn_cascade_depth -= 1
+
+    async def _apply_modem_configuration(self):
         """Apply connection configuration with APN auto-discovery"""
         if not self.proxy or not self.config:
             logger.warning("Cannot apply configuration - missing proxy or config",
@@ -14296,6 +14405,13 @@ class ModemStateMachine:
             self._signal_failover_below_count = 0
             self._safe_create_task(self._handle_signal_loss_failover())
 
+    def _own_probes_unreachable(self) -> bool:
+        """True while the router's own pings over the bearer cannot get
+        replies: ip-passthrough routes the carrier IPv4 address and IPv6
+        prefix to the LAN device, replies to the router's probes included."""
+        passthrough = getattr(self, '_passthrough', None)
+        return passthrough is not None and passthrough.cfg.is_active()
+
     async def _quick_connectivity_ok(self) -> bool:
         """Single-shot connectivity probe for the active bearer.
 
@@ -14313,6 +14429,8 @@ class ModemStateMachine:
             # cross-check and treat it as inconclusive — never fail over on the
             # signal number alone.
             if self.connection_mode == 'dial-on-demand':
+                return True
+            if self._own_probes_unreachable():
                 return True
             if not self.bearer_path:
                 return True  # inconclusive — never switch on signal alone
@@ -15954,6 +16072,11 @@ class ModemStateMachine:
                 await asyncio.sleep(check_interval)
                 state = (self.machine.current_state
                          if getattr(self, 'machine', None) else None)
+                # Every state, airplane mode included: bridged-LAN ULA
+                # advertisements and the ip-passthrough management address /
+                # no-carrier lease do not depend on the modem.
+                await self._bridging_refresh_lan_ra()
+                await self._passthrough_ensure_no_carrier()
                 if getattr(self, '_admin_disabled', False):
                     # Admin-disable deliberately leaves the FSM object/state
                     # in place for later re-enable while its dedicated path
@@ -16821,8 +16944,11 @@ class ModemStateMachine:
             # Tear down every downstream artifact (passthrough,
             # ipv6-bridging, FSM MSS clamp, link DOWN).  Done BEFORE we
             # power the modem off so that any feature whose teardown
-            # needs working network/DBus state can still complete.
-            await self._teardown_downstream_features(remove_default_route=True)
+            # needs working network/DBus state can still complete.  The
+            # wwan stays configured, so the LAN keeps its management
+            # reachability (ULA advertisements, passthrough mgmt address).
+            await self._teardown_downstream_features(remove_default_route=True,
+                                                     keep_lan_management=True)
 
             # Drive modem into airplane mode (RF off) — this is the real
             # "off" the user expects when they `set ... disable`.  If the
@@ -16839,14 +16965,19 @@ class ModemStateMachine:
             logger.error(f"Error during admin disable: {e}",
                        extra={'interface_number': self.interface_number})
 
-    async def _teardown_downstream_features(self, remove_default_route=False):
+    async def _teardown_downstream_features(self, remove_default_route=False,
+                                            keep_lan_management=False):
         """Tear down every FSM-installed downstream artifact.
 
         Used by both ``shutdown()`` (interface deleted) and
-        ``_admin_disable()`` (interface administratively disabled) so the
+        ``_admin_disable()`` (airplane mode) so the
         operator sees a clean slate on the LAN side regardless of which
         path was taken.  Idempotent — each sub-teardown is gated on
-        whether the feature was actually active.
+        whether the feature was actually active.  With
+        *keep_lan_management* (airplane mode: the interface stays
+        configured) the LAN keeps its management reachability: bridged-LAN
+        ULA advertisements and the passthrough management address and
+        no-carrier lease.
 
         Cleans up:
           * IP passthrough (dnsmasq, policy routes, conntrack rules)
@@ -16876,7 +17007,11 @@ class ModemStateMachine:
         # active.  teardown() is itself idempotent but this avoids log noise.
         try:
             if hasattr(self, '_passthrough') and self._passthrough.cfg.is_active():
-                await self._passthrough.teardown()
+                if keep_lan_management:
+                    await self._passthrough.teardown(keep_mgmt=True)
+                    await self._passthrough.ensure_mgmt_only()
+                else:
+                    await self._passthrough.teardown()
                 logger.info("IP passthrough torn down",
                            extra={'interface_number': self.interface_number})
         except Exception as e:
@@ -16884,10 +17019,12 @@ class ModemStateMachine:
                           extra={'interface_number': self.interface_number})
 
         # IPv6 bridging — remove bridged /64, proxy-NDP, stop radvd,
-        # cancel background netlink watcher.
+        # cancel background netlink watcher.  radvd may run (LAN ULA
+        # advertisements) even when no carrier prefix was ever applied.
         try:
-            if (hasattr(self, '_bridging_applied') and self._bridging_applied):
-                await self._bridging_remove_all()
+            had_prefix = bool(getattr(self, '_bridging_applied', None))
+            await self._bridging_remove_all(permanent=not keep_lan_management)
+            if had_prefix:
                 logger.info("IPv6 bridging torn down",
                            extra={'interface_number': self.interface_number})
         except Exception as e:
@@ -17555,6 +17692,7 @@ class ModemStateMachine:
         require_both = connectivity_config.get('require_both', DEFAULT_CONNECTIVITY_CONFIG['require_both'])
 
         consecutive_failures = 0
+        passthrough_suppressed = False
 
         logger.info("Connectivity monitoring started",
                    extra={'interface_number': self.interface_number,
@@ -17588,6 +17726,19 @@ class ModemStateMachine:
             test_ipv4 = connectivity_config.get('test_ipv4', DEFAULT_CONNECTIVITY_CONFIG['test_ipv4'])
             test_ipv6 = connectivity_config.get('test_ipv6', DEFAULT_CONNECTIVITY_CONFIG['test_ipv6'])
             require_both = connectivity_config.get('require_both', DEFAULT_CONNECTIVITY_CONFIG['require_both'])
+
+            # Checked every poll: passthrough can be added or removed by a
+            # commit while connected.
+            if self._own_probes_unreachable():
+                if not passthrough_suppressed:
+                    passthrough_suppressed = True
+                    consecutive_failures = 0
+                    logger.info("Connectivity probes suppressed while ip-passthrough "
+                               "is active (replies go to the LAN device)",
+                               extra={'interface_number': self.interface_number})
+                await asyncio.sleep(interval)
+                continue
+            passthrough_suppressed = False
 
             try:
                 # Only test if we have a bearer connection (guard against brief state gaps)
@@ -17788,25 +17939,31 @@ class ModemStateMachine:
         return False
 
     def _evaluate_connectivity_results(self, results, require_both, test_ipv4, test_ipv6):
-        """Evaluate connectivity test results based on configuration"""
-        ipv4_ok = not test_ipv4 or results['ipv4']['success']
-        ipv6_ok = not test_ipv6 or results['ipv6']['success']
+        """Evaluate connectivity test results based on configuration.
+
+        Only families that were actually probed count: an untested family
+        used to count as "ok", which (IPv6 testing being off by default) made
+        the default IPv4-only test pass even when every ping failed.
+        """
+        probed = [results[fam]['success']
+                  for fam, enabled in (('ipv4', test_ipv4), ('ipv6', test_ipv6))
+                  if enabled and results[fam].get('details')]
+        if not probed:
+            return True  # nothing configured to test - nothing to judge
 
         if require_both:
-            # Both IPv4 and IPv6 must work
-            connectivity_ok = ipv4_ok and ipv6_ok
+            # Every tested family must work
+            connectivity_ok = all(probed)
             logger.debug("Connectivity evaluation (require both)",
                        extra={'interface_number': self.interface_number,
-                              'ipv4_ok': ipv4_ok,
-                              'ipv6_ok': ipv6_ok,
+                              'results': results,
                               'overall_ok': connectivity_ok})
         else:
-            # At least one IP family must work
-            connectivity_ok = ipv4_ok or ipv6_ok
+            # At least one tested family must work
+            connectivity_ok = any(probed)
             logger.debug("Connectivity evaluation (require one)",
                        extra={'interface_number': self.interface_number,
-                              'ipv4_ok': ipv4_ok,
-                              'ipv6_ok': ipv6_ok,
+                              'results': results,
                               'overall_ok': connectivity_ok})
 
         return connectivity_ok
@@ -18883,7 +19040,7 @@ class ModemStateMachine:
             import vyos.hostsd_client
             hc = vyos.hostsd_client.Client()
             hc.delete_name_server_tags_system([interface_name])
-            hc.delete_name_servers([interface_name])
+            hc.delete_name_servers(_hostsd_dns_tags(interface_name))
             hc.apply()
         except Exception:
             pass  # hostsd may not be running; non-fatal
@@ -19006,12 +19163,7 @@ class ModemStateMachine:
 
             # Tear down IP passthrough so no stale lease is advertised to the
             # downstream device while the bearer is gone.
-            try:
-                if self._passthrough.cfg.is_active():
-                    await self._passthrough.teardown()
-            except Exception as pt_err:
-                logger.warning("IP passthrough teardown failed: %s", pt_err,
-                              extra={'interface_number': self.interface_number})
+            await self._passthrough_bearer_lost('bearer disconnect')
 
             # Clear timer
             self._bearer_disconnect_timer = None
@@ -19964,6 +20116,61 @@ class ModemStateMachine:
                    len(self._bridging_applied), len(self._bridging_pending),
                    extra={'interface_number': self.interface_number})
 
+    async def _bridging_refresh_lan_ra(self):
+        """Keep the bridged LAN's router advertisements in step with config.
+
+        Ensures the radvd unit advertises the LAN's ULA prefixes whenever
+        ipv6-bridging is configured, bearer or not, and picks up ULA address
+        changes on the LAN (a change to `interfaces ethernet <lan> address`
+        does not re-run the wwan conf script).  Cheap and idempotent: radvd
+        is only reloaded when the rendered conf changes.
+        """
+        lan = self._bridging_target_interface()
+        if not lan:
+            return
+        cfg = self._bridging_config
+        try:
+            await self._bridging_radvd.refresh(
+                lan,
+                min_interval=int(cfg.get('ra_min_interval', 3)),
+                max_interval=int(cfg.get('ra_max_interval', 10)),
+                preferred_lft=int(cfg.get('ra_preferred_lifetime', 1800)),
+                valid_lft=int(cfg.get('ra_valid_lifetime', 3600)),
+            )
+        except Exception as e:
+            logger.debug("IPv6 bridging LAN RA refresh failed: %s", e,
+                        extra={'interface_number': self.interface_number})
+
+    async def _passthrough_ensure_no_carrier(self):
+        """ip-passthrough without a carrier: keep the management address and
+        the no-carrier lease for the downstream device.  No-op while the
+        bearer is up (the bearer-IP apply path owns the LAN port then)."""
+        pt = getattr(self, '_passthrough', None)
+        if pt is None or not pt.cfg.is_active():
+            return
+        if self.machine.current_state == ModemState.CONNECTED.value:
+            return
+        try:
+            await pt.ensure_mgmt_only()
+        except Exception as e:
+            logger.debug("Passthrough no-carrier ensure failed: %s", e,
+                         extra={'interface_number': self.interface_number})
+
+    async def _passthrough_bearer_lost(self, reason):
+        """Bearer gone: drop the carrier handoff, keep the router reachable.
+
+        The management address stays on the LAN port and the downstream
+        device gets a short no-carrier lease until the bearer returns.
+        """
+        try:
+            if self._passthrough.cfg.is_active():
+                await self._passthrough.teardown(keep_mgmt=True)
+                await self._passthrough.ensure_mgmt_only()
+        except Exception as pt_err:
+            logger.warning("IP passthrough teardown failed (%s): %s",
+                           reason, pt_err,
+                           extra={'interface_number': self.interface_number})
+
     async def _bridging_apply_radvd(self):
         """Start or reload the FSM-owned radvd for the bridged LAN.
 
@@ -19997,8 +20204,14 @@ class ModemStateMachine:
             logger.error("IPv6 bridging radvd apply failed: %s", e,
                         extra={'interface_number': self.interface_number})
 
-    async def _bridging_remove_all(self):
-        """Remove the bridged prefix from the downstream interface and reset state."""
+    async def _bridging_remove_all(self, permanent=False):
+        """Remove the bridged prefix from the downstream interface and reset state.
+
+        On a bearer loss the LAN keeps its router advertisements for the
+        configured ULA prefixes (the carrier prefix is deprecated and
+        withdrawn).  *permanent* (feature removed, interface deleted or
+        disabled) stops them as well.
+        """
         # Stop background tasks first so they don't race with cleanup.
         self._bridging_stop_background_tasks()
         # Remove the NPTv6 prefix map (no-op unless translate mode installed it).
@@ -20007,12 +20220,14 @@ class ModemStateMachine:
         except Exception as e:
             logger.debug("IPv6 NPTv6 remove failed: %s", e,
                         extra={'interface_number': self.interface_number})
-        # Stop the FSM-owned radvd so it doesn't keep advertising a
-        # prefix we no longer hold.
+        # Stop advertising the prefix we no longer hold.
         try:
-            await self._bridging_radvd.stop()
+            if permanent:
+                await self._bridging_radvd.stop()
+            else:
+                await self._bridging_radvd.clear_carrier()
         except Exception as e:
-            logger.debug("IPv6 bridging radvd stop failed: %s", e,
+            logger.debug("IPv6 bridging radvd withdraw failed: %s", e,
                         extra={'interface_number': self.interface_number})
         # Flush any proxy-NDP entries we installed on the wwan side.
         await self._bridging_flush_proxy_entries()
@@ -21265,8 +21480,16 @@ class ModemStateMachine:
                 try:
                     import vyos.hostsd_client
                     hc = vyos.hostsd_client.Client()
-                    hc.delete_name_servers([interface_name])
-                    hc.add_name_servers({interface_name: all_dns})
+                    hc.delete_name_servers(_hostsd_dns_tags(interface_name))
+                    # The '<iface>' tag feeds the router's own resolv.conf;
+                    # 'dhcp-'/'dhcpv6-<iface>' are what `service dns
+                    # forwarding dhcp <iface>` forwards LAN queries to.
+                    servers = {interface_name: all_dns}
+                    if bearer_ips.get('ipv4_dns'):
+                        servers[f'dhcp-{interface_name}'] = bearer_ips['ipv4_dns']
+                    if bearer_ips.get('ipv6_dns'):
+                        servers[f'dhcpv6-{interface_name}'] = bearer_ips['ipv6_dns']
+                    hc.add_name_servers(servers)
                     hc.add_name_server_tags_system([interface_name])
                     hc.apply()
                     logger.info(f"Registered carrier DNS servers with VyOS: {', '.join(all_dns)}",
@@ -21513,7 +21736,7 @@ class ModemStateMachine:
             import vyos.hostsd_client
             hc = vyos.hostsd_client.Client()
             hc.delete_name_server_tags_system([interface_name])
-            hc.delete_name_servers([interface_name])
+            hc.delete_name_servers(_hostsd_dns_tags(interface_name))
             hc.apply()
         except Exception:
             pass  # hostsd may not be running; non-fatal

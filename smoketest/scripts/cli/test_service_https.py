@@ -239,6 +239,19 @@ class TestHTTPSService(VyOSUnitTestSHIM.TestCase):
         self.assertRaises(ConfigSessionError, self.cli_commit)
 
     @ignore_warning(InsecureRequestWarning)
+    def test_api_ipv6_localhost(self):
+        # The API answers on the IPv6 loopback too: 'localhost' resolves to
+        # ::1 first, so local callers must not get 403
+        key = 'MySuperSecretVyOS'
+        self.cli_set(base_path + ['api', 'keys', 'id', 'key-01', 'key', key])
+        self.cli_set(base_path + ['api', 'rest'])
+        self.cli_commit()
+
+        payload = {'data': '{"op": "showConfig", "path": []}', 'key': key}
+        r = request('POST', 'https://[::1]/retrieve', verify=False, data=payload)
+        self.assertEqual(r.status_code, 200)
+
+    @ignore_warning(InsecureRequestWarning)
     def test_api_auth(self):
         address = '127.0.0.1'
         port = default_value(base_path + ['port'])

@@ -1476,8 +1476,8 @@ What each team needs from this document, and what is still open. Rows marked
 | **O1** Audit link (router log ↔ cloud audit) | §19.9 | Open (decided 2026-12-03). The router never learns which cloud user acted; instead it records the cloud's request id so a router log line can be found in PerleCLOUD's per-user audit. Gateway calls already carry `taskId`; GUI tunnel sessions carry `proxyId` (already logged by the agent). Cloud side: keep `taskId`/`proxyId` in the audit record of each user action and make them searchable. Router side (agent + vyos-1x): pass `taskId` to the API with the acting identity and record it in the commit log (e.g. `by PerleCLOUD via cloud, task <taskId>`) and in the agent journal |
 | **O1** Software update timeout | §18.8 | Device side done 2026-12-04 (background install, `/image` `timeout` up to 86400 s). Cloud: send a long enough `timeout` and poll the task that long, slowly |
 | **O1** Retired routes | §18.8 | Done 2026-12-04: `…/system` and `…/easyport/interfaces/all` return `404` |
-| **O1** Configuration backup with version string | §18.8 item 4 | Router operation returning the exact `config.boot` to be designed; then the cloud stores it unchanged and drops its release-match check |
-| **O1** Restore confirmation | §18.8 item 5 | Reproduce; router reports whether a confirmation is pending; cloud treats "nothing pending" after an unchanged load as success |
+| **O1** Configuration backup with version string | §18.8 item 4 | Device side done 2026-12-17 (`/retrieve` `showConfig` raw `withVersion`). Cloud: back up that way, store it unchanged, fall back to today's handling when the answer has no footer (older firmware), drop the release comment and release-match check otherwise; secrets policy still open |
+| **O1** Restore confirmation | §18.8 item 5 | Reproduced 2026-12-17: the confirm timer is not armed when the field is not spelled `confirm_time` (unknown fields are ignored). Cloud: send `confirm_time`, check the load answer for `Initialized commit-confirm`, confirm before saving. Router: refuse unknown fields |
 | **O1** Reboot acknowledgement | §18.8 item 6 | Router answers before rebooting; cloud confirms by reconnect |
 | **O1** Base MAC from the router | §18.8 item 2 | Router reports it; cloud stops reading eth0 |
 | **O1** Cloud announcement (`cloud` block) | §20.2 | Proposed. Without it a unit can only follow the manual `protocol-version` override |
@@ -1558,8 +1558,8 @@ and mostly optional.
 
 **Status 2026-12-02:** GUI-only target, router cookie only on GUI responses
 (and accepted by the GUI only through the tunnel), cloud level in
-`PROXY_CONNECT`, and binary request bodies are done (igos-cloud-proxy
-`dev/jf-fips-cryptography`, flask-react-dev `flask-jf`). Optional LAN access
+`PROXY_CONNECT`, and binary request bodies are done (igos-cloud-proxy and
+flask-react-dev `main`; in the running image). Optional LAN access
 waits for `service cloud remote-access` (§16.5). Poll retry delay and the
 `PROXY_CONNECT` audit log are done too (2026-12-02/03).
 
@@ -1639,7 +1639,7 @@ and is small:
   `body.key` (§19.9). The GUI session level arrives as an optional `role` in
   `PROXY_CONNECT`; absent → `administrator` (today's effective behavior) until
   the cloud sends it.
-  **Done 2026-12-01** (branch `dev/jf-fips-cryptography`).
+  **Done 2026-12-01** (igos-cloud-proxy `main`; in the running image).
 - flask-react-dev: call the API over the local socket instead of
   `https://127.0.0.1:443`; drop `VYOS_APIKEY` from `.env`; send the acting
   GUI user.
@@ -1653,6 +1653,37 @@ long-poll); they do **not** cover moving to the stream tunnel (Option 2,
 §16, §19). If that direction is chosen, revisit items 1 and 10 (result
 delivery and message format) together with the Option 2 protocol; the router
 API items (2–9) apply to both options.
+
+**Cloud team's route inventory (2026-11-16).** Every built-in route the cloud
+sends as `restCommandUri` in `EXECUTE_REST_COMMAND`, with the cloud team's
+notes and where each is decided:
+
+| Route | Cloud uses it for | Cloud team's notes | Outcome |
+|---|---|---|---|
+| `/api/v1.1/managed-devices/system` | Hostname, model, base MAC and software version on the Devices page | All available through the VyOS API; the base MAC would mean filtering interfaces, error-prone | Retired 2026-12-04 (`404`), the cloud no longer calls it. Base MAC: item 2 (router reports it) |
+| `…/services/cloud-services/status` | Address and role of the interface carrying the cloud connection (e.g. `192.168.0.100`, `LAN`). The address is shown on the Devices page; role `WAN` is treated as metered | Hard for the cloud to work out: it would need the route table, and with more than one route to the internet it cannot tell which one reaches the cloud | Kept on the device (below). Real state instead of a fixed `connected`: §18.1. Role `WAN` on cellular verified 2026-12-04 |
+| `…/easyport/interfaces/all` | Ports on the Remote Management page | igOS returns an empty list | Retired 2026-12-04 (`404`) |
+| `…/cli` | `{"show":"show tech-support"}` for Diag. Info; `{"exec":"archive download-sw https://…/file.iso"}` for SCRX software update tasks | igOS ignores the body and always returns the tech-support bundle (config, version, memory, storage, log), all of which the VyOS API also provides | Item 3: keep the bundle on the device under an honest name; do not run arbitrary CLI. igOS software update goes through `/image`, never `archive download-sw` |
+| `…/vyos` | The VyOS API gateway (Refresh and all tasks) | `commandBody` fields: `action` (usually `request`), `endpoint` (e.g. `/retrieve`), `method` (`POST`/`GET`), `bodyType` (`form`, `json`, `none`; also `multipart`), `timeout` (seconds), `body` | Field reference: igos-cloud-proxy `docs/vyos-gateway.md`. `timeout` limit is 1800 s, raised to 86400 s for `/image` (2026-12-04). No key: §19.9 |
+
+Changes the cloud team suggested, and where each stands:
+
+- **Remove `…/easyport`.** Done 2026-12-04.
+- **Rename the `/api/v1.1/managed-devices` prefix.** Cosmetic; not worth a
+  coordinated change (item 10).
+- **Remove `…/system` and `…/services/cloud-services/status` and let the
+  cloud work it out.** `…/system` is gone. Keep the status route: only the
+  device knows which interface its cloud connection actually uses (with
+  failover or several default routes the route table alone does not say),
+  so it reports the address, role and link class itself (§18.1). The base
+  MAC is the same case: the device reads it from its identity data
+  (item 2).
+- **Make `…/cli` run real CLI commands; optionally add a tech-support
+  route.** Add the tech-support route; do not turn `…/cli` into an
+  unrestricted command channel (item 3).
+- **New `EXECUTE_VYOS_COMMAND` message type** with the gateway fields directly
+  in `messageParams`, instead of PerleCLOUD message → `messageParams` →
+  `commandBody` string → `body` → fields. Worth doing (item 10).
 
 **Done (2026-12-04):**
 
@@ -1706,27 +1737,129 @@ API items (2–9) apply to both options.
    an unrestricted command channel; `/show`, `/generate` and GraphQL through
    the gateway are structured and audited.
 4. **Configuration backup with its version string (highest priority).**
-   `/retrieve` returns the configuration without the
-   `// vyos-config-version: "…"` footer, so a backup cannot be migrated after
-   a software update; the release comment the cloud appends does not help the
-   router's migration. Add a router operation that returns the saved
-   `/config/config.boot` exactly, footer included (via `/config-file` or
-   `/retrieve`). Decide whether backups keep secrets (needed for a complete
-   restore) or mask them (then a restore is not complete). With the footer,
-   the router migrates the file itself on load, so restores work across
-   updates and the cloud's release-match check can go.
-5. **Configuration restore: "no confirmation pending" — reproduce first.**
-   `/config-file` `load` with `confirm_time` runs commit-confirm, but only if
-   the load changed something. Likely causes:
-   - The restored configuration equals the running one: nothing is
-     committed, so nothing waits for confirmation.
-   - The configuration changes `service https`: the router commits after its
-     reply (deferred), so an immediate `confirm` can arrive before the
-     confirm timer exists.
+   Plain `/retrieve` `showConfig` returns the configuration without the
+   `// vyos-config-version: "…"` footer. When such a file is loaded, the
+   router's migration treats every component as version 0 and runs every
+   migration script on a configuration that is already current: the load
+   fails ("incomplete migration") or silently changes the configuration,
+   even on the release the backup came from. The release comment the cloud
+   appends (from `/info`) does not help: migration goes by the per-component
+   versions (`bgp@6:broadcast-relay@1:…`), not the release.
 
-   Router: report in the `load` answer whether a confirmation is pending.
-   Cloud: treat "nothing pending" after a load that changed nothing as
-   success.
+   **Router side done 2026-12-17** (vyos-1x, `/retrieve`). The cloud's side:
+
+   - **Back up** with `showConfig`, `configFormat: "raw"`, an empty `path`
+     and `withVersion: true`. Through the gateway (§19.9):
+
+     ```json
+     {
+       "restCommandUri": "/api/v1.1/managed-devices/vyos",
+       "requestMethod": "POST",
+       "taskId": "cloud-request-124",
+       "commandBody": "{\"endpoint\":\"/retrieve\",\"body\":{\"data\":{\"op\":\"showConfig\",\"path\":[],\"configFormat\":\"raw\",\"withVersion\":true}}}"
+     }
+     ```
+
+     The answer's `data` is the running configuration followed by the
+     footer, exactly as `save` writes `config.boot`:
+
+     ```text
+     interfaces {
+         …
+     }
+     system {
+         …
+     }
+     // Warning: Do not remove the following line.
+     // vyos-config-version: "bgp@6:broadcast-relay@1:cluster@2:…"
+     // Release version: 999.202612161802
+     ```
+
+     `withVersion` with any other format, a non-empty `path` or
+     `withDefaults` is refused with `400`: the footer only describes the
+     whole configuration.
+   - **Store it unchanged.** Do not append the release comment; the release
+     is already in the footer's last line, if the cloud wants to show it.
+   - **Check for the footer.** Firmware before 2026-12-17 ignores
+     `withVersion` and answers with the plain configuration (no error). If
+     `data` has no `// vyos-config-version:` line, the backup came from older
+     firmware: keep today's behavior for it (release comment and
+     release-match check before a restore).
+   - **Restore** with `/config-file` `load` and the stored text in `string`
+     (optionally `confirm_time`, item 5):
+
+     ```json
+     {"endpoint": "/config-file", "body": {"data": {"op": "load", "string": "<stored backup>"}}}
+     ```
+
+     The router runs only the migrations needed to reach its own release, so
+     a backup restores after a software update; the release-match check can
+     go for backups that carry the footer.
+
+   Verified on 10.10.50.165 from a test copy of the API (not in the running
+   image yet): the configuration part is identical to the unit's
+   `config.boot`, and loading it needs no migration; the plain `raw` answer
+   loads as needing every migration.
+
+   Still open: whether backups keep secrets (needed for a complete restore;
+   they are returned unmasked today, as with any `showConfig`) or mask them
+   (then a restore is not complete).
+5. **Configuration restore: "no confirmation pending" — most likely the
+   field name.** The cloud's Configuration Restore task loads, confirms and
+   saves through `/config-file`. It reports that the `confirm` answer says no
+   confirmation was pending, although the `load` carried a confirm time. The
+   expectation is right: with a confirm time, the router reverts on its own
+   if no `confirm` arrives, so a bad restore cannot cut the unit off. Before
+   loading, the task compares the device's release with the one in the file
+   and fails on a mismatch (item 4 removes the need for that check).
+
+   **Reproduced on 10.10.50.165 (2026-12-17)**, loading the unit's own
+   `config.boot` through the API:
+
+   | `load` sent with | `load` answer `data` | Revert timer | `confirm` answer |
+   |---|---|---|---|
+   | `"confirm_time": 1` | `Initialized commit-confirm; 1 minutes to confirm before reboot` | running | `Reboot timer stopped` |
+   | `"confirm-time": 1` or `"confirmTime": 1` | empty | none | `No confirm pending` |
+
+   The field must be spelled `confirm_time`. The router ignores unknown
+   fields without an error, so a misspelled one turns the load into a plain
+   commit with no safety net; that matches what the cloud sees. A load that
+   changes nothing still starts the timer, so that is not the cause.
+
+   **Cloud:**
+   - Send `confirm_time` (integer minutes) inside `data`:
+
+     ```json
+     {"endpoint": "/config-file", "body": {"data": {"op": "load", "string": "<stored backup>", "confirm_time": 5}}}
+     ```
+
+   - Check that the `load` answer contains `Initialized commit-confirm`; if
+     it does not, no revert is armed, so report that rather than carrying on
+     as if it were.
+   - Keep the order load → confirm → save, and never save before the
+     confirm. On a timeout the router's default action
+     (`system config-management commit-confirm action`, default `reboot`)
+     reboots into the **saved** `config.boot`; saving the restored
+     configuration first would make the "revert" boot into it. With action
+     `reload` the router reloads the previous configuration instead of
+     rebooting.
+   - Pick a confirm time that covers the reconnect after the new
+     configuration is applied, plus the reboot if the timer fires (the
+     unit is then offline for the length of a boot).
+   - A restore that changes `service https` is committed after the router
+     answers (the answer says so). A `confirm` sent at once can arrive before
+     the timer exists and get `No confirm pending`; wait a few seconds and
+     retry the `confirm` in that case.
+
+   **Router (open):**
+   - Refuse unknown fields in `/config-file` (and the other endpoints) with
+     `400`, so a misspelled `confirm_time` fails the task instead of
+     silently dropping the safety net.
+   - The `confirm` answer carries a stray
+     `_read_tmp_log_entry: … /tmp/commit-rev-entry` message before
+     `Reboot timer stopped` (seen with `commit-revisions` configured). The
+     confirm works; the commit-log entry for the confirmed commit may be
+     missing. Investigate.
 6. **Reboot: acknowledge, then reboot.** `/reboot` `now` reboots before its
    answer gets back, so the cloud reads a timeout as success. The router
    should answer "rebooting" and reboot a few seconds later; the cloud can
@@ -2280,8 +2413,8 @@ manual switch is the practical fallback.)
 
 ## Appendix A — Defects to fix alongside (igos-cloud-proxy)
 
-Status 2026-12-02: the items below are fixed in igos-cloud-proxy
-(`dev/jf-fips-cryptography`) unless noted.
+Status 2026-12-17: the items below are fixed in igos-cloud-proxy `main`, and
+in the running image, unless noted.
 
 - ~~`EmptyCommand.execute` raises `AttributeError` when `keepAlive` /
   `nextPollDelay` are omitted~~ — fixed.
