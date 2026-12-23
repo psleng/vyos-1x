@@ -29,6 +29,7 @@ from vyos.configdict import is_node_changed
 from vyos.configverify import verify_vrf
 from vyos.configverify import verify_pki_openssh_key
 from vyos.defaults import config_files
+from vyos.defaults import config_status
 from vyos import fips
 from vyos.utils.process import call
 from vyos.utils.process import cmd
@@ -277,8 +278,12 @@ def apply(ssh):
     else:
         cmd('systemctl stop ssh-tpm-agent.socket ssh-tpm-agent.service', raising=ConfigError)
 
+    # Boot config writes this marker after the commit. Queue SSH startup here;
+    # the ssh@ unit waits for the marker before starting sshd, avoiding a
+    # deadlock where the commit waits for SSH and SSH waits for the commit.
+    no_block = '--no-block ' if not os.path.exists(config_status) else ''
     for vrf in ssh['vrf']:
-        call(f'systemctl {systemd_action} ssh@{vrf}.service')
+        call(f'systemctl {no_block}{systemd_action} ssh@{vrf}.service')
 
     # Call dependents (e.g., serial ports running ssh server)
     call_dependents()
