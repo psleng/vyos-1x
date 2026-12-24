@@ -11,13 +11,25 @@
       <children>
         <leafNode name="certificate">
           <properties>
-            <help>Certificate</help>
+            <help>Certificate with a regular private key</help>
+            <completionHelp>
+              <path>pki certificate</path>
+            </completionHelp>
+            <valueHelp>
+              <format>txt</format>
+              <description>Certificate name</description>
+            </valueHelp>
+          </properties>
+        </leafNode>
+        <leafNode name="tpm-certificate">
+          <properties>
+            <help>Certificate with TPM-backed private key</help>
             <completionHelp>
               <script>${vyos_completion_dir}/list_pki_with_tpm.py --selector cert</script>
             </completionHelp>
             <valueHelp>
               <format>txt</format>
-              <description>Certificate name</description>
+              <description>TPM Certificate name</description>
             </valueHelp>
           </properties>
         </leafNode>
