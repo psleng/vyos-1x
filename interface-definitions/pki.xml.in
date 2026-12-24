@@ -118,6 +118,22 @@
             </children>
           </node>
           #include <include/pki/cli-revoke.xml.i>
+          <leafNode name="backend">
+            <properties>
+              <help>Special backend types; tpm-pkcs11</help>
+              <completionHelp>
+                <list>tpm-pkcs11</list>
+              </completionHelp>
+            </properties>
+          </leafNode>
+          <leafNode name="label-name">
+            <properties>
+              <help>The label-name defined when generating tpm2-pkcs11 key</help>
+              <completionHelp>
+                <list>&lt;labelname&gt;</list>
+              </completionHelp>
+            </properties>
+          </leafNode>
         </children>
       </tagNode>
       <tagNode name="dh">
@@ -161,6 +177,22 @@
               #include <include/pki/password-protected.xml.i>
             </children>
           </node>
+          <leafNode name="backend">
+            <properties>
+              <help>Special backend types; tpm-pkcs11</help>
+              <completionHelp>
+                <list>tpm-pkcs11</list>
+              </completionHelp>
+            </properties>
+          </leafNode>
+          <leafNode name="label-name">
+            <properties>
+              <help>The label-name defined when generating tpm2-pkcs11 key</help>
+              <completionHelp>
+                <list>&lt;labelname&gt;</list>
+              </completionHelp>
+            </properties>
+          </leafNode>
         </children>
       </tagNode>
       <tagNode name="openssh">

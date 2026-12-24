@@ -225,6 +225,7 @@ def install_certificate(
         cert_pem = ''.join(encode_certificate(cert).strip().split('\n')[1:-1])
         config_paths.append(f"{base} certificate '{cert_pem}'")
 
+
     if private_key:
         key_pem = ''.join(
             encode_private_key(private_key, passphrase=key_passphrase)
@@ -236,7 +237,6 @@ def install_certificate(
             config_paths.append(f'{base} private password-protected')
 
     install_into_config(conf, config_paths)
-
 
 def install_crl(ca_name, crl):
     # Show/install conf commands for crl
@@ -330,7 +330,7 @@ def install_wireguard_key(interface, private_key, public_key, tpm_enabled=None):
 
     # Check if we are running in a config session - if yes, we can directly write to the CLI
     if tpm_enabled:
-        private_key_path = "/config/auth/wireguard/"
+        private_key_path = f"{auth_dir}/wireguard/"
         install_into_config(
             conf, [f"interfaces wireguard {interface} private-key-tpm '{private_key}'"]
         )
@@ -386,6 +386,7 @@ def write_file(filename, contents):
 
 
 # Generation functions
+
 def generate_private_key():
     from vyos.fips import fips_enabled
 
@@ -592,9 +593,11 @@ def generate_ca_certificate_sign(name, ca_name, install=False, file=False):
         curr_line = ''
         while True:
             curr_line = input().strip()
-            if not curr_line or curr_line == CERT_REQ_END:
+            if not curr_line:
                 break
             lines.append(curr_line)
+            if curr_line == CERT_REQ_END:
+                break
 
         if not lines:
             print('Aborted')
@@ -676,9 +679,11 @@ def generate_certificate_sign(name, ca_name, install=False, file=False):
         curr_line = ''
         while True:
             curr_line = input().strip()
-            if not curr_line or curr_line == CERT_REQ_END:
+            if not curr_line:
                 break
             lines.append(curr_line)
+            if curr_line == CERT_REQ_END:
+                break
 
         if not lines:
             print('Aborted')

@@ -65,6 +65,126 @@
               </tagNode>
             </children>
           </node>
+          <node name="ca">
+            <properties>
+              <help>Generate a TPM-backed certificate authority</help>
+            </properties>
+            <children>
+              <node name="self-signed">
+                <properties>
+                  <help>Generate a self-signed TPM-backed CA certificate</help>
+                </properties>
+                <children>
+                  <tagNode name="file">
+                    <properties>
+                      <help>Write the CA certificate and TPM key to the given file name</help>
+                      <completionHelp>
+                        <list>&lt;name&gt;</list>
+                      </completionHelp>
+                    </properties>
+                    <command>${vyos_op_scripts_dir}/tpm_pki.py generate_tpm --tpm-pki-type ca --name "$6" --self-sign --file</command>
+                  </tagNode>
+                </children>
+              </node>
+              <tagNode name="sign">
+                <properties>
+                  <help>Generate a CA signed by an existing TPM CA with this name</help>
+                </properties>
+                <children>
+                  <tagNode name="file">
+                    <properties>
+                      <help>Write the signed CA certificate and TPM key to the given file name</help>
+                      <completionHelp>
+                        <list>&lt;name&gt;</list>
+                      </completionHelp>
+                    </properties>
+                    <command>${vyos_op_scripts_dir}/tpm_pki.py generate_tpm --tpm-pki-type ca --name "$7" --sign "$5" --file</command>
+                  </tagNode>
+                </children>
+              </tagNode>
+            </children>
+          </node>
+          <node name="pkcs11">
+            <properties>
+              <help>Generate tpm2-pkcs11 related object</help>
+            </properties>
+            <children>
+              <node name="key-pair">
+                <properties>
+                  <help>Generate a key-pair</help>
+                </properties>
+                <children>
+                  <tagNode name="label-name">
+                    <properties>
+                      <help>Write key using specified name as label to reference in tpm2 pkcs11</help>
+                      <completionHelp>
+                        <list>&lt;labelname&gt;</list>
+                      </completionHelp>
+                    </properties>
+                    <command>${vyos_op_scripts_dir}/tpm_pki.py generate_tpm --tpm-pki-type pkcs11_key --name "$6"</command>
+                  </tagNode>
+                </children>
+              </node>
+              <node name="certificate">
+                <properties>
+                  <help>Generate certificate and tpm private key pair</help>
+                </properties>
+                <children>
+                  <node name="self-signed">
+                    <properties>
+                      <help>Generate self-signed certificate and tpm private key pair</help>
+                    </properties>
+                    <children>
+                      <tagNode name="label-name">
+                        <properties>
+                          <help>Use specified name as label to reference certificate and key in tpm2 pkcs11</help>
+                          <completionHelp>
+                            <list>&lt;labelname&gt;</list>
+                          </completionHelp>
+                        </properties>
+                        <command>${vyos_op_scripts_dir}/tpm_pki.py generate_tpm --tpm-pki-type pkcs11_cert --name "$7" --self-sign</command>
+                        <children>
+                          <leafNode name="install">
+                            <properties>
+                              <help>Optional flag to generate command or install in conf mode when used alongside set</help>
+                            </properties>
+                            <command>${vyos_op_scripts_dir}/tpm_pki.py generate_tpm --tpm-pki-type pkcs11_cert --name "$7" --self-sign --install</command>
+                          </leafNode>
+                        </children>
+                      </tagNode>
+                    </children>
+                  </node>
+                  <tagNode name="sign">
+                    <properties>
+                      <help>Sign generated certificate with specified CA certificate</help>
+                      <completionHelp>
+                        <list>&lt;CA-certificate&gt;</list>
+                      </completionHelp>
+                    </properties>
+                    <children>
+                      <tagNode name="label-name">
+                        <properties>
+                          <help>Use specified name as label to reference certificate and key in tpm2 pkcs11</help>
+                          <completionHelp>
+                            <list>&lt;labelname&gt;</list>
+                          </completionHelp>
+                        </properties>
+                        <command>${vyos_op_scripts_dir}/tpm_pki.py generate_tpm --tpm-pki-type pkcs11_cert --sign "$6" --name "$8"</command>
+                        <children>
+                          <leafNode name="install">
+                            <properties>
+                              <help>Optional flag to generate command or install in conf mode when used alongside set</help>
+                            </properties>
+                            <command>${vyos_op_scripts_dir}/tpm_pki.py generate_tpm --tpm-pki-type pkcs11_cert --sign "$6" --name "$8" --install</command>
+                          </leafNode>
+                        </children>
+                      </tagNode>
+                    </children>
+                  </tagNode>
+                </children>
+              </node>
+            </children>
+          </node>
         </children>
       </node>
     </children>

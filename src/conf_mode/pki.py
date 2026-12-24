@@ -441,6 +441,27 @@ def verify(pki):
                 if not is_valid_certificate(cert_conf['certificate']):
                     raise ConfigError(f'Invalid certificate on certificate "{name}"')
 
+            # For strongswan tpm-pkcs11 config, need both backend to specify using it and the label name, not the private key
+            if 'backend' in cert_conf:
+                backend = cert_conf['backend']
+
+                if backend == 'tpm-pkcs11':
+                    if 'private' in cert_conf and 'key' in cert_conf['private']:
+                        raise ConfigError(
+                            f'Certificate "{name}" implemented with tpm-pkcs11 should not specify PEM private key'
+                        )
+                    elif 'label_name' in cert_conf:
+                        label_name = cert_conf['label_name']
+                    else:
+                        raise ConfigError(
+                            f'PKCS#11 label missing for certificate "{name}"'
+                        )
+                elif 'label_name' in cert_conf:
+                    raise ConfigError(
+                        f'Certificate "{name}" specifies label-name '
+                        'without the tpm-pkcs11 backend'
+                    )
+
             if 'private' in cert_conf and 'key' in cert_conf['private']:
                 private = cert_conf['private']
                 protected = 'password_protected' in private
@@ -498,9 +519,32 @@ def verify(pki):
                 if not is_valid_public_key(key_conf['public']['key']):
                     raise ConfigError(f'Invalid public key on key-pair "{name}"')
 
+            # For strongswan tpm-pkcs11 config, need both backend to specify using it and the label name, not the private key
+            if 'backend' in key_conf:
+                backend = key_conf['backend']
+
+                if backend == 'tpm-pkcs11':
+                    if 'private' in key_conf and 'key' in key_conf['private']:
+                        raise ConfigError(
+                            f'Key-pair "{name}" implemented with tpm-pkcs11 should not specify PEM private key'
+                        )
+                    elif 'label_name' in key_conf:
+                        label_name = key_conf['label_name']
+                    else:
+                        raise ConfigError(
+                            f'PKCS#11 label missing for key-pair "{name}"'
+                        )
+
+            elif 'label_name' in key_conf:
+                raise ConfigError(
+                    f'Key-pair "{name}" specifies label-name '
+                    'without the tpm-pkcs11 backend'
+                )
+
             if 'private' in key_conf and 'key' in key_conf['private']:
                 private = key_conf['private']
                 protected = 'password_protected' in private
+
                 if not is_valid_private_key(private['key'], protected):
                     raise ConfigError(f'Invalid private key on key-pair "{name}"')
 
