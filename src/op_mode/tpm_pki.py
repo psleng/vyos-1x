@@ -801,7 +801,6 @@ def generate_tpm_pkcs11_certificate_sign(name, ca_name, install=False):
         print('Error: Could not generate CSR required for certificate')
         return False
 
-    # render(cfg_path, TMPL_PKCS11_CSR, data)
     render(cfg_path, TMPL_CERT, data)
 
     ca_passphrase = ask_input(
