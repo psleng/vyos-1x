@@ -1,0 +1,265 @@
+<?xml version="1.0"?>
+<!-- igOS GPS / GNSS position service (see docs/igos-wwan-gps-design.md).
+     Source-agnostic: the fix comes from a WWAN modem's GNSS receiver or a
+     dedicated serial/USB GPS receiver; gpsd serves it locally and an exporter
+     can stream it off-box as NMEA or TAIP.
+-->
+<interfaceDefinition>
+  <node name="service">
+    <children>
+      <node name="gps" owner="${vyos_conf_scripts_dir}/service_gps.py">
+        <properties>
+          <help>GPS/GNSS position service</help>
+          <!-- after interfaces wwan (350), before service ntp (900) -->
+          <priority>890</priority>
+        </properties>
+        <children>
+          <node name="source">
+            <properties>
+              <help>GPS position source (auto-discovered when unset)</help>
+            </properties>
+            <children>
+              <leafNode name="auto">
+                <properties>
+                  <help>Automatically discover a GPS source (default)</help>
+                  <valueless/>
+                </properties>
+              </leafNode>
+              <tagNode name="wwan">
+                <properties>
+                  <help>Use the GNSS receiver of a cellular modem</help>
+                  <completionHelp>
+                    <script>cd /sys/class/net; if compgen -G "wwan*" > /dev/null; then ls -d wwan*; fi</script>
+                  </completionHelp>
+                  <valueHelp>
+                    <format>wwanN</format>
+                    <description>Wireless Wide Area Network interface name</description>
+                  </valueHelp>
+                  <constraint>
+                    <regex>wwan[0-9]+</regex>
+                  </constraint>
+                  <constraintErrorMessage>Wireless Modem interface must be named wwanN</constraintErrorMessage>
+                </properties>
+                <children>
+                  <leafNode name="at-profile">
+                    <properties>
+                      <help>Modem AT command profile used to enable the NMEA stream</help>
+                      <completionHelp>
+                        <list>LN920A FN920C04</list>
+                      </completionHelp>
+                      <valueHelp>
+                        <format>txt</format>
+                        <description>AT profile name (default: selected from modem model)</description>
+                      </valueHelp>
+                      <constraint>
+                        <regex>[-_a-zA-Z0-9.]{1,64}</regex>
+                      </constraint>
+                      <constraintErrorMessage>AT profile name may only contain alphanumerics, dash, underscore and dot</constraintErrorMessage>
+                    </properties>
+                  </leafNode>
+                  <leafNode name="nmea-sentences">
+                    <properties>
+                      <help>NMEA sentences to enable on the modem (default: all)</help>
+                      <completionHelp>
+                        <list>gga gll gsa gsv rmc vtg</list>
+                      </completionHelp>
+                      <valueHelp>
+                        <format>gga</format>
+                        <description>Global positioning system fix data</description>
+                      </valueHelp>
+                      <valueHelp>
+                        <format>gll</format>
+                        <description>Geographic position, latitude/longitude</description>
+                      </valueHelp>
+                      <valueHelp>
+                        <format>gsa</format>
+                        <description>GNSS DOP and active satellites</description>
+                      </valueHelp>
+                      <valueHelp>
+                        <format>gsv</format>
+                        <description>GNSS satellites in view</description>
+                      </valueHelp>
+                      <valueHelp>
+                        <format>rmc</format>
+                        <description>Recommended minimum specific GNSS data</description>
+                      </valueHelp>
+                      <valueHelp>
+                        <format>vtg</format>
+                        <description>Course over ground and ground speed</description>
+                      </valueHelp>
+                      <constraint>
+                        <regex>(gga|gll|gsa|gsv|rmc|vtg)</regex>
+                      </constraint>
+                      <multi/>
+                    </properties>
+                  </leafNode>
+                </children>
+              </tagNode>
+              <leafNode name="device">
+                <properties>
+                  <help>Use a dedicated serial/USB GPS receiver</help>
+                  <completionHelp>
+                    <script>ls -d /dev/ttyUSB* /dev/ttyACM* /dev/ttyS* /dev/serial/by-id/* 2>/dev/null</script>
+                  </completionHelp>
+                  <valueHelp>
+                    <format>path</format>
+                    <description>Device path (e.g. /dev/ttyACM0, /dev/serial/by-id/...)</description>
+                  </valueHelp>
+                  <constraint>
+                    <regex>/dev/[a-zA-Z0-9_][-_a-zA-Z0-9./:+]*</regex>
+                  </constraint>
+                  <constraintErrorMessage>GPS device must be a path under /dev/</constraintErrorMessage>
+                </properties>
+              </leafNode>
+            </children>
+          </node>
+          <leafNode name="listen-address">
+            <properties>
+              <help>Local IP address for the gpsd listener</help>
+              <completionHelp>
+                <script>${vyos_completion_dir}/list_local_ips.sh --both</script>
+              </completionHelp>
+              <valueHelp>
+                <format>ipv4</format>
+                <description>IPv4 address to listen for gpsd clients</description>
+              </valueHelp>
+              <valueHelp>
+                <format>ipv6</format>
+                <description>IPv6 address to listen for gpsd clients</description>
+              </valueHelp>
+              <constraint>
+                <validator name="ip-address"/>
+              </constraint>
+            </properties>
+            <defaultValue>127.0.0.1</defaultValue>
+          </leafNode>
+          #include <include/port-number.xml.i>
+          <leafNode name="port">
+            <properties>
+              <help>gpsd TCP port</help>
+            </properties>
+            <defaultValue>2947</defaultValue>
+          </leafNode>
+          <node name="stream">
+            <properties>
+              <help>Stream position data off-box</help>
+            </properties>
+            <children>
+              <leafNode name="format">
+                <properties>
+                  <help>Output encoding of the position stream</help>
+                  <completionHelp>
+                    <list>nmea taip</list>
+                  </completionHelp>
+                  <valueHelp>
+                    <format>nmea</format>
+                    <description>Raw NMEA-0183 sentences</description>
+                  </valueHelp>
+                  <valueHelp>
+                    <format>taip</format>
+                    <description>Trimble ASCII Interface Protocol (fleet/AVL)</description>
+                  </valueHelp>
+                  <constraint>
+                    <regex>(nmea|taip)</regex>
+                  </constraint>
+                </properties>
+                <defaultValue>nmea</defaultValue>
+              </leafNode>
+              <leafNode name="listen-address">
+                <properties>
+                  <help>Local IP address for the stream listener</help>
+                  <completionHelp>
+                    <script>${vyos_completion_dir}/list_local_ips.sh --both</script>
+                  </completionHelp>
+                  <valueHelp>
+                    <format>ipv4</format>
+                    <description>IPv4 address to listen for stream clients</description>
+                  </valueHelp>
+                  <valueHelp>
+                    <format>ipv6</format>
+                    <description>IPv6 address to listen for stream clients</description>
+                  </valueHelp>
+                  <constraint>
+                    <validator name="ip-address"/>
+                  </constraint>
+                </properties>
+              </leafNode>
+              #include <include/port-number.xml.i>
+              <leafNode name="port">
+                <properties>
+                  <help>Stream listener TCP port</help>
+                </properties>
+                <defaultValue>10110</defaultValue>
+              </leafNode>
+              <leafNode name="interval">
+                <properties>
+                  <help>Interval between position reports (downsample from 1 Hz)</help>
+                  <valueHelp>
+                    <format>u32:1-3600</format>
+                    <description>Interval in seconds</description>
+                  </valueHelp>
+                  <constraint>
+                    <validator name="numeric" argument="--range 1-3600"/>
+                  </constraint>
+                  <constraintErrorMessage>Interval must be between 1 and 3600 seconds</constraintErrorMessage>
+                </properties>
+                <defaultValue>1</defaultValue>
+              </leafNode>
+              <tagNode name="remote">
+                <properties>
+                  <help>Remote fleet back-end to push the stream to</help>
+                  <valueHelp>
+                    <format>ipv4</format>
+                    <description>IPv4 address of the remote host</description>
+                  </valueHelp>
+                  <valueHelp>
+                    <format>ipv6</format>
+                    <description>IPv6 address of the remote host</description>
+                  </valueHelp>
+                  <valueHelp>
+                    <format>hostname</format>
+                    <description>Fully qualified domain name of the remote host</description>
+                  </valueHelp>
+                  <constraint>
+                    <validator name="ip-address"/>
+                    <validator name="fqdn"/>
+                  </constraint>
+                </properties>
+                <children>
+                  #include <include/port-number.xml.i>
+                </children>
+              </tagNode>
+            </children>
+          </node>
+          <node name="time">
+            <properties>
+              <help>Use GPS as a fallback time source for the system clock</help>
+            </properties>
+            <children>
+              <leafNode name="stratum">
+                <properties>
+                  <help>Stratum of the GPS reference clock</help>
+                  <valueHelp>
+                    <format>u32:1-15</format>
+                    <description>Stratum (high value so real NTP servers are preferred)</description>
+                  </valueHelp>
+                  <constraint>
+                    <validator name="numeric" argument="--range 1-15"/>
+                  </constraint>
+                  <constraintErrorMessage>Stratum must be between 1 and 15</constraintErrorMessage>
+                </properties>
+                <defaultValue>10</defaultValue>
+              </leafNode>
+              <leafNode name="step-at-boot">
+                <properties>
+                  <help>Step the clock once at boot if it is far off</help>
+                  <valueless/>
+                </properties>
+              </leafNode>
+            </children>
+          </node>
+        </children>
+      </node>
+    </children>
+  </node>
+</interfaceDefinition>
