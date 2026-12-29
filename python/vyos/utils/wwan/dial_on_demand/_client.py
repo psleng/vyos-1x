@@ -39,4 +39,9 @@ async def open_client_with_retry(interface, connect_timeout=20.0, poll=0.5):
             logger.info(
                 'WWAN manager not ready yet (%s); retrying connect for %s',
                 exc, interface)
-            await asyncio.sleep(poll)
+        except BaseException:
+            # Cancellation (e.g. caller's wait_for timeout) or an unexpected
+            # error: don't leak the partially opened bus connection.
+            await client.close()
+            raise
+        await asyncio.sleep(poll)

@@ -37,7 +37,9 @@ def get_failover_interfaces(config=None):
                                       key_mangling=('-', '_'),
                                       get_first_key=True)
     ifaces = set()
-    for route_conf in (failover.get('route') or {}).values():
+    route_confs = list((failover.get('route') or {}).values())
+    route_confs += list((failover.get('route6') or {}).values())
+    for route_conf in route_confs:
         for ifname in (route_conf.get('dhcp_interface') or {}):
             ifaces.add(ifname)
         for nh_conf in (route_conf.get('next_hop') or {}).values():
