@@ -253,7 +253,12 @@ def wrap_vrf(command, vrf):
 
 def is_route_exists(ip_args):
     """Check if route with expected gateway, dev and metric exists"""
-    rc, data = rc_cmd(f'ip --json route show {ip_args}')
+    # `ip route add/del` infer the family from the prefix, `ip route show`
+    # does not: without -6 an IPv6 route is never listed. `show` also rejects
+    # `onlink` (a route flag, not a selector), so drop it from the match.
+    show_args = ' '.join(a for a in ip_args.split() if a != 'onlink')
+    fam = '-6 ' if ':' in ip_args.split()[0] else ''
+    rc, data = rc_cmd(f'ip {fam}--json route show {show_args}')
     if rc == 0:
         data = json.loads(data)
         if len(data) > 0:

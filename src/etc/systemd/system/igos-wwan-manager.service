@@ -62,6 +62,11 @@ After=dbus.service ModemManager.service
 [Service]
 Type=simple
 ExecStart=/usr/bin/python3 /usr/lib/python3/dist-packages/vyos/utils/wwan/interfaces_wwan_main.py
+# Runs after every stop, including a crash: withdraw any carrier prefix and
+# default route still advertised on ipv6-bridging LANs, so hosts never keep
+# a dead route.  LAN ULA prefixes stay advertised by
+# igos-wwan-lan-radvd@<wwan>.service.  Failure must not block the stop.
+ExecStopPost=-/usr/bin/python3 /usr/lib/python3/dist-packages/vyos/utils/wwan/interfaces_wwan_bridging_radvd.py --manager-stopped
 Restart=on-failure
 RestartSec=30
 # Backstop for graceful stop.  On SIGTERM the manager runs an in-process

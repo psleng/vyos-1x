@@ -31,6 +31,7 @@ except ModuleNotFoundError:
 
 from vyos.utils.wwan import interfaces_wwan_state_machine as state_machine
 from vyos.utils.wwan.bearer_lease import BearerLeaseRegistry
+from vyos.utils.wwan.connection_manager import ConnectionManager
 from vyos.utils.wwan.interfaces_wwan_config import InterfaceConfig
 from vyos.utils.wwan.interfaces_wwan_state_machine import ModemEvent
 from vyos.utils.wwan.interfaces_wwan_state_machine import ModemState
@@ -339,3 +340,96 @@ class TestBearerPathValidation(TestCase):
                     '/org/freedesktop/ModemManager1/Modem/0'):
             self.assertFalse(state_machine.is_valid_bearer_path(bad),
                              msg=f'{bad!r} should be invalid')
+
+
+class TestNoConcurrentApnCascade(TestCase):
+    """A failed attempt takes MM CONNECTING -> REGISTERED; while that attempt
+    (or the failed-state retry running it) is in flight, the event must not
+    start a second cascade or leave FAILED (which cancels the retry)."""
+
+    def _fsm(self, fsm_state, depth=0, retry_started=0.0):
+        fsm = ModemStateMachine.__new__(ModemStateMachine)
+        fsm.interface_number = 0
+        fsm.machine = SimpleNamespace(current_state=fsm_state)
+        fsm._admin_disabled = False
+        fsm._sim_switch_in_progress = False
+        fsm.initial_configuration_in_progress = False
+        fsm.connection_mode = 'always-on'
+        fsm.user_disconnected = False
+        fsm._apn_cascade_depth = depth
+        fsm._failed_retry_operation_started_at = retry_started
+        fsm._ensure_network_time_started = Mock()
+        fsm.transition = Mock()
+        fsm._safe_create_task = Mock(side_effect=lambda coro, **_kw: coro.close())
+        return fsm
+
+    def test_failed_retry_in_flight_is_left_alone(self):
+        fsm = self._fsm(ModemState.FAILED.value, retry_started=100.0)
+        fsm.handle_modem_event(8, None)
+        fsm.transition.assert_not_called()
+        fsm._safe_create_task.assert_not_called()
+
+    def test_cascade_in_flight_is_left_alone(self):
+        fsm = self._fsm(ModemState.CONNECTING.value, depth=1)
+        fsm.handle_modem_event(8, None)
+        fsm._safe_create_task.assert_not_called()
+
+    def test_stale_failed_state_still_restarts_when_idle(self):
+        fsm = self._fsm(ModemState.FAILED.value)
+        fsm.handle_modem_event(8, None)
+        fsm._safe_create_task.assert_called_once()
+
+    def test_service_option_not_subscribed_tries_next_apn(self):
+        classify = ConnectionManager._classify_connect_failure
+        self.assertEqual(classify(Exception(
+            'Requested service option not subscribed')), 'apn_rejected')
+        self.assertEqual(classify(Exception(
+            'Service option not supported')), 'apn_rejected')
+        self.assertEqual(classify(Exception(
+            'Roaming not allowed')), 'connection_failed')
+
+
+class TestPassthroughOwnProbes(IsolatedAsyncioTestCase):
+    """With ip-passthrough the replies to the router's own pings are routed
+    to the LAN device, so the pings say nothing about the bearer."""
+
+    def _fsm(self, passthrough_active):
+        fsm = ModemStateMachine.__new__(ModemStateMachine)
+        fsm.interface_number = 0
+        fsm.connection_mode = 'always-on'
+        fsm.bearer_path = '/org/freedesktop/ModemManager1/Bearer/1'
+        fsm._passthrough = SimpleNamespace(
+            cfg=SimpleNamespace(is_active=lambda: passthrough_active))
+        fsm._test_connectivity = AsyncMock()
+        return fsm
+
+    async def test_signal_failover_cross_check_is_inconclusive(self):
+        fsm = self._fsm(passthrough_active=True)
+        self.assertTrue(await fsm._quick_connectivity_ok())
+        fsm._test_connectivity.assert_not_awaited()
+
+    def test_probes_usable_without_passthrough(self):
+        self.assertFalse(self._fsm(passthrough_active=False)._own_probes_unreachable())
+
+
+class TestConnectivityEvaluation(TestCase):
+    """An untested family must not count as working."""
+
+    def _eval(self, v4, v6, test_ipv6=False, require_both=False):
+        fsm = ModemStateMachine.__new__(ModemStateMachine)
+        fsm.interface_number = 0
+        results = {
+            'ipv4': {'tested': True, 'success': v4, 'details': ['8.8.8.8']},
+            'ipv6': {'tested': test_ipv6, 'success': v6,
+                     'details': ['2001:4860:4860::8888'] if test_ipv6 else []},
+        }
+        return fsm._evaluate_connectivity_results(results, require_both, True, test_ipv6)
+
+    def test_default_ipv4_only_failure_is_detected(self):
+        self.assertFalse(self._eval(v4=False, v6=False))
+        self.assertTrue(self._eval(v4=True, v6=False))
+
+    def test_either_family_or_both(self):
+        self.assertTrue(self._eval(v4=False, v6=True, test_ipv6=True))
+        self.assertFalse(self._eval(v4=False, v6=True, test_ipv6=True,
+                                    require_both=True))

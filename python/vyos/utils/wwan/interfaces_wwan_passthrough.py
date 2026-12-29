@@ -43,12 +43,27 @@ REACQUIRE_BOUNCE_SETTLE_S = 1.0
 # storm the downstream port down/up.
 REACQUIRE_BOUNCE_MIN_INTERVAL_S = 15
 
+# Extra attempts a deprecation-RA burst may use to ride out a brief loss of
+# the LAN port's link-local address (the reacquire bounce above).
+DEPRECATION_RA_EXTRA_ATTEMPTS = 5
+
 # Safety-net: how often the reconcile loop re-checks that dnsmasq is actually
 # running.  Covers a downstream LAN port that appears AFTER the bearer
 # connected (dnsmasq --bind-interfaces cannot start on a missing netdev) or a
 # dnsmasq that died.  Fixed cadence — the downstream is a single physical
 # port, so this corrective path is rare.
 RECONCILE_INTERVAL_S = 15
+
+# No-carrier lease: while the bearer is down the downstream device gets an
+# address next to the management address (in its /30, no gateway, no DNS) so
+# it can still reach the router.  Short, so a device that misses the
+# DHCPFORCERENEW / LAN bounce moves to the carrier IP within a minute of the
+# bearer returning (it renews at T1 and is NAKed); a shorter configured
+# lease-time wins, for devices that rely on renewals.
+NO_CARRIER_LEASE_S = 120
+# Lifetime of the management /64 advertised to the downstream device (SLAAC,
+# router lifetime 0 without a carrier).
+MGMT_V6_PREFIX_LIFETIME = 3600
 
 # Policy-routing table id used to forward inbound traffic for the carrier IP
 # from wwan<N> to the downstream LAN interface.  Per-instance to allow
@@ -226,6 +241,99 @@ def _v4_pool_for(carrier_ipv4: str,
     return carrier_ipv4, carrier_ipv4, '255.255.255.252'
 
 
+def _no_carrier_pool_v4(mgmt_v4_ip: str) -> Optional[tuple[str, str, str]]:
+    """Address to lease the downstream device while there is no carrier.
+
+    The smallest subnet (/30 or wider) in which the management address is a
+    host; the device gets the first other host.  Returns (offer, netmask,
+    router address with that prefix), or None without a v4 management IP.
+    """
+    if not mgmt_v4_ip:
+        return None
+    try:
+        ip = ipaddress.IPv4Address(mgmt_v4_ip)
+    except ValueError:
+        return None
+    for plen in range(30, 0, -1):
+        net = ipaddress.IPv4Network(f'{ip}/{plen}', strict=False)
+        if ip in (net.network_address, net.broadcast_address):
+            continue
+        offer = next(h for h in net.hosts() if h != ip)
+        return str(offer), str(net.netmask), f'{ip}/{plen}'
+    return None
+
+
+def _mgmt_v6_net(mgmt_v6_ip: str) -> Optional[str]:
+    """The /64 holding the IPv6 management address, or None."""
+    if not mgmt_v6_ip:
+        return None
+    try:
+        ip = ipaddress.IPv6Address(mgmt_v6_ip)
+    except ValueError:
+        return None
+    if ip.is_link_local:
+        return None
+    return str(ipaddress.IPv6Network(f'{ip}/64', strict=False))
+
+
+def _mgmt_v6_shadow(mgmt_v6_ip: str) -> Optional[str]:
+    """A /64 address next to the IPv6 management address ('<net>::2/64'
+    for the default '::1'), or None."""
+    net = _mgmt_v6_net(mgmt_v6_ip)
+    if not net:
+        return None
+    ip = ipaddress.IPv6Address(mgmt_v6_ip)
+    network = ipaddress.IPv6Network(net)
+    for candidate in (ip + 1, ip - 1):
+        if candidate in network and candidate != network.network_address:
+            return f'{candidate}/64'
+    return None
+
+
+def _iface_has_v6_prefix(iface: str, net: str,
+                         if_inet6: Path = Path('/proc/net/if_inet6')) -> bool:
+    """True when *iface* holds an address of *net* with *net*'s length."""
+    network = ipaddress.IPv6Network(net)
+    try:
+        lines = if_inet6.read_text().splitlines()
+    except OSError:
+        return False
+    for line in lines:
+        fields = line.split()
+        if len(fields) != 6 or fields[5] != iface:
+            continue
+        try:
+            addr = ipaddress.IPv6Address(int(fields[0], 16))
+            plen = int(fields[2], 16)
+        except ValueError:
+            continue
+        if plen == network.prefixlen and addr in network:
+            return True
+    return False
+
+
+def _iface_link_locals(iface: str,
+                       if_inet6: Path = Path('/proc/net/if_inet6')) -> list[str]:
+    """The fe80::/10 addresses on *iface*, as '<addr>/<plen>'."""
+    try:
+        lines = if_inet6.read_text().splitlines()
+    except OSError:
+        return []
+    found = []
+    for line in lines:
+        fields = line.split()
+        if len(fields) != 6 or fields[5] != iface:
+            continue
+        try:
+            addr = ipaddress.IPv6Address(int(fields[0], 16))
+            plen = int(fields[2], 16)
+        except ValueError:
+            continue
+        if addr.is_link_local:
+            found.append(f'{addr}/{plen}')
+    return found
+
+
 # ---------------------------------------------------------------------------
 # manager
 # ---------------------------------------------------------------------------
@@ -304,7 +412,23 @@ class PassthroughManager:
         # would steal the carrier-gateway next-hop from wwan<N>.
         # Stored as 'addr/prefix' strings for symmetric add/del.
         self._shadow_v4: Optional[str] = None  # e.g. '10.64.179.125/30'
+        self._shadow_v4_host_scope: bool = False
         self._shadow_v6: Optional[str] = None  # e.g. '2605:b100:112:136c::1/64'
+
+        # True while the carrier handoff is installed (apply() with a carrier
+        # IP succeeded); False after teardown().  While False and passthrough
+        # is configured, dnsmasq serves the no-carrier lease instead.
+        self._carrier_active: bool = False
+        self._no_carrier_active: bool = False
+        # Management address with the no-carrier /30 mask, so dnsmasq has a
+        # subnet for the no-carrier dhcp-range (e.g. '192.168.200.1/30').
+        self._no_carrier_shadow_v4: Optional[str] = None
+        # /64 companion of the management address (the default one is a
+        # /128): dnsmasq only advertises a prefix the port holds an address
+        # of that length in, and it brings the on-link route for SLAAC hosts.
+        self._mgmt_shadow_v6: Optional[str] = None
+        # Interface whose leftover helper addresses were already reaped.
+        self._reaped_iface: Optional[str] = None
 
         # Safety-net reconcile task + cached apply() args for replay when the
         # downstream LAN port appears late or dnsmasq dies (no netlink watch
@@ -324,6 +448,55 @@ class PassthroughManager:
 
     def _leases_path(self) -> Path:
         return RUN_DIR / f'passthru-{self.cfg.interface}.leases'
+
+    def _addrs_path(self) -> Path:
+        return RUN_DIR / f'passthru-{self.cfg.interface}.addrs'
+
+    # ── helper-address bookkeeping ──────────────────────────────────────
+    # The carrier-subnet shadows and the no-carrier /30 are added by this
+    # process only, but outlive it: a restarted manager starts with empty
+    # state and would leave a previous carrier's shadow on the port forever.
+    # Record them under /run (cleared with the addresses on reboot) and let
+    # the next instance remove leftovers before it adds its own.
+    def _recorded_addrs(self) -> list[str]:
+        try:
+            return self._addrs_path().read_text().split()
+        except OSError:
+            return []
+
+    def _write_recorded_addrs(self, addrs: list[str]) -> None:
+        try:
+            RUN_DIR.mkdir(parents=True, exist_ok=True)
+            self._addrs_path().write_text(''.join(f'{a}\n' for a in addrs))
+        except OSError as exc:
+            logger.debug("passthrough: cannot record helper addresses: %s",
+                         exc, extra=self._log_extra)
+
+    def _record_addr(self, cidr: str) -> None:
+        addrs = self._recorded_addrs()
+        if cidr not in addrs:
+            self._write_recorded_addrs(addrs + [cidr])
+
+    def _forget_addr(self, cidr: str) -> None:
+        addrs = self._recorded_addrs()
+        if cidr in addrs:
+            self._write_recorded_addrs([a for a in addrs if a != cidr])
+
+    async def _reap_stale_addrs(self) -> None:
+        """Once per interface per process: remove helper addresses a
+        previous manager process added and could not clean up."""
+        iface = self.cfg.interface
+        if not iface or self._reaped_iface == iface:
+            return
+        self._reaped_iface = iface
+        stale = self._recorded_addrs()
+        for cidr in stale:
+            await _run('ip', 'addr', 'del', cidr, 'dev', iface)
+        if stale:
+            logger.info("passthrough: removed helper addresses left on %s by "
+                        "a previous run: %s", iface, ', '.join(stale),
+                        extra=self._log_extra)
+            self._write_recorded_addrs([])
 
     # ── public surface ──────────────────────────────────────────────────
     def update_config(self, raw: Optional[dict]) -> bool:
@@ -379,13 +552,22 @@ class PassthroughManager:
             await self.teardown()
             return
 
+        await self._reap_stale_addrs()
+
         if not (carrier_v4 or carrier_v6):
             logger.warning("passthrough: no carrier IP available; tearing down "
                            "carrier state (mgmt address retained)",
                            extra=self._log_extra)
-            await self.teardown(keep_mgmt=True)
-            await self.ensure_mgmt_only()
+            if self._carrier_active:
+                await self.teardown(keep_mgmt=True)
+            await self._ensure_no_carrier_locked()
             return
+
+        # Bearer back: move the device off the no-carrier lease.
+        leaving_no_carrier = self._no_carrier_active
+        moved_off_no_carrier = False
+        if leaving_no_carrier:
+            moved_off_no_carrier = await self._leave_no_carrier()
 
         # Detect IP change ─ trigger the handoff sequence if needed.
         #
@@ -463,6 +645,7 @@ class PassthroughManager:
 
         # Ensure mgmt address is on the LAN interface (Policy B).
         await self._ensure_mgmt_address()
+        await self._ensure_mgmt_shadow_v6()
 
         # Attach shadow addresses from the carrier subnets so dnsmasq
         # finds a matching network for its dhcp-range.  Without this,
@@ -484,7 +667,7 @@ class PassthroughManager:
         # re-read the main config and dnsmasq would keep serving the old
         # range (and silently drop every DISCOVER on the new subnet).
         await self._start_or_reload_dnsmasq(
-            force_restart=(v4_changed or v6_changed),
+            force_restart=(v4_changed or v6_changed or leaving_no_carrier),
         )
 
         # Install policy-routing so inbound packets to the carrier IP that
@@ -530,7 +713,7 @@ class PassthroughManager:
         # lets the operator raise lease-time.  Done after dnsmasq is serving the
         # new range and the inbound route / source whitelist for the new carrier
         # IP are installed, so the re-acquired client has a working path.
-        if v4_changed or v6_changed:
+        if v4_changed or v6_changed or moved_off_no_carrier:
             await self._bounce_downstream_link()
 
         # Schedule the unblock after the renewal grace window.
@@ -542,6 +725,7 @@ class PassthroughManager:
         self._last_v4 = carrier_v4
         self._last_v6 = carrier_v6
         self._last_v6_prefix = int(carrier_v6_prefix) if carrier_v6 else 0
+        self._carrier_active = True
 
         logger.info("passthrough: applied carrier IPs (v4=%s v6=%s/%s) → %s",
                     carrier_v4, carrier_v6, carrier_v6_prefix, self.cfg.interface,
@@ -582,11 +766,18 @@ class PassthroughManager:
         # expires (60 s default) — visible to the user as "still
         # connected" long after the bearer is gone.  See _force_release_v4
         # for the FORCERENEW + DHCPNAK mechanism.
-        await self._force_release_v4()
+        # A no-carrier lease is short and harmless; only the carrier IP must
+        # be pulled from the device at once.
+        if self._carrier_active:
+            await self._force_release_v4()
         await self._stop_dnsmasq()
         if not keep_mgmt:
             await self._remove_mgmt_address()
+            await self._remove_mgmt_shadow_v6()
         await self._remove_shadow_addrs()
+        await self._remove_no_carrier_shadow_v4()
+        self._carrier_active = False
+        self._no_carrier_active = False
         await self._unblock_v4_saddr(self._last_v4)
         await self._unblock_v6_saddr(self._last_v6)
         await self._remove_inbound_route_v4(self._inbound_v4_addr)
@@ -622,7 +813,9 @@ class PassthroughManager:
         self._reconcile_task = None
 
     async def _reconcile_loop(self) -> None:
-        """Safety net: re-apply when dnsmasq should be running but isn't.
+        """Safety net: re-apply when dnsmasq should be running but isn't, and
+        restore the inbound routes / link-local an admin-down of the LAN port
+        deleted (_heal_lan_port_state).
 
         Unlike ipv6-bridging there is no netlink watch here, so this periodic
         loop is what recovers a downstream LAN port that appears AFTER the
@@ -637,16 +830,34 @@ class PassthroughManager:
                 await asyncio.sleep(RECONCILE_INTERVAL_S)
                 if not self.cfg.is_active():
                     continue
-                kw = self._last_apply_kwargs
-                if not kw or not (kw.get('carrier_v4') or kw.get('carrier_v6')):
-                    continue
                 if not self._interface_exists(self.cfg.interface):
                     continue
+                if self._apply_lock.locked():
+                    continue  # an apply() is mid-flight; re-check next cycle
+                try:
+                    async with self._apply_lock:
+                        await self._heal_lan_port_state()
+                except Exception as e:
+                    logger.error("passthrough: LAN port state check failed: %s",
+                                 e, extra=self._log_extra)
                 pid = self._read_pid()
                 if pid and self._pid_alive(pid):
                     continue  # dnsmasq healthy — nothing to do
-                if self._apply_lock.locked():
-                    continue  # an apply() is mid-flight; re-check next cycle
+                if self._no_carrier_active:
+                    logger.info(
+                        "passthrough: safety-net restarting no-carrier dnsmasq "
+                        "on %s", self.cfg.interface, extra=self._log_extra)
+                    try:
+                        await self.ensure_mgmt_only()
+                    except Exception as e:
+                        logger.error("passthrough: no-carrier restart failed: %s",
+                                     e, extra=self._log_extra)
+                    continue
+                if not self._carrier_active:
+                    continue  # never replay a carrier apply after bearer loss
+                kw = self._last_apply_kwargs
+                if not kw or not (kw.get('carrier_v4') or kw.get('carrier_v6')):
+                    continue
                 logger.info(
                     "passthrough: safety-net re-applying — dnsmasq not running "
                     "on %s", self.cfg.interface, extra=self._log_extra)
@@ -849,6 +1060,22 @@ class PassthroughManager:
                     f"dhcp-host={self.cfg.mac},[{carrier_v6}],set:passthru6,{v6_lease}"
                 )
 
+        # Management /64 (SLAAC), so the device keeps a stable address for
+        # reaching the router across carrier changes and bearer loss.
+        mgmt_net6 = _mgmt_v6_net(self.cfg.mgmt_v6_ip)
+        carrier_net6 = (
+            ipaddress.ip_network(f"{carrier_v6}/{carrier_v6_prefix}", strict=False)
+            if carrier_v6 else None
+        )
+        if mgmt_net6 and not (carrier_net6 and
+                              ipaddress.IPv6Network(mgmt_net6).subnet_of(carrier_net6)):
+            lines.append(self._mgmt_v6_range(mgmt_net6))
+            if not carrier_v6:
+                # IPv4-only bearer: on-link only, no IPv6 default route
+                lines.append("enable-ra")
+                lines.append(
+                    f"ra-param={self.cfg.interface},{self.cfg.ra_interval},0")
+
         self._conf_path().write_text('\n'.join(lines) + '\n')
         logger.debug("passthrough: wrote %s", self._conf_path(),
                      extra=self._log_extra)
@@ -992,6 +1219,7 @@ class PassthroughManager:
         iface = self.cfg.interface
         logger.info("passthrough: bouncing LAN port %s to trigger downstream "
                     "DHCP re-acquire", iface, extra=self._log_extra)
+        link_locals = _iface_link_locals(iface)
         await _run('ip', 'link', 'set', 'dev', iface, 'down')
         await asyncio.sleep(REACQUIRE_BOUNCE_SETTLE_S)
         await _run('ip', 'link', 'set', 'dev', iface, 'up')
@@ -999,6 +1227,67 @@ class PassthroughManager:
         # keeps the configured address, so the bound socket resumes on up.
         # Re-assert admin-up in case anything raced the bounce.
         await self._ensure_lan_link_up()
+        await self._restore_lan_port_state(link_locals)
+
+    def _inbound_route_targets(self) -> list[tuple[str, str]]:
+        """(family flag, destination) of each installed inbound route."""
+        targets = []
+        if self._inbound_v4_addr:
+            targets.append(('-4', f'{self._inbound_v4_addr}/32'))
+        if self._inbound_v6_addr:
+            v6 = self._inbound_v6_addr
+            targets.append(('-6', v6 if '/' in v6 else f'{v6}/128'))
+        return targets
+
+    def _default_link_local(self) -> Optional[str]:
+        """The EUI-64 fe80::/64 address VyOS gives the LAN port."""
+        from vyos.utils.network import mac2eui64
+        try:
+            mac = Path(f'/sys/class/net/{self.cfg.interface}/address').read_text()
+        except OSError:
+            return None
+        addr = mac2eui64(mac.strip(), 'fe80::/64')
+        return f'{addr}/64' if addr else None
+
+    async def _restore_lan_port_state(self, link_locals=()) -> None:
+        """Put back what an admin-down of the LAN port deleted.
+
+        The kernel deletes every route through a device on admin-down, in all
+        tables, and on up re-creates only the connected/local ones.  The
+        pref-12000 rules survive, so they would point at an empty passthru
+        table and replies for the carrier IP would leave via wwan<N> instead
+        of the LAN port.  It also always drops link-local addresses, and VyOS
+        (addr_gen_mode=1) adds them itself only at commit: without one the
+        port cannot send RAs or answer NDP for its fe80:: next-hop.
+        """
+        iface = self.cfg.interface
+        if not iface:
+            return
+        for fam, target in self._inbound_route_targets():
+            await _run('ip', fam, 'route', 'replace', target, 'dev', iface,
+                       'table', str(self._table_id))
+        if not _iface_link_locals(iface):
+            for addr in list(link_locals) or [self._default_link_local()]:
+                if addr:
+                    await _run('ip', '-6', 'addr', 'add', addr, 'dev', iface)
+
+    async def _heal_lan_port_state(self) -> None:
+        """Reconcile check: restore the inbound routes and the link-local
+        when something (a commit, a manual down/up) admin-cycled the port."""
+        iface = self.cfg.interface
+        missing = []
+        if not _iface_link_locals(iface):
+            missing.append('link-local')
+        if self._carrier_active:
+            for fam, target in self._inbound_route_targets():
+                rc, out, _ = await _run('ip', fam, 'route', 'show', 'table',
+                                        str(self._table_id), 'exact', target)
+                if rc == 0 and not out.strip():
+                    missing.append(f'route {target}')
+        if missing:
+            logger.warning("passthrough: %s lost %s; restoring", iface,
+                           ', '.join(missing), extra=self._log_extra)
+            await self._restore_lan_port_state()
 
     async def _apply_passthrough_sysctls(self) -> None:
         """Apply ARP/rp_filter/forwarding tweaks for DOCSIS-style passthrough.
@@ -1095,24 +1384,159 @@ class PassthroughManager:
 
     # ── management address (Policy B) ───────────────────────────────────
     async def ensure_mgmt_only(self) -> None:
-        """Stamp the Policy-B management address without a carrier bearer.
+        """Keep the router reachable on the passthrough port without a bearer.
 
-        The management address is what lets an operator reach the router on
-        the passthrough LAN segment, so it must be present whenever
-        ip-passthrough is configured — not only while the modem holds a live
-        carrier IP.  This brings the LAN link up and adds the mgmt address;
-        it is idempotent and a no-op when passthrough is inactive or the user
-        owns the ethernet address (Policy B).
-
-        The full carrier handoff (dnsmasq, shadow addresses, policy routing)
-        is still driven exclusively by :meth:`apply` once a carrier IP exists.
+        The management address must be present whenever ip-passthrough is
+        configured, not only while the modem holds a live carrier IP.  With
+        no carrier, dnsmasq also gives the downstream device a short lease
+        next to the management address (no gateway) and advertises the
+        management /64 (router lifetime 0), so the device can reach the
+        router while the WAN is down.  Idempotent; a no-op while the carrier
+        handoff is installed (apply() owns the port then).
         """
         if not self.cfg.is_active():
             return
-        if self.cfg.mgmt_owned_by_user:
+        async with self._apply_lock:
+            await self._ensure_no_carrier_locked()
+        self._ensure_reconcile_task()
+
+    async def _ensure_no_carrier_locked(self) -> None:
+        if not self.cfg.is_active() or self._carrier_active:
             return
+        await self._reap_stale_addrs()
         await self._ensure_lan_link_up()
         await self._ensure_mgmt_address()
+        await self._ensure_mgmt_shadow_v6()
+
+        pool_v4 = _no_carrier_pool_v4(self.cfg.mgmt_v4_ip)
+        net_v6 = _mgmt_v6_net(self.cfg.mgmt_v6_ip)
+        if not (pool_v4 or net_v6):
+            return
+        if pool_v4:
+            await self._ensure_no_carrier_shadow_v4(pool_v4[2])
+
+        text = self._no_carrier_conf(pool_v4, net_v6)
+        try:
+            changed = self._conf_path().read_text() != text
+        except FileNotFoundError:
+            changed = True
+        if changed:
+            self._conf_path().write_text(text)
+        pid = self._read_pid()
+        if changed or not (pid and self._pid_alive(pid)):
+            # dhcp-range changes need a restart, not a SIGHUP
+            await self._start_or_reload_dnsmasq(force_restart=changed)
+        if not self._no_carrier_active:
+            logger.info("passthrough: no-carrier lease on %s (v4 %s, v6 %s)",
+                        self.cfg.interface, pool_v4[0] if pool_v4 else '-',
+                        net_v6 or '-', extra=self._log_extra)
+        self._no_carrier_active = True
+
+    async def _leave_no_carrier(self) -> bool:
+        """Bearer back: pull the no-carrier lease so the device re-DHCPs the
+        carrier IP (FORCERENEW + NAK, then the LAN bounce in apply()).
+
+        Returns True when a device held a no-carrier lease.
+        """
+        had_lease = bool(self._read_active_v4_leases())
+        await self._force_release_v4()
+        await self._stop_dnsmasq()
+        await self._wipe_leases_file()
+        await self._remove_no_carrier_shadow_v4()
+        self._no_carrier_active = False
+        return had_lease
+
+    def _no_carrier_conf(self, pool_v4: Optional[tuple[str, str, str]],
+                         net_v6: Optional[str]) -> str:
+        lines = [
+            "# auto-generated no-carrier mode by interfaces_wwan_passthrough.py",
+            f"interface={self.cfg.interface}",
+            "bind-interfaces",
+            "except-interface=lo",
+            "no-resolv",
+            "no-hosts",
+            f"pid-file={self._pid_path()}",
+            f"dhcp-leasefile={self._leases_path()}",
+            "port=0",
+            "quiet-dhcp",
+            "quiet-dhcp6",
+            "quiet-ra",
+            "dhcp-authoritative",
+            "no-ping",
+        ]
+        if pool_v4:
+            offer, netmask, _ = pool_v4
+            lease = min(NO_CARRIER_LEASE_S, self.cfg.lease_time)
+            # dnsmasq's own minimum is 120 s; options 51/58/59 carry the
+            # real lease and renewal times, as in the carrier lease.
+            lines.append(f"dhcp-range=set:nocarrier4,{offer},{offer},{netmask},"
+                         f"{max(lease, NO_CARRIER_LEASE_S)}")
+            if self.cfg.mac:
+                lines.append(f"dhcp-host={self.cfg.mac},{offer},set:nocarrier4")
+            # No gateway: there is nowhere to route to without a bearer.
+            lines.append("dhcp-option=tag:nocarrier4,3")
+            lines.append(f"dhcp-option=tag:nocarrier4,51,{lease}")
+            lines.append(f"dhcp-option=tag:nocarrier4,58,{lease // 2}")
+            lines.append(f"dhcp-option=tag:nocarrier4,59,{(lease * 7) // 8}")
+        if net_v6:
+            lines.append(self._mgmt_v6_range(net_v6))
+            lines.append("enable-ra")
+            # router lifetime 0: on-link only, no default route
+            lines.append(f"ra-param={self.cfg.interface},{self.cfg.ra_interval},0")
+        return '\n'.join(lines) + '\n'
+
+    @staticmethod
+    def _mgmt_v6_range(net_v6: str) -> str:
+        base = str(ipaddress.IPv6Network(net_v6).network_address)
+        return (f"dhcp-range=set:mgmt6,{base},ra-only,64,"
+                f"{MGMT_V6_PREFIX_LIFETIME}")
+
+    async def _ensure_no_carrier_shadow_v4(self, cidr: str) -> None:
+        if cidr == self._no_carrier_shadow_v4:
+            return
+        await self._remove_no_carrier_shadow_v4()
+        rc, _, err = await _run('ip', 'addr', 'add', cidr,
+                                'dev', self.cfg.interface)
+        if rc == 0:
+            self._no_carrier_shadow_v4 = cidr
+            self._record_addr(cidr)
+        else:
+            # Already present, e.g. the user configured this very subnet.
+            logger.debug("passthrough: no-carrier address %s on %s: %s",
+                         cidr, self.cfg.interface, err.strip(),
+                         extra=self._log_extra)
+
+    async def _remove_no_carrier_shadow_v4(self) -> None:
+        if self._no_carrier_shadow_v4 and self.cfg.interface:
+            await _run('ip', 'addr', 'del', self._no_carrier_shadow_v4,
+                       'dev', self.cfg.interface)
+            self._forget_addr(self._no_carrier_shadow_v4)
+        self._no_carrier_shadow_v4 = None
+
+    async def _ensure_mgmt_shadow_v6(self) -> None:
+        want = _mgmt_v6_shadow(self.cfg.mgmt_v6_ip)
+        if want == self._mgmt_shadow_v6:
+            return
+        if want and _iface_has_v6_prefix(self.cfg.interface,
+                                         _mgmt_v6_net(self.cfg.mgmt_v6_ip)):
+            want = None  # the port already holds a /64 of it (user-configured)
+        await self._remove_mgmt_shadow_v6()
+        if not want:
+            return
+        rc, _, err = await _run('ip', '-6', 'addr', 'add', want,
+                                'dev', self.cfg.interface)
+        if rc == 0:
+            self._mgmt_shadow_v6 = want
+        else:
+            logger.warning("passthrough: failed to add %s on %s: %s", want,
+                           self.cfg.interface, err.strip(),
+                           extra=self._log_extra)
+
+    async def _remove_mgmt_shadow_v6(self) -> None:
+        if self._mgmt_shadow_v6 and self.cfg.interface:
+            await _run('ip', '-6', 'addr', 'del', self._mgmt_shadow_v6,
+                       'dev', self.cfg.interface)
+        self._mgmt_shadow_v6 = None
 
     async def _ensure_mgmt_address(self) -> None:
         if self.cfg.mgmt_owned_by_user:
@@ -1196,15 +1620,32 @@ class PassthroughManager:
         # ── v4 ──
         want_v4 = (self._pick_shadow_v4(carrier_v4, carrier_v4_prefix)
                    if carrier_v4 else None)
-        if want_v4 != self._shadow_v4:
+        # The kernel takes the ARP sender for a forwarded packet from the
+        # LAN-port address in the target's subnet -- the shadow.  A device
+        # that got the carrier IP as a /32 has no route to the shadow via
+        # its passthrough port (option 121 gives it one to the management
+        # gateway only), so with arp_filter=1 (the VyOS default) and its
+        # default route elsewhere (e.g. this port is its failover path) it
+        # ignores the request and replies to it are never delivered.
+        # `scope host` keeps the shadow out of source selection, so the ARP
+        # comes from the management address.  Legacy mode hands out the
+        # shadow as the on-link gateway, so it keeps the shadow as source.
+        host_scope = bool(want_v4) and not self.cfg.legacy_dhcpv4_compat
+        if (want_v4 != self._shadow_v4
+                or host_scope != self._shadow_v4_host_scope):
             await self._remove_shadow_v4()
             if want_v4:
+                # replace, not add: adopts the same shadow left by a previous
+                # manager process (and fixes its scope) instead of failing.
                 rc, _, err = await _run(
-                    'ip', 'addr', 'add', want_v4,
+                    'ip', 'addr', 'replace', want_v4,
                     'dev', self.cfg.interface, 'noprefixroute',
+                    *(('scope', 'host') if host_scope else ()),
                 )
                 if rc == 0:
                     self._shadow_v4 = want_v4
+                    self._shadow_v4_host_scope = host_scope
+                    self._record_addr(want_v4)
                     logger.info(
                         "passthrough: shadow v4 %s on %s (dnsmasq subnet match)",
                         want_v4, self.cfg.interface, extra=self._log_extra,
@@ -1223,11 +1664,12 @@ class PassthroughManager:
             await self._remove_shadow_v6()
             if want_v6:
                 rc, _, err = await _run(
-                    'ip', '-6', 'addr', 'add', want_v6,
+                    'ip', '-6', 'addr', 'replace', want_v6,
                     'dev', self.cfg.interface, 'noprefixroute',
                 )
                 if rc == 0:
                     self._shadow_v6 = want_v6
+                    self._record_addr(want_v6)
                     logger.info(
                         "passthrough: shadow v6 %s on %s (dnsmasq subnet match)",
                         want_v6, self.cfg.interface, extra=self._log_extra,
@@ -1243,12 +1685,15 @@ class PassthroughManager:
         if self._shadow_v4 and self.cfg.interface:
             await _run('ip', 'addr', 'del', self._shadow_v4,
                        'dev', self.cfg.interface)
+            self._forget_addr(self._shadow_v4)
         self._shadow_v4 = None
+        self._shadow_v4_host_scope = False
 
     async def _remove_shadow_v6(self) -> None:
         if self._shadow_v6 and self.cfg.interface:
             await _run('ip', '-6', 'addr', 'del', self._shadow_v6,
                        'dev', self.cfg.interface)
+            self._forget_addr(self._shadow_v6)
         self._shadow_v6 = None
 
     async def _remove_shadow_addrs(self) -> None:
@@ -1502,7 +1947,7 @@ class PassthroughManager:
         # M=0 O=0, router_lifetime=0, reachable_time=0, retrans_timer=0.
         ra = struct.pack('!BBHBBHII', 134, 0, 0, 64, 0, 0, 0, 0) + pio
 
-        def _send_one() -> bool:
+        def _send_one():
             try:
                 with socket.socket(
                     socket.AF_INET6, socket.SOCK_RAW, socket.IPPROTO_ICMPV6,
@@ -1517,24 +1962,33 @@ class PassthroughManager:
                         struct.pack('I', ifindex),
                     )
                     s.sendto(ra, (f'ff02::1%{lan}', 0))
-                return True
+                return None
             except OSError as exc:
-                logger.warning(
-                    "passthrough: deprecation RA send failed on %s: %s",
-                    lan, exc, extra=self._log_extra,
-                )
-                return False
+                return exc
 
+        # A send fails while the port has no link-local (e.g. during the
+        # reacquire bounce, which restores it about a second later), so keep
+        # going and allow a few extra attempts instead of dropping the burst.
         loop = asyncio.get_running_loop()
         sent = 0
-        for i in range(count):
-            if await loop.run_in_executor(None, _send_one):
+        attempts = 0
+        last_error = None
+        while sent < count and attempts < count + DEPRECATION_RA_EXTRA_ATTEMPTS:
+            attempts += 1
+            error = await loop.run_in_executor(None, _send_one)
+            if error is None:
                 sent += 1
             else:
-                break
-            if i < count - 1:
+                last_error = error
+            if sent < count:
                 await asyncio.sleep(interval)
-        if sent:
+        if sent < count:
+            logger.warning(
+                "passthrough: sent %d of %d deprecation RA(s) for old prefix "
+                "%s/%d on %s: %s", sent, count, old_v6, old_prefix_len, lan,
+                last_error, extra=self._log_extra,
+            )
+        elif sent:
             logger.info(
                 "passthrough: sent %d deprecation RA(s) for old prefix "
                 "%s/%d on %s (valid=0 preferred=0)",

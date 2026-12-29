@@ -616,15 +616,16 @@ set interfaces wwan wwan0 ipv6 management-address host-id '::cafe'
 >    suppress DAD against the router's own proxy entries, and the host
 >    bit is shifted off network+1 if that would duplicate the bearer's
 >    address.
-> 4. **FSM-owned radvd (SLAAC + RDNSS)** — a dedicated `radvd` instance
->    is started per wwan interface (conf at
+> 4. **FSM-managed radvd (SLAAC + RDNSS)** — a dedicated `radvd` runs per
+>    wwan interface as `igos-wwan-lan-radvd@wwanN.service` (conf at
 >    `/run/wwan/bridging-radvd-wwanN.conf`, pid at
 >    `/run/wwan/bridging-radvd-wwanN.pid`) and advertises the carrier
 >    prefix plus the carrier's IPv6 DNS servers via RDNSS.  The whole
 >    point of this feature is that the operator never has to *know*,
 >    let alone type, the carrier-assigned prefix — the FSM reads it
 >    from the bearer on first connect and configures radvd
->    automatically.
+>    automatically.  It also advertises every ULA /64 configured on the
+>    LAN interface (see *LAN management address* below).
 > 5. **Rare-renumber safety net** — in practice the carrier-assigned
 >    /64 is bound to the APN/IMSI and stays put for the life of the
 >    SIM.  On the rare event that does change it (SIM swap, APN change,
@@ -659,7 +660,8 @@ set interfaces wwan wwan0 ipv6 management-address host-id '::cafe'
 >
 > If the interface is destroyed (`RTM_DELLINK`) it is moved back to the
 > pending set and re-applied when it reappears.  Bearer disconnect removes
-> the bridged prefix; bearer reconnect re-applies it.
+> the bridged prefix (deprecated first: `AdvPreferredLifetime 0` and router
+> lifetime 0); bearer reconnect re-applies it.
 >
 > **Tuning renumber speed (RFC 4861 Router Advertisements):**  The
 > FSM-owned radvd (mechanism #4 above) sends its RAs on a cadence and
@@ -697,27 +699,39 @@ set interfaces wwan wwan0 ipv6-bridging router-advert preferred-lifetime 1800
 set interfaces wwan wwan0 ipv6-bridging router-advert valid-lifetime 3600
 ```
 
-> **Tip — stable carrier-independent IPv6 management address:**  Unlike
+> **LAN management address (works with the cellular link down):**  Unlike
 > `ip-passthrough`, `ipv6-bridging` does not provision a management
 > address on the LAN interface — the router already owns
-> `<carrier-prefix>::1/64` there as soon as the bearer is up, so it is
-> reachable out of the box.  That address, however, changes if the
+> `<carrier-prefix>::1/64` there as soon as the bearer is up.  That
+> address, however, exists only while the bearer is up and changes if the
 > carrier reprovisions the prefix (SIM swap, APN change, multi-SIM
-> failover).  If you want a permanent management address that survives
-> carrier renumbering, configure a ULA (RFC 4193) directly on the LAN
-> interface — this is the standard VyOS pattern for any dynamic-prefix
-> uplink (PPPoE, DHCP-WAN, WWAN) and coexists cleanly with the carrier
-> /64 advertised by the FSM-owned radvd:
+> failover).  For a permanent management address, configure a ULA
+> (RFC 4193) /64 directly on the LAN interface:
 >
 > ```
 > set interfaces ethernet eth0 address 'fd00:6c61:6e30::1/64'
 > ```
 >
+> Every ULA /64 on the LAN interface is advertised for SLAAC whether or
+> not the bearer is up, so LAN hosts, IPv6-only ones included, always
+> have an address in it and reach the router at `fd00:6c61:6e30::1`:
+>
+> | Bearer | Router advertisement on the LAN |
+> |---|---|
+> | Up | Carrier /64 + ULA /64s + carrier DNS (RDNSS); the router is the default router |
+> | Down, connecting, no SIM/modem, dial-on-demand idle, IPv4-only bearer | ULA /64s only, router lifetime 0 (no default route) |
+> | wwan manager stopped or crashed | ULA /64s only: radvd runs in its own unit, and the manager's `ExecStopPost` withdraws the carrier prefix and default route |
+> | `ipv6-bridging` removed, interface deleted or disabled | None (radvd stopped) |
+>
+> radvd starts at commit (the conf script runs it, so a manager that is
+> not running does not matter) and the FSM re-reads the LAN's ULAs every
+> 15 s, so changing the address on `eth0` takes effect within that time.
+> ULA prefixes are advertised with preferred/valid lifetimes of 4 h/24 h.
 > SLAAC clients prefer the global carrier address for off-link traffic
-> and use the ULA for on-LAN management — no extra configuration needed.
+> and use the ULA for on-LAN management.
 
 > **NPTv6 prefix translation (RFC 6296) — a carrier-independent prefix
-> for the *whole* LAN:**  The ULA tip above gives the router a stable
+> for the *whole* LAN:**  The ULA above gives the router a stable
 > management address, but downstream hosts still SLAAC off the carrier
 > /64 and therefore renumber whenever the carrier rotates the prefix.  If
 > you instead want the entire LAN to keep a fixed, operator-chosen prefix
@@ -860,10 +874,26 @@ set interfaces wwan wwan0 dhcpv6-options pd 0 interface eth0 sla-id '0'
 >    downstream device (whose MAC is resolved via normal ARP/NDP since
 >    it received the IP via DHCP).  Locally-originated traffic doesn't
 >    match `iif wwanN` and continues to use the local table.
+>
+>    In default mode that ARP is sent from the management address, the
+>    gateway the device has a host route to on this port, so a device with
+>    ARP filtering (VyOS/Linux `arp_filter`) answers it even while its
+>    default route uses another interface, e.g. when this port is its
+>    failover path; no downstream configuration is needed.  The
+>    carrier-subnet address the LAN port holds for dnsmasq is `scope host`
+>    for that reason; legacy mode keeps it as the source because it hands
+>    it out as the on-link gateway.  The `passthruN` routes and the port's
+>    link-local are restored after the LAN bounce or any other admin
+>    down/up of the port.
 > 5. **Management address** — because the carrier IP is leased away, the
 >    LAN interface still needs an address for SSH/HTTPS to the router.
 >    The FSM auto-provisions `192.168.200.1/32` (v4) and
 >    `fd00:6c61:6e30::1/128` (v6) by default.  These are configurable.
+>    The address stays on the port for as long as ip-passthrough is
+>    configured, bearer or not.  Its /64 (`fd00:6c61:6e30::/64`) is
+>    advertised for SLAAC (`<net>::2/64` is added next to the /128 so
+>    dnsmasq can advertise it), so the device always has a stable IPv6
+>    address for reaching the router.
 > 6. **Persistent source-address whitelist** — mirrors the PD ip6tables
 >    egress filter.  A per-FSM chain on FORWARD drops any traffic
 >    arriving on the LAN interface whose source is not the current
@@ -928,8 +958,30 @@ set interfaces wwan wwan0 dhcpv6-options pd 0 interface eth0 sla-id '0'
 > 7. After downstream renewal is observed (or a 5 s grace window
 >    elapses), the `iptables` block is removed.
 >
-> **Bearer down:**  dnsmasq is stopped, mgmt address (if FSM-owned) is
-> removed, iptables rules are torn down.  No stale lease remains advertised.
+> **Bearer down:**  the carrier handoff is removed (the carrier lease is
+> released with FORCERENEW + NAK, iptables rules and policy routes are torn
+> down) but the management address stays, and dnsmasq switches to a
+> no-carrier lease so the device can still reach the router:
+>
+> - **DHCPv4:** the next address in the management /30
+>   (`192.168.200.2/30` for the default `192.168.200.1`; the router adds
+>   `192.168.200.1/30` next to its /32), no gateway, no DNS.  The lease is
+>   120 s, or `lease-time` if that is shorter, so devices that ignore
+>   FORCERENEW and rely on a short `lease-time` keep their renewal cadence.
+>   Such a device still holding the carrier lease when the bearer drops is
+>   NAKed at its next renewal and moves to this lease.
+> - **IPv6:** the management /64 is advertised with router lifetime 0
+>   (on-link only, no default route).
+>
+> When the bearer returns, the no-carrier lease is released (FORCERENEW +
+> NAK) and, if the device held it, the LAN port is bounced, so the device
+> re-DHCPs the carrier IP at once; a device that misses both renews at T1
+> (half the no-carrier lease: 60 s, or less with a shorter `lease-time`)
+> and is NAKed.
+> This covers every state in which the wwan manager runs (no SIM or modem,
+> not registered, connecting, SIM switch).  dnsmasq is started by the
+> manager, so while the manager is stopped only the management address
+> remains (reachable from a statically configured device).
 >
 > **Restrictions:**
 >  - The designated interface must not be in a bridge or bond.
@@ -1426,6 +1478,19 @@ set interfaces wwan wwan0 interface-management interface-up-timeout 10
 > The monitor is disabled for the life of the interface regardless of the
 > settings below.  Because `connection-mode` is a full-restart parameter,
 > switching modes re-evaluates this from a clean startup.
+>
+> **Suppressed while `ip-passthrough` is active.**  The carrier IPv4 address
+> and IPv6 prefix are routed to the downstream device, replies to the router's
+> own probes included, so they could never succeed.  Checked on every poll, so
+> adding or removing `ip-passthrough` takes effect without a reconnect.  The
+> signal-loss failover's cross-check treats the link as inconclusive, as in
+> dial-on-demand.
+>
+> Only the enabled families are judged: with the default (IPv4 only) the test
+> fails when no IPv4 target answers, and `failure-threshold` consecutive failed
+> tests reconnect the bearer (repeated recoveries escalate to SIM failover).
+> On a private APN or a network that drops ICMP, set targets that answer
+> there, or `disable` the monitor.
 
 ```
 # To disable connectivity monitoring:
@@ -1994,9 +2059,12 @@ set service router-advert interface br0 prefix fd00:6c61:6e30::/64 valid-lifetim
 set service router-advert interface br0 prefix fd00:6c61:6e30::/64 preferred-lifetime '604800'
 
 # ===========================================================================
-# DNS forwarder — listens on LAN only, serves LAN only
+# DNS forwarder — listens on LAN only, serves LAN only.  Forwards to the
+# carrier's DNS servers: the FSM registers them per bearer under
+# dhcp-wwan0 / dhcpv6-wwan0 (and for the router itself in resolv.conf), so
+# this works on private APNs that only allow the carrier's resolvers.
 # ===========================================================================
-set service dns forwarding system
+set service dns forwarding dhcp 'wwan0'
 set service dns forwarding cache-size '10000'
 set service dns forwarding listen-address '192.168.10.1'
 set service dns forwarding listen-address 'fd00:6c61:6e30::1'
@@ -2091,8 +2159,6 @@ set firewall ipv6 forward filter rule 20 protocol 'ipv6-icmp'
 # System odds and ends
 # ===========================================================================
 set system time-zone 'America/Toronto'                    # adjust as needed
-set system name-server '127.0.0.1'
-set system name-server '::1'
 set system conntrack hash-size '32768'
 set system conntrack table-size '262144'
 ```

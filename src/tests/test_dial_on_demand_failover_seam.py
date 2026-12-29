@@ -139,3 +139,25 @@ class TestDialOnDemandFailoverSeam(TestCase):
         self.assertIn('metric 10', cmd)
         self.assertIn('proto failover', cmd)
         self.assertNotIn('via', cmd)
+
+    # route-existence check: a failing next-hop is only withdrawn when its
+    # installed route is seen; `ip route show` needs -6 and rejects `onlink`.
+    def _show_cmd(self, nhc):
+        with patch.object(self.vf, 'rc_cmd', return_value=(0, '[{}]')) as rc:
+            self.assertTrue(self.vf.is_route_exists(
+                self.vf.get_ip_command_args(nhc)))
+        return rc.call_args.args[0]
+
+    def test_route_exists_ipv6_uses_family(self):
+        nhc = _nh_for_cmd('::/0', iface='eth1', metric=1)
+        nhc.next_hop = 'fe80::280:baff:fe00:218'
+        cmd = self._show_cmd(nhc)
+        self.assertTrue(cmd.startswith('ip -6 --json route show ::/0 via '))
+
+    def test_route_exists_drops_onlink(self):
+        nhc = _nh_for_cmd('0.0.0.0/0', iface='eth1', metric=1)
+        nhc.next_hop, nhc.onlink = '192.168.200.1', 'onlink'
+        cmd = self._show_cmd(nhc)
+        self.assertTrue(cmd.startswith('ip --json route show 0.0.0.0/0 via '
+                                       '192.168.200.1 dev eth1 metric 1'))
+        self.assertNotIn('onlink', cmd)

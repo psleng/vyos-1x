@@ -240,6 +240,10 @@ class ConnectionManager:
         text = str(exc).lower()
 
         # APN/profile-specific failures should advance to next APN candidate.
+        # Includes the 3GPP ESM causes for a PDN request rejected for this
+        # APN while the modem stays registered (TS 24.301 #32/#33): networks
+        # return #33 for an APN the subscription does not include, so the
+        # next candidate may well work.
         apn_related_markers = [
             'apn',
             'authentication',
@@ -249,6 +253,8 @@ class ConnectionManager:
             'pdp',
             'pdn',
             'user authentication',
+            'service option not subscribed',
+            'service option not supported',
         ]
 
         # Non-APN failures should restart the whole connection process.
