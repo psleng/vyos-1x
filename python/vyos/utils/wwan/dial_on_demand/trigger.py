@@ -152,6 +152,7 @@ class NfqueueTrigger:
         nothing is installed.
         """
         try:
+            self.accept_all()
             await self._run_nft(self._delete_script())
         finally:
             was_installed = self._installed
